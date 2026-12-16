@@ -563,15 +563,9 @@ pub fn contributes(manifest: &Value, feature: &str) -> bool {
 /// the running ones first, then language packs, then by name.
 fn installed_order(extensions: Vec<&Extension>) -> Vec<&Extension> {
     let default_sort = |a: &&Extension, b: &&Extension| -> Ordering {
-        match (a.running, b.running) {
-            (true, true) => locale_compare(a.display_name(), b.display_name()),
-            (false, false) if a.is_language_pack() => Ordering::Less,
-            (false, false) if b.is_language_pack() => Ordering::Greater,
-            (false, false) => locale_compare(a.display_name(), b.display_name()),
-            _ if (a.running && b.is_language_pack()) || (b.running && a.is_language_pack()) => locale_compare(a.display_name(), b.display_name()),
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-        }
+        let a_active = a.running || a.is_language_pack();
+        let b_active = b.running || b.is_language_pack();
+        b_active.cmp(&a_active).then_with(|| locale_compare(a.display_name(), b.display_name()))
     };
     let group = |extension: &Extension| match () {
         _ if extension.enablement == EnablementState::DisabledByInvalidExtension => 0,
