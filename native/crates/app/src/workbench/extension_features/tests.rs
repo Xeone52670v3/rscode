@@ -186,3 +186,17 @@ fn language_pack_feature_translates_headers_and_keeps_manifest_values() {
     assert_eq!(headers, ["Identyfikator", "Język", "Language Name (Localized)"]);
     assert_eq!(cells[0], [text("de"), text("German"), text("Deutsch")]);
 }
+
+#[test]
+fn commands_handle_a_non_array_command_palette_menu() {
+    for invalid in [json!(null), json!({}), json!(false)] {
+        let manifest = json!({ "contributes": {
+            "commands": [{ "command": "a.run", "title": "Run" }],
+            "menus": { "commandPalette": invalid },
+        } });
+        let (_, rows) = rows(feature_data(&manifest, "commands"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], markdown("`a.run`"));
+        assert_eq!(rows[0][3], markdown("`commandPalette`"));
+    }
+}

@@ -254,7 +254,8 @@ fn commands_table(contributes: &Value) -> FeatureData {
     let implicit: Vec<Value> = commands.iter().filter(|command| !in_palette.contains(&command.id.as_str())).map(|command| serde_json::json!({ "command": command.id })).collect();
     if !implicit.is_empty() {
         match entries.iter_mut().find(|(context, _)| context == "commandPalette") {
-            Some((_, palette)) => palette.as_array_mut().expect("a contributed menu is an array").extend(implicit),
+            Some((_, Value::Array(palette))) => palette.extend(implicit),
+            Some((_, palette)) => *palette = Value::Array(implicit),
             None => entries.push(("commandPalette".into(), Value::Array(implicit))),
         }
     }
