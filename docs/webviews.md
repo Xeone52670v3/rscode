@@ -22,7 +22,7 @@ A webview is a native web view of the OS that shows an extension's HTML inside t
 Every platform loads upstream's host page, `src/vs/workbench/contrib/webview/browser/pre/index.html`, unchanged, with the query `webviewElement.ts` gives its iframe (`app/src/webview.rs::host_page_url`). The page runs with `disableServiceWorker=true`: the native request handler answers what `service-worker.js` answers upstream. The reason for each seam is in the `//!` header of its file and in `port/notes.md`, "Milestone 17: webviews and notebooks".
 
 - macOS: WebKit refuses a scheme handler for `https`, so `app/src/webview/macos.rs::allow_https_scheme_handler` swizzles `+[WKWebView handlesURLScheme:]` to answer NO for `https`. It is process-wide and runs once.
-- Linux: WebKitGTK has no way around that refusal, hence the proxy. Its certificate is trusted by the view's own context and only for the two served sites; every other host is tunnelled untouched. GTK has no main loop of its own here: `app/src/webview/linux.rs::pump_gtk`, started in `app/src/main.rs`, iterates it from GPUI's loop.
+- Linux: WebKitGTK registers `vscode-webview` as a secure, CORS-enabled custom URI scheme for the host page. WebKitGTK refuses a scheme handler for `https`, so a loopback TLS proxy stands in for the service worker on `https://*.vscode-resource.vscode-cdn.net`; its certificate is trusted by the view's own context for the resource site only, and every other host is tunnelled untouched. GTK has no main loop of its own here: `app/src/webview/linux.rs::pump_gtk`, started in `app/src/main.rs`, iterates it from GPUI's loop.
 - Windows: WebView2 makes its controller asynchronously. Until it arrives, `app/src/webview/windows.rs::Host` holds the frame and visibility the controller takes on.
 
 **Invariant:** check `app/src/webview.rs::supported` before `Webview::new`. It is false off the main thread (every unit test), on Wayland, and on Windows without the WebView2 runtime. All five call sites guard on it; on macOS a `Native::new` off the main thread panics.
@@ -60,13 +60,13 @@ The built-in pages (media preview, release notes, image carousel) take `onmessag
 
 `app/src/webview.rs::Resources::serve` is the one function all three request handlers call, and the whole boundary:
 
-- Host site, `https://<hash>.vscode-webview.vscode-cdn.net`: files inside `pre/` only, 404 for a path with a `..` or a drive component. The hash is `app/src/webview.rs::parent_origin_hash` of a fixed parent origin and the webview's origin, the check `index.html` makes itself. One origin per extension and view type (`webview_origin`) keeps the page's storage across loads.
+- Host site, `vscode-webview://<hash>`: files inside `pre/` only, 404 for a path with a `..` or a drive component. The hash is `app/src/webview.rs::parent_origin_hash` of a fixed parent origin and the webview's origin, the check `index.html` makes itself. One origin per extension and view type (`webview_origin`) keeps the page's storage across loads.
 - Resource site, `https://<scheme>+<authority>.vscode-resource.vscode-cdn.net/<path>` (`webview.ts` `asWebviewUri`): `app/src/webview.rs::resource_uri` restores the resource, `app/src/webview.rs::is_contained` checks it against the local resource roots. 401 outside the roots, 404 when the read fails, byte ranges for media.
 - Any other host: `serve` returns `false` and the request goes to the network.
 
 **Invariant:** containment follows upstream's `resourceLoading.ts`. A `file` resource is checked lexically (no `..` segment, under a root of the same scheme and authority, case-insensitive on Windows), then by its resolved path, so a symlink out of a root answers 401. A resource of an extension file system provider has the lexical check only, and its read goes to the workbench as `app/src/webview.rs::ResourceRead`, answered through `app/src/host_sync.rs::read_file`. `vscode-remote` always answers 401. A new way to read a file for a webview goes through `serve`.
 
-**Invariant:** the request handler compares the host itself with `app/src/webview.rs::is_subdomain`. A URL filter is not a host check: WebView2's `*` matches `/`, so `https://example.com/.vscode-resource.vscode-cdn.net/a` passes the filter (`app/src/webview.rs::https_url_parts` and its test).
+**Invariant:** the request handler compares the scheme and host itself with `app/src/webview.rs::is_subdomain`. A URL filter is not a host check: WebView2's `*` matches `/`, so `https://example.com/.vscode-resource.vscode-cdn.net/a` passes the filter (`app/src/webview.rs::webview_url_parts` and its test).
 
 The roots come from the extension host, which already added the defaults (`app/src/workbench/webview_panels.rs::local_resource_roots`); `$setOptions` replaces them on the live webview. Scripts and forms are the `allowScripts` and `allowForms` options of the `content` message (`update_content`), which the unchanged host page turns into its iframe sandbox. The same message carries `cspSource`; the page reports HTML without a policy as `no-csp-found`, forwarded as `$onMissingCsp`.
 
@@ -98,7 +98,7 @@ A panel outlives its webview. `WebviewPanel` holds the HTML, options and state; 
 
 ## Check a change
 
-- `port/tools/checks/cargo-test -p app webview::tests`: the protocol and the boundary (`serves_only_files_inside_pre_dir_and_the_roots`, `maps_resource_urls_to_resources_inside_the_roots`, `splits_https_urls_as_nsurl_does`).
+- `port/tools/checks/cargo-test -p app webview::tests`: the protocol and the boundary (`serves_only_files_inside_pre_dir_and_the_roots`, `maps_resource_urls_to_resources_inside_the_roots`, `splits_webview_urls_as_nsurl_does`).
 - `port/tools/checks/cargo-test -p app webview_panels`: panels, restore, the context menu, resource reads through the file service.
 - `port/tools/checks/cargo-test -p app webview_views` and `port/tools/checks/cargo-test -p app custom_documents`: the other panel kinds.
 - `port/tools/infra/studio --lane 'port/tools/extensions/webview-check'`: the fixture extension `port/fixtures/extensions/webview-tests` in the port and in the reference, one line per check. It covers messages with ArrayBuffers both ways and resource loads in a real view.

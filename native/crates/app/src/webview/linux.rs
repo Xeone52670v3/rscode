@@ -31,12 +31,12 @@ use openssl::x509::X509;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub use std::rc::Rc as Retained;
 use webkit2gtk::{
-    NetworkProxyMode, NetworkProxySettings, SecurityManagerExt, SettingsExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext, WebContextExt, WebInspectorExt,
-    WebViewExt, WebsiteDataManagerExt,
+    NetworkProxyMode, NetworkProxySettings, SecurityManagerExt, SettingsExt, URISchemeRequestExt, URISchemeResponse, URISchemeResponseExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
+    UserScriptInjectionTime, WebContext, WebContextExt, WebInspectorExt, WebViewExt, WebsiteDataManagerExt,
 };
 use x11::xlib;
 
-use super::{BRIDGE_SCRIPT, PAGE_KEY, HOST_SITE, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, reason};
+use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, PAGE_KEY, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, reason};
 
 /// The view of a webview, which `place` shows.
 pub type View = Rc<Offscreen>;
@@ -650,8 +650,24 @@ impl Native {
         let mut settings = NetworkProxySettings::new(None, &[]);
         settings.add_proxy_for_scheme("https", &format!("http://127.0.0.1:{port}"));
         context.website_data_manager().expect("a context has a data manager").set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
+        let host_resources = resources.clone();
+        context.register_uri_scheme(HOST_SCHEME, move |request| {
+            let path = request.path().map(|path| crate::uri::percent_decode(path.as_str())).unwrap_or_default();
+            let (status, headers, body) = host_resources.host_response(&path);
+            let length = body.len() as i64;
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(body));
+            let response = URISchemeResponse::new(&stream, length);
+            response.set_status(u32::from(status), Some(reason(status)));
+            if let Some((_, content_type)) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("content-type")) {
+                response.set_content_type(content_type);
+            }
+            request.finish_with_response(&response);
+        });
+        let security = context.security_manager().expect("a context has a security manager");
+        security.register_uri_scheme_as_secure(HOST_SCHEME);
+        security.register_uri_scheme_as_cors_enabled(HOST_SCHEME);
         // HTTP_LOOPBACK_ONLY_RULES keep http to loopback.
-        context.security_manager().expect("a context has a security manager").register_uri_scheme_as_secure("http");
+        security.register_uri_scheme_as_secure("http");
 
         let content = UserContentManager::new();
         content.register_script_message_handler(MESSAGE_HANDLER);
@@ -727,10 +743,14 @@ impl Native {
     }
 }
 
-/// The host of `url` when the proxy answers it with its own certificate (the host page and resource hosts).
+/// The host of `url` when the proxy answers it with its own certificate (the resource hosts).
 fn proxied_host(url: &str) -> Option<String> {
-    let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
-    (is_subdomain(&host, HOST_SITE) || is_subdomain(&host, RESOURCE_AUTHORITY)).then_some(host)
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    is_subdomain(&host, RESOURCE_AUTHORITY).then_some(host)
 }
 
 /// How many times one view reloads a page its own certificate was refused for before WebKit's error page shows.
@@ -840,7 +860,7 @@ pub fn gpui_x_window(window: &Window) -> Option<xlib::Window> {
 fn proxy_certificate() -> (gio::TlsCertificate, SslContext) {
     static PEM: OnceLock<(String, String)> = OnceLock::new();
     let (certificate, key) = PEM.get_or_init(|| {
-        let names = vec![format!("*.{HOST_SITE}"), format!("*.{RESOURCE_AUTHORITY}")];
+        let names = vec![format!("*.{RESOURCE_AUTHORITY}")];
         let certified = rcgen::generate_simple_self_signed(names).expect("a self-signed certificate");
         (certified.cert.pem(), certified.signing_key.serialize_pem())
     });
@@ -875,7 +895,7 @@ async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
     let Some(target) = head.line.strip_prefix("CONNECT ").and_then(|rest| rest.split(' ').next()).map(str::to_string) else { return };
     let host = target.rsplit_once(':').map_or(target.as_str(), |(host, _)| host).to_ascii_lowercase();
     let output = connection.output_stream();
-    if !is_subdomain(&host, HOST_SITE) && !is_subdomain(&host, RESOURCE_AUTHORITY) {
+    if !is_subdomain(&host, RESOURCE_AUTHORITY) {
         let Ok(upstream) = gio::SocketClient::new().connect_to_host_future(&target, 443).await else {
             let _ = output.write_all_future(b"HTTP/1.1 502 Bad Gateway\r\n\r\n", glib::Priority::DEFAULT).await;
             return;
@@ -952,7 +972,7 @@ async fn answer(state: &ProxyState, host: &str, head: &Head) -> Response {
     let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else { return (405, Vec::new(), Vec::new()) };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (sender, receiver) = oneshot::channel();
-    state.resources.serve(host, &crate::uri::percent_decode(path), &crate::uri::percent_decode(query), head.range.clone(), move |response| {
+    state.resources.serve("https", host, &crate::uri::percent_decode(path), &crate::uri::percent_decode(query), head.range.clone(), move |response| {
         let _ = sender.send(response);
     });
     // The workbench dropped the read without an answer.
@@ -982,10 +1002,10 @@ mod tests {
 
     #[test]
     fn proxied_host_names_the_hosts_the_proxy_answers_with_its_own_certificate() {
-        assert_eq!(proxied_host("https://abc123.vscode-webview.vscode-cdn.net/index.html?id=1").as_deref(), Some("abc123.vscode-webview.vscode-cdn.net"));
         assert_eq!(proxied_host("https://File+.VSCODE-resource.vscode-cdn.net/home/a.png").as_deref(), Some("file+.vscode-resource.vscode-cdn.net"));
+        assert_eq!(proxied_host("vscode-webview://abc123/index.html?id=1"), None);
         assert_eq!(proxied_host("https://example.com/index.html"), None);
-        assert_eq!(proxied_host("https://vscode-webview.vscode-cdn.net.example.com/"), None);
+        assert_eq!(proxied_host("https://vscode-resource.vscode-cdn.net.example.com/"), None);
         assert_eq!(proxied_host("not a url"), None);
     }
 

@@ -18,7 +18,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_22, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
     ICoreWebView2ExecuteScriptCompletedHandler, ICoreWebView2Settings3, ICoreWebView2WebResourceRequestedEventArgs,
 };
-use webview2_com::{AddScriptToExecuteOnDocumentCreatedCompletedHandler, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr};
+use webview2_com::{
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
-use super::{BRIDGE_SCRIPT, HOST_SITE, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, https_url_parts, is_subdomain, reason};
+use super::{BRIDGE_SCRIPT, HOST_SCHEME, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, reason, webview_url_parts};
 
 /// The native view of a webview, which `place` shows.
 pub type View = Rc<Host>;
@@ -214,8 +217,21 @@ fn create(host: Rc<Host>, resources: Rc<Resources>, url: String) {
         // SAFETY: the host window is alive: `closed` is not set.
         unsafe { environment.CreateCoreWebView2Controller(hwnd, &made) }.inspect_err(|error| eprintln!("[webview] WebView2: {error}"))
     }));
+    let scheme = CoreWebView2CustomSchemeRegistration::new(HOST_SCHEME.to_string());
+    // SAFETY: `scheme` is owned exclusively here before it is handed to `options`.
+    unsafe {
+        scheme.set_treat_as_secure(true);
+        scheme.set_has_authority_component(true);
+        scheme.set_allowed_origins(vec!["*".to_string()]);
+    }
+    let options = CoreWebView2EnvironmentOptions::default();
+    // SAFETY: `options` is owned exclusively here before it is handed to WebView2.
+    unsafe {
+        options.set_scheme_registrations(vec![Some(scheme.into())]);
+    }
+    let options: ICoreWebView2EnvironmentOptions = options.into();
     // SAFETY: the completion handler runs on this thread from GPUI's message loop.
-    if let Err(error) = unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, None::<&ICoreWebView2EnvironmentOptions>, &created) } {
+    if let Err(error) = unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, Some(&options), &created) } {
         eprintln!("[webview] WebView2: {error}");
     }
 }
@@ -243,8 +259,8 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
         // Chromium's own keys (Ctrl+F, Ctrl+P, F5) stay off, as in Electron's webview; editing keys still work.
         settings.cast::<ICoreWebView2Settings3>()?.SetAreBrowserAcceleratorKeysEnabled(false)?;
 
-        // A filter's `*` matches any text, `/` included: the handler checks the host itself.
-        for filter in [format!("https://*.{HOST_SITE}/*"), format!("https://*.{RESOURCE_AUTHORITY}/*")] {
+        // A filter's `*` matches any text, `/` included: the handler checks the scheme and host itself.
+        for filter in [format!("{HOST_SCHEME}://*/*"), format!("https://*.{RESOURCE_AUTHORITY}/*")] {
             // The resources load in the host page's content iframe, which only source kinds (ICoreWebView2_22) reach.
             match webview.cast::<ICoreWebView2_22>() {
                 Ok(webview) => webview.AddWebResourceRequestedFilterWithRequestSourceKinds(&HSTRING::from(filter), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL)?,
@@ -267,7 +283,7 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
                 let mut source = PWSTR::null();
                 args.Source(&mut source)?;
                 // Only the host page talks to the workbench, not a site the top frame navigated to.
-                if !https_url_parts(&take_pwstr(source)).is_some_and(|(host, ..)| is_subdomain(&host, HOST_SITE)) {
+                if !webview_url_parts(&take_pwstr(source)).is_some_and(|(scheme, ..)| scheme == HOST_SCHEME) {
                     return Ok(());
                 }
                 let mut text = PWSTR::null();
@@ -348,16 +364,16 @@ unsafe fn answer(environment: &ICoreWebView2Environment, resources: &Resources, 
         let request = args.Request()?;
         let mut uri = PWSTR::null();
         request.Uri(&mut uri)?;
-        let Some((host, path, query)) = https_url_parts(&take_pwstr(uri)) else { return Ok(()) };
+        let Some((scheme, host, path, query)) = webview_url_parts(&take_pwstr(uri)) else { return Ok(()) };
         // Another host the filter's `*` matched gets no response and goes to the network.
-        if !is_subdomain(&host, HOST_SITE) && !is_subdomain(&host, RESOURCE_AUTHORITY) {
+        if scheme != HOST_SCHEME && (scheme != "https" || !is_subdomain(&host, RESOURCE_AUTHORITY)) {
             return Ok(());
         }
         let mut range = PWSTR::null();
         let range = request.Headers()?.GetHeader(w!("Range"), &mut range).ok().map(|()| take_pwstr(range));
         let deferral = args.GetDeferral()?;
         let environment = environment.clone();
-        resources.serve(&host, &path, &query, range, move |response| {
+        resources.serve(scheme, &host, &path, &query, range, move |response| {
             let _ = respond(&environment, &args, response).inspect_err(|error| eprintln!("[webview] WebView2: {error}"));
             let _ = deferral.Complete();
         });
