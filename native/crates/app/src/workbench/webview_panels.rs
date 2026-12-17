@@ -161,14 +161,16 @@ impl Workbench {
             }
             "$setOptions" => {
                 if let Some(panel) = self.webview_panel_mut(&handle) {
-                    let previous = frame_options(&panel.content_options);
-                    panel.content_options = arg(1);
+                    let options = arg(1);
+                    // webviewElement.ts `contentOptions`: skip the reload when every content option is equal.
+                    if options == panel.content_options {
+                        return Outcome::done();
+                    }
+                    panel.content_options = options;
                     if let Some(webview) = &panel.webview {
                         webview.set_local_resource_roots(local_resource_roots(&panel.content_options));
                     }
-                    if frame_options(&panel.content_options) != previous {
-                        panel.update_content();
-                    }
+                    panel.update_content();
                 }
             }
             "$postMessage" => {
@@ -1020,7 +1022,8 @@ impl WebviewPanel {
     /// webviewElement.ts `doUpdateContent`.
     pub(super) fn update_content(&mut self) {
         let Some(webview) = &mut self.webview else { return };
-        let (allow_scripts, allow_forms) = frame_options(&self.content_options);
+        let allow_scripts = self.content_options["enableScripts"] == true;
+        let allow_forms = self.content_options["enableForms"].as_bool().unwrap_or(allow_scripts);
         webview.send(
             "content",
             json!({
@@ -1033,14 +1036,6 @@ impl WebviewPanel {
             }),
         );
     }
-}
-
-/// The sandbox flags `update_content` sends to the host page: only a change to these needs the iframe reloaded
-/// (`webviewElement.ts` `contentOptions`); `localResourceRoots` updates live and `enableCommandUris` is checked on click.
-fn frame_options(options: &Value) -> (bool, bool) {
-    let allow_scripts = options["enableScripts"] == true;
-    let allow_forms = options["enableForms"].as_bool().unwrap_or(allow_scripts);
-    (allow_scripts, allow_forms)
 }
 
 /// `localResourceRoots`; the extension host already put in the defaults.
@@ -1186,15 +1181,6 @@ mod tests {
         assert!(!key(45, false, false, false));
         // Cmd+B, Cmd+W and F1 go back through WebKit, which GPUI dispatches from the element.
         assert!(!key(66, false, true, false) && !key(87, false, true, false) && !key(112, false, false, false));
-    }
-
-    #[test]
-    fn frame_options_reloads_only_when_sandbox_flags_change() {
-        let base = json!({ "enableScripts": true, "localResourceRoots": [] });
-        assert_eq!(frame_options(&base), (true, true));
-        assert_eq!(frame_options(&json!({ "enableScripts": true, "enableForms": true, "enableCommandUris": true, "localResourceRoots": [{ "scheme": "file", "path": "/a" }] })), frame_options(&base));
-        assert_ne!(frame_options(&json!({ "enableScripts": false })), frame_options(&base));
-        assert_ne!(frame_options(&json!({ "enableScripts": true, "enableForms": false })), frame_options(&base));
     }
 
     #[gpui::test]

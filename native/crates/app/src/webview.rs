@@ -275,11 +275,6 @@ impl Resources {
     }
 
     /// Serves a file from `pre/` for the `vscode-webview://` host page.
-    #[cfg(any(target_os = "linux", test))]
-    fn host_response(&self, path: &str) -> Response {
-        self.read_host_file(path)
-    }
-
     fn read_host_file(&self, path: &str) -> Response {
         let name = path.trim_start_matches('/');
         // `join` puts a drive (`C:/`) or UNC path in place of pre_dir: only plain names stay inside it.
