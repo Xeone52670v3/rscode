@@ -560,7 +560,7 @@ pub fn contributes(manifest: &Value, feature: &str) -> bool {
 }
 
 /// `filterInstalledExtensions` default order: incompatible, outdated, restart required, the rest; in each group
-/// the running ones first, then language packs, then by name.
+/// the running ones and language packs first, then the rest; each by name.
 fn installed_order(extensions: Vec<&Extension>) -> Vec<&Extension> {
     let default_sort = |a: &&Extension, b: &&Extension| -> Ordering {
         let a_active = a.running || a.is_language_pack();

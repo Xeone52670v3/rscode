@@ -182,7 +182,7 @@ fn store_pages_merge_in_turns_or_by_install_count() {
 #[test]
 fn installed_order_sorts_multiple_language_packs_without_panicking() {
     let language_pack = |name: &str| local(name, json!({ "contributes": { "localizations": [{ "languageId": name }] } }), false, 0, false);
-    let extensions = vec![
+    let mut extensions = vec![
         local("disabled-extension", json!({}), false, 0, false),
         language_pack("lang-zh"),
         local("enabled-extension", json!({}), false, 0, true),
@@ -192,4 +192,10 @@ fn installed_order_sorts_multiple_language_packs_without_panicking() {
     let query = Query::parse("@installed");
     let ordered: Vec<String> = filter_local(&extensions, &query, None, NOW, None).iter().map(|extension| extension.name().to_owned()).collect();
     assert_eq!(ordered, ["enabled-extension", "lang-de", "lang-fr", "lang-zh", "disabled-extension"]);
+
+    // More than 20 entries in one group reaches driftsort's total-order check.
+    extensions.extend((0..25).rev().map(|index| language_pack(&format!("pack-{index:02}"))));
+    let ordered = filter_local(&extensions, &query, None, NOW, None);
+    assert_eq!(ordered.last().map(|extension| extension.name()), Some("disabled-extension"));
+    assert_eq!(ordered.len(), extensions.len());
 }
