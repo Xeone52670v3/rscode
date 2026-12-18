@@ -16,7 +16,7 @@ from urllib.request import urlopen
 
 REPO = "rokartur/rscode"
 WINGET_ID = "rokartur.RSCode"
-MANAGERS = {"deb": "apt-get", "rpm": "dnf", "flatpak": "flatpak", "snap": "snap", "nix": "nix"}
+MANAGERS = {"deb": "apt-get", "rpm": "dnf", "pacman": "pacman", "flatpak": "flatpak", "snap": "snap", "nix": "nix"}
 
 
 # Match the site's Rust orange, with a close xterm palette fallback.
@@ -174,7 +174,7 @@ def run(*args):
         status("Install", f"Installing RSCode with {name}")
 
     # Keep native transaction summaries and confirmation prompts visible.
-    if tool in ("apt-get", "dnf", "flatpak", "snap", "mv"):
+    if tool in ("apt-get", "dnf", "pacman", "flatpak", "snap", "mv"):
         subprocess.run(args, check=True)
     else:
         execute(args, name)
@@ -263,6 +263,8 @@ def linux_method(distro):
     minimum = {"debian": 13, "ubuntu": 24}.get(name)
     if minimum and version.isdecimal() and int(version) >= minimum:
         return "deb"
+    if name == "arch" or "arch" in distro.get("ID_LIKE", "").split():
+        return "pacman"
     return {"fedora": "rpm", "nixos": "nix"}.get(name)
 
 
@@ -272,6 +274,7 @@ def choose_method():
         ("AppImage", "AppImage", "Local executable"),
         ("deb", "DEB", "Debian / Ubuntu"),
         ("rpm", "RPM", "Fedora"),
+        ("pacman", "Pacman", "Arch Linux"),
         ("flatpak", "Flatpak", "Preview for this user"),
         ("snap", "Snap", "Preview with classic access"),
         ("nix", "Nix", "Profile with flakes"),
@@ -294,7 +297,7 @@ def choose_method():
         detail = textwrap.fill(description, width() - offset)
         detail = detail.replace("\n", "\n" + " " * offset)
         print(indent + (paint(detail, "2") if missing else detail))
-    prompt = "1-6 or q > " if width() < 30 else "Select 1-6 or q to quit > "
+    prompt = "1-7 or q > " if width() < 30 else "Select 1-7 or q to quit > "
     while True:
         answer = input(paint(f"\n  {prompt}", BOLD_ORANGE)).strip().lower()
         if answer == "q":
@@ -306,7 +309,7 @@ def choose_method():
                 return method
             status("Missing", f"Install {manager} first or choose another package.")
         else:
-            status("Error", "Enter a number from 1 to 6 or q to quit.")
+            status("Error", "Enter a number from 1 to 7 or q to quit.")
 
 
 def linux(arch):
@@ -319,7 +322,7 @@ def linux(arch):
     if not method or not shutil.which(MANAGERS[method]):
         method = choose_method()
     manager = MANAGERS.get(method)
-    status("Package", {"deb": "DEB", "rpm": "RPM"}.get(method, method))
+    status("Package", {"deb": "DEB", "rpm": "RPM", "pacman": "Pacman"}.get(method, method))
     if method == "nix":
         run("nix", "profile", "install", f"github:{REPO}")
         return "Run rscode to start."
@@ -342,8 +345,11 @@ def linux(arch):
         package.chmod(0o644)
         package.parent.chmod(0o711)
         prefix = [] if os.geteuid() == 0 else ["sudo"]
-        flags = ["--classic", "--dangerous"] if method == "snap" else []
-        run(*prefix, manager, "install", *flags, package)
+        if method == "pacman":
+            run(*prefix, manager, "-U", package)
+        else:
+            flags = ["--classic", "--dangerous"] if method == "snap" else []
+            run(*prefix, manager, "install", *flags, package)
     return "Run rscode to start."
 
 

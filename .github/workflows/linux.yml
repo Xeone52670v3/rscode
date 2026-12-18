@@ -49,7 +49,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config clang \
             libasound2-dev libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev \
-            libssl-dev libzstd-dev libdbus-1-dev libwebkit2gtk-4.1-dev libsecret-1-dev libkrb5-dev libxkbfile-dev file squashfs-tools zsync patchelf glib-networking libglib2.0-bin gsettings-desktop-schemas dpkg-dev rpm snapd flatpak ostree
+            libssl-dev libzstd-dev libdbus-1-dev libwebkit2gtk-4.1-dev libsecret-1-dev libkrb5-dev libxkbfile-dev file squashfs-tools zsync patchelf glib-networking libglib2.0-bin gsettings-desktop-schemas dpkg-dev rpm zstd snapd flatpak ostree
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -99,7 +99,7 @@ jobs:
       - name: Test AppImage offline on Jammy without system WebKitGTK
         if: matrix.format == 'appimage'
         run: port/tools/linux/test-appimage native/target/*.AppImage
-      - run: bun test port/tools/linux/store-packages.test.ts
+      - run: bun test port/tools/linux/pacman.test.ts port/tools/linux/store-packages.test.ts
         if: matrix.format == 'linux'
       - run: port/tools/linux/store-packages native/target/RSCode-linux-${{ matrix.arch }}
         if: matrix.format == 'linux'
@@ -112,6 +112,7 @@ jobs:
             native/target/RSCode-*-linux-${{ matrix.arch }}.AppImage.zsync
             native/target/RSCode-*-linux-${{ matrix.arch }}.deb
             native/target/RSCode-*-linux-${{ matrix.arch }}.rpm
+            native/target/RSCode-*-linux-${{ matrix.arch }}.pacman
             native/target/RSCode-*-linux-${{ matrix.arch }}.snap
             native/target/RSCode-*-linux-${{ matrix.arch }}.flatpak
             native/target/linux-${{ matrix.arch }}*.json
