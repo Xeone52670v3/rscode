@@ -58,7 +58,7 @@ Settings that upstream renamed are moved by `app/src/workbench/configuration_mig
 
 ## Storage
 
-`Storage` is upstream's `ItemTable` behind an in-memory map. A read never touches SQLite. A write updates the map and runs one SQLite statement at once, where upstream batches for 100 ms. On drop a healthy file is copied to `.backup`; a file that failed at runtime is rebuilt from the map.
+`Storage` is upstream's `ItemTable` behind an in-memory map. A read never touches SQLite. A write updates the map and runs one SQLite statement at once, where upstream batches for 100 ms. On close, a healthy connection publishes a checked SQLite snapshot to `.backup` if another publisher has not already taken the lock. Opening during exclusive recovery uses the same in-memory fallback and write replay as a busy SQLite open. A handle that detects corruption closes its connection and keeps its map in memory. A fresh opener can restore the backup once every disk handle has released its shared lock.
 
 | Scope | Field of `app/src/workbench.rs::Workbench` | File under the user data folder |
 |---|---|---|

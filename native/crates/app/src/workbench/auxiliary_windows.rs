@@ -480,7 +480,10 @@ impl Workbench {
             .bg(self.color("editor.background"))
             .text_color(self.color("foreground"))
             .text_size(px(13.))
-            .capture_any_mouse_down(cx.listener(|workbench, _, _, _| workbench.cancel_keybinding_repeat()))
+            .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, _, _| {
+                workbench.cancel_keybinding_repeat();
+                workbench.cancel_terminal_selection_on_press(event.button);
+            }))
             .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, _, _| workbench.repeat_modifiers_changed(event.modifiers)))
             .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, _, cx| workbench.key_up(event, cx)))
             .on_key_down(cx.listener(Self::tab_key_down))
@@ -652,7 +655,12 @@ impl Workbench {
                 });
                 let released = workbench.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left || !dragging_tab(&released, cx) {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let Some(owner) = released.upgrade() else { return };
+                    Workbench::defer_unhandled_terminal_release(&owner, cx);
+                    if owner.read(cx).editor_groups.dragged_tab.is_none() {
                         return;
                     }
                     let dragged = released.update(cx, |workbench, _| {

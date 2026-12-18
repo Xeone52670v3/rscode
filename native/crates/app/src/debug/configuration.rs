@@ -29,6 +29,17 @@ pub struct Launch {
 }
 
 impl Launch {
+    /// debugConfigurationManager.ts `getConfigurationNames(true)` counts hidden configurations,
+    /// but ignores compounds. The debug context only needs to know whether the first name exists.
+    pub fn has_configuration(workspace: &config::workspace::Workspace, configuration: &config::configuration::Configuration) -> bool {
+        workspace.folders.iter().filter_map(|folder| folder.local_path()).any(|folder| {
+            configuration
+                .folder_or_workspace_value("launch", folder)
+                .and_then(|launch| launch["configurations"].as_array())
+                .is_some_and(|configs| configs.iter().any(|config| config["name"].is_string()))
+        })
+    }
+
     /// The `launch` section as `Launch.getConfig` reads it; anything malformed counts as missing.
     pub fn from_section(section: Option<&Value>) -> Launch {
         let list = |key: &str| section.and_then(|section| section[key].as_array()).cloned().unwrap_or_default();
@@ -179,6 +190,47 @@ mod tests {
         assert_eq!(found[0].extension_id, "b.extra");
         debuggers(&[extension("c.untyped", false, json!([{ "label": "No Type" }]))]);
         assert_eq!(crate::perf::messages("c.untyped"), [(crate::notifications::Severity::Error, "Debugger 'type' can not be omitted and must be of type 'string'.".to_owned())]);
+    }
+
+    #[test]
+    fn launch_availability_matches_inspecting_the_workspace_layers() {
+        use config::configuration::{Configuration, Overrides};
+        use config::workspace::{Workspace, WorkspaceFolder};
+
+        let nested = std::path::Path::new("root/nested");
+        let workspace = Workspace::folder(nested.into());
+        let named = json!({ "configurations": [{ "name": "workspace" }] });
+        for (section, expected) in [
+            (None, true),
+            (Some(Value::Null), false),
+            (Some(json!({ "configurations": "invalid" })), false),
+            (Some(json!({ "configurations": [null, {}, { "name": 1 }], "compounds": [{ "name": "both" }] })), false),
+            (Some(json!({ "configurations": [false, { "name": "", "presentation": { "hidden": true } }] })), true),
+        ] {
+            let mut config = Configuration::default();
+            config.has_workspace = true;
+            config.workspace.set_value("launch", named.clone());
+            config.folders.push(("root".into(), Default::default()));
+            config.folders[0].1.set_value("launch", named.clone());
+            config.folders.push((nested.into(), Default::default()));
+            if let Some(section) = section {
+                config.folders[1].1.set_value("launch", section);
+            }
+            let inspected = config.inspect("launch", &Overrides { resource: Some(nested), override_identifier: None });
+            let launch = Launch::from_section(inspected.workspace_folder.value.or(inspected.workspace.value).as_ref());
+            assert_eq!(!launch.configurations.is_empty(), expected);
+            assert_eq!(Launch::has_configuration(&workspace, &config), expected);
+        }
+
+        let mut config = Configuration::default();
+        config.local_user.set_value("launch", named.clone());
+        config.workspace.set_value("launch", named);
+        assert!(!Launch::has_configuration(&workspace, &config));
+        config.has_workspace = true;
+        let mut mixed = Workspace::folder_uri(config::uri::Uri::parse("test:/remote").unwrap());
+        assert!(!Launch::has_configuration(&mixed, &config));
+        mixed.folders.push(WorkspaceFolder::file(nested.into(), "nested".into()));
+        assert!(Launch::has_configuration(&mixed, &config));
     }
 
     #[test]

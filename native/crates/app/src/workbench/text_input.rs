@@ -46,13 +46,17 @@ impl Workbench {
 
     /// fileCommands.ts `save`: the editor's model, also when clean (`force`).
     pub(super) fn save_editor(&mut self, index: usize, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
-        let document = self.editors.tab_model(index).document();
+        self.save_group_editor(self.editors.id, index, SaveOptions::default(), cx)
+    }
+
+    pub(super) fn save_group_editor(&mut self, group: u32, index: usize, options: SaveOptions, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let document = self.editors.editor_model(&self.editors.group_tabs(group).0[index]).document();
         let (scheme, path) = (document.scheme.clone(), document.path.clone());
         drop(document);
         if scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME {
             return self.save_notebook_editor(&path.to_string_lossy(), cx);
         }
-        self.save_model_with(scheme, path, SaveReason::Explicit, SaveOptions { force: true, ..SaveOptions::default() }, cx)
+        self.save_model_with(scheme, path, SaveReason::Explicit, SaveOptions { force: true, ..options }, cx)
     }
 
     /// `textFileService.save` of any open model, one without an editor too.

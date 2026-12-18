@@ -653,7 +653,7 @@ pub struct HostOptions<'a> {
 
 impl ExtensionHost {
     /// Starts the host and completes the handshake with `init_data` (an `IExtensionHostInitData`).
-    pub fn start(options: HostOptions, init_data: &serde_json::Value) -> anyhow::Result<Self> {
+    pub fn start(options: HostOptions, init_data: &impl serde::Serialize) -> anyhow::Result<Self> {
         anyhow::ensure!(!options.inbox.shutdown.is_closed(), "extension host session closed");
         check_bun_version(options.runtime)?;
         let mut lifetime = Some(HostLifetime::register()?);
@@ -685,7 +685,7 @@ impl ExtensionHost {
         result
     }
 
-    fn handshake(command: &mut Command, listener: &mut Listener, inbox: Inbox, init_data: &serde_json::Value, lifetime: &mut Option<HostLifetime>) -> anyhow::Result<Self> {
+    fn handshake(command: &mut Command, listener: &mut Listener, inbox: Inbox, init_data: &impl serde::Serialize, lifetime: &mut Option<HostLifetime>) -> anyhow::Result<Self> {
         let starting = StartingHost::spawn(command, &inbox)?;
         let stream = accept_with_timeout(listener, Duration::from_secs(30), &inbox.shutdown)?;
         let reader_stream = stream.try_clone()?;

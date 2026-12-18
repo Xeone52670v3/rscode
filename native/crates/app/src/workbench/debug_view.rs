@@ -141,7 +141,7 @@ impl Workbench {
 
     /// `CONTEXT_DEBUG_UX` `simple`: no session and no launch configuration, the welcome view instead of the debug views.
     pub(super) fn debug_ux_simple(&self) -> bool {
-        self.debug.state() == State::Inactive && self.debug.sessions.is_empty() && !self.workspace_folders().iter().any(|folder| !self.folder_launch(folder).configurations.is_empty())
+        self.debug.state() == State::Inactive && self.debug.sessions.is_empty() && !self.has_launch_configuration()
     }
 
     /// The container's own views whose `when` holds, in their `order`, with whether each starts collapsed.

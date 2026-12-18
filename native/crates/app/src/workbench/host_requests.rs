@@ -747,7 +747,7 @@ fn snippet_variable(name: &str, editor: &OpenEditor, languages: &Languages, star
     }
 }
 
-fn saved_already(saved: bool) -> futures::channel::oneshot::Receiver<bool> {
+pub(super) fn saved_already(saved: bool) -> futures::channel::oneshot::Receiver<bool> {
     let (sender, receiver) = futures::channel::oneshot::channel();
     _ = sender.send(saved);
     receiver

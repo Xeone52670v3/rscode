@@ -362,6 +362,38 @@ fn issue_173325_equal_scan_code_is_not_v() {
     assert_ne!(parse_keybinding("ctrl+v"), parse_keybinding("ctrl+[Equal]"));
 }
 
+/// preferences.contribution.ts `registerProfileScopedActions` gives the shortcut and palette the same condition.
+#[test]
+fn define_keybinding_uses_the_profile_resource_in_every_export() {
+    let profile = "vscode-userdata:/User/profiles/second/keybindings.json";
+    let check = |mut when: Option<Expr>| {
+        assert!(super::with_keybindings_resource(&mut when, profile));
+        assert_eq!(when, equals("resource", profile));
+        assert!(!super::with_keybindings_resource(&mut when, profile));
+    };
+    for os in [Os::Macintosh, Os::Windows, Os::Linux] {
+        let binding = super::default_keybindings_in(os, &[]).into_iter().find(|item| item.command == "editor.action.defineKeybinding").unwrap();
+        check(binding.when);
+    }
+    let command = crate::command_palette::menu(&[]).into_iter().find(|item| item.id == "editor.action.defineKeybinding").unwrap();
+    check(command.when);
+    check(command.precondition);
+}
+
+#[test]
+fn keybindings_resource_preserves_unrelated_conditions() {
+    for condition in [
+        Expr::deserialize("!(resource =~ /test/i && editorTextFocus)").unwrap(),
+        Expr::key_equals("resource", json!("vscode-userdata:/User/settings.json")),
+        Expr::key_equals("other", json!("vscode-userdata:/User/keybindings.json")),
+        Expr::key_equals("resource", json!("file:///User/keybindings.json")),
+    ] {
+        let mut when = Some(condition.clone());
+        assert!(!super::with_keybindings_resource(&mut when, "vscode-userdata:/new/User/keybindings.json"));
+        assert_eq!(when, Some(condition));
+    }
+}
+
 /// The macOS table; Windows has `windows_default_table_binds_ctrl_keys`, Linux `linux_default_table_binds_ctrl_keys`.
 #[test]
 fn default_table_binds_the_editor_and_palette_keys() {

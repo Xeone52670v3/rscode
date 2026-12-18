@@ -335,6 +335,14 @@ fn is_subdomain(host: &str, site: &str) -> bool {
     host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.'))
 }
 
+/// Compare the sender with the `vscode-webview:` origin assigned to this webview by `host_page_url`.
+/// `url::Url::origin()` returns a fresh `Origin::Opaque` on every parse of a non-special scheme, so compare the
+/// scheme, host and port directly.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn is_host_page(expected: &url::Url, sender: &str) -> bool {
+    url::Url::parse(sender).is_ok_and(|url| url.scheme() == HOST_SCHEME && url.host_str().is_some() && url.host_str() == expected.host_str() && url.port() == expected.port())
+}
+
 /// base/browser/iframe.ts `parentOriginHash`: SHA-256 of `{"parentOrigin":…,"salt":…}` in base 32, 52 digits.
 pub fn parent_origin_hash(parent_origin: &str, salt: &str) -> String {
     let data = json!({ "parentOrigin": parent_origin, "salt": salt }).to_string();
@@ -912,6 +920,18 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_messages_use_the_origin_assigned_to_the_view() {
+        let page = host_page_url("view", "salt", "extension");
+        let expected = url::Url::parse(&page).unwrap();
+        assert!(is_host_page(&expected, &page));
+        assert!(!is_host_page(&expected, &host_page_url("other", "other-salt", "extension")));
+        assert!(!is_host_page(&expected, &page.replace("vscode-webview:", "https:")));
+        assert!(!is_host_page(&expected, &page.replace("vscode-webview:", "http:")));
+        assert!(!is_host_page(&expected, &page.replace("/index.html", ":8443/index.html")));
+        assert!(!is_host_page(&expected, "about:blank"));
+    }
 
     #[test]
     fn hashes_the_parent_origin_as_index_html_checks_it() {

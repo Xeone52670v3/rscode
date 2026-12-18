@@ -38,9 +38,42 @@ pub fn window_logs_path(user_data: &Path) -> PathBuf {
     user_data.join("logs").join(SESSION_START.get_or_init(|| logs_folder_name(SystemTime::now()))).join("window1")
 }
 
+/// localProcessExtensionHost.ts `_performHandshake` serializes the descriptions only when the host is ready.
+/// Keep the window's overrides separate from the borrowed manifests so `json!` never copies their trees.
+pub struct InitData<'a> {
+    pub fields: Value,
+    extensions: InitExtensions<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitExtensions<'a> {
+    version_id: u32,
+    all_extensions: Vec<&'a Value>,
+    activation_events: serde_json::Map<String, Value>,
+    my_extensions: Vec<Value>,
+}
+
+impl serde::Serialize for InitData<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let fields = self.fields.as_object().expect("init data is an object");
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, value) in fields {
+            if key == "extensions" {
+                map.serialize_entry(key, &self.extensions)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
 /// `IExtensionHostInitData` for a desktop window. Telemetry identifiers are placeholders the app replaces with
 /// `MainThreadStorage::telemetry_info`; exthost-probe keeps them.
-pub fn init_data(paths: &SessionPaths, extensions: &[ScannedExtension], version: &str) -> Value {
+pub fn init_data<'a>(paths: &SessionPaths, extensions: &'a [ScannedExtension], version: &str) -> InitData<'a> {
     let descriptions: Vec<&Value> = extensions.iter().map(|e| &*e.description).collect();
     let ids: Vec<Value> = extensions.iter().map(|e| extension_identifier(&e.id)).collect();
     // ImplicitActivationEvents.createActivationEventsMap: lowercase ids, extensions without events left out.
@@ -52,7 +85,7 @@ pub fn init_data(paths: &SessionPaths, extensions: &[ScannedExtension], version:
         }
     }
     let workspace = paths.workspace.map(workspace_identity);
-    json!({
+    let fields = json!({
         "version": version,
         "quality": null,
         "parentPid": std::process::id(),
@@ -69,12 +102,7 @@ pub fn init_data(paths: &SessionPaths, extensions: &[ScannedExtension], version:
             "extensionLogLevel": [],
         },
         "workspace": workspace,
-        "extensions": {
-            "versionId": 1,
-            "allExtensions": descriptions,
-            "activationEvents": activation_events,
-            "myExtensions": ids,
-        },
+        "extensions": null, // Filled in place by Serialize to preserve wire order.
         "telemetryInfo": {
             "sessionId": "someValue.sessionId",
             "machineId": "someValue.machineId",
@@ -92,7 +120,8 @@ pub fn init_data(paths: &SessionPaths, extensions: &[ScannedExtension], version:
         // tests turn both off.
         "consoleForward": { "includeStack": true, "logNative": false },
         "uiKind": 1,
-    })
+    });
+    InitData { fields, extensions: InitExtensions { version_id: 1, all_extensions: descriptions, activation_events, my_extensions: ids } }
 }
 
 /// `MainThreadWorkspace.getWorkspaceData` for `$initializeWorkspace`, with the fields `init_data` gave the workspace.
@@ -119,8 +148,8 @@ pub fn workspace_data_of(workspace: &Workspace) -> Value {
     data
 }
 
-pub fn workspace_data(init: &Value, workspace: &Workspace) -> Value {
-    let mut data = init["workspace"].clone();
+pub fn workspace_data(init: &InitData<'_>, workspace: &Workspace) -> Value {
+    let mut data = init.fields["workspace"].clone();
     data["folders"] = folders_data(workspace);
     data
 }
@@ -966,16 +995,44 @@ mod tests {
     }
 
     #[test]
+    fn init_data_borrows_only_this_windows_manifests_in_scan_order() {
+        let paths = SessionPaths { app_root: Path::new("/app"), user_data: Path::new("/user"), workspace: None };
+        let extensions = [
+            ScannedExtension { id: "Pub.Z".into(), location: PathBuf::new(), description: json!({ "main": "./index.js", "activationEvents": ["onUri"], "displayName": "Z \"quoted\"\n🦀" }).into() },
+            ScannedExtension { id: "pub.a".into(), location: PathBuf::new(), description: json!({ "name": "a" }).into() },
+        ];
+        let mut init = init_data(&paths, &extensions, "1.151.0");
+        init.fields["environment"]["isExtensionDevelopmentDebug"] = json!(true);
+        init.fields["consoleForward"]["includeStack"] = json!(false);
+        for (index, extension) in extensions.iter().enumerate() {
+            assert!(std::ptr::eq(init.extensions.all_extensions[index], extension.description.as_ref()));
+        }
+        let mut expected = init.fields.clone();
+        expected["extensions"] = json!({
+            "versionId": 1,
+            "allExtensions": [&*extensions[0].description, &*extensions[1].description],
+            "activationEvents": { "pub.z": ["onUri:pub.z"] },
+            "myExtensions": [extension_identifier("Pub.Z"), extension_identifier("pub.a")],
+        });
+        assert_eq!(serde_json::to_vec(&init).unwrap(), serde_json::to_vec(&expected).unwrap());
+
+        let other = serde_json::to_value(init_data(&paths, &extensions[1..], "1.151.0")).unwrap();
+        assert_eq!(other["extensions"]["allExtensions"], json!([&*extensions[1].description]));
+        assert_eq!(other["extensions"]["myExtensions"], json!([extension_identifier("pub.a")]));
+        assert_eq!(other["extensions"]["activationEvents"], json!({}));
+    }
+
+    #[test]
     fn workspace_data_lists_every_folder() {
         let file = std::env::temp_dir().join(format!("session-test-{}.code-workspace", std::process::id()));
         std::fs::write(&file, r#"{ "folders": [{ "path": "a" }, { "path": "b", "name": "Second" }] }"#).unwrap();
         let workspace = Workspace::from_file(file.clone());
         let paths = SessionPaths { app_root: Path::new("/app"), user_data: Path::new("/user"), workspace: Some(&workspace) };
         let init = init_data(&paths, &[], "1.147.0");
-        assert_eq!(init["environment"]["appName"], "RSCode");
+        assert_eq!(init.fields["environment"]["appName"], "RSCode");
         let name = format!("session-test-{} (Workspace)", std::process::id());
-        assert_eq!(init["workspace"]["name"], name);
-        assert_eq!(init["workspace"]["configuration"], file_uri(&file));
+        assert_eq!(init.fields["workspace"]["name"], name);
+        assert_eq!(init.fields["workspace"]["configuration"], file_uri(&file));
         let data = workspace_data(&init, &workspace);
         assert_eq!(data["folders"][1]["name"], "Second");
         assert_eq!(data["folders"][1]["index"], 1);

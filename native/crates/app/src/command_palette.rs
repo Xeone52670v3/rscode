@@ -312,6 +312,12 @@ pub fn menu(extensions: &[ScannedExtension]) -> Vec<MenuItem> {
         precondition: Expr::deserialize(available),
         source: None,
     });
+    append_extensions(&mut items, extensions);
+    items
+}
+
+/// Add explicit menu entries first, then commands without an entry, in registration order.
+pub fn append_extensions(items: &mut Vec<MenuItem>, extensions: &[ScannedExtension]) {
     let mut commands: Vec<MenuItem> = Vec::new();
     for extension in extensions {
         for command in contributed_commands(extension) {
@@ -341,7 +347,6 @@ pub fn menu(extensions: &[ScannedExtension]) -> Vec<MenuItem> {
             items.push(command);
         }
     }
-    items
 }
 
 /// `contributes.commands` as `MenuRegistry.addCommand` gets them: the `enablement` is the precondition.

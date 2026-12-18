@@ -20,7 +20,7 @@ use objc2_foundation::{NSData, NSDictionary, NSError, NSHTTPURLResponse, NSObjec
 use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview};
+use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview, is_host_page};
 
 /// The native view of a webview, which `place` shows.
 pub type View = Retained<WKWebView>;
@@ -192,7 +192,8 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     unsafe { configuration.preferences().setElementFullscreenEnabled(true) };
     // SAFETY: a getter on the configuration made above, on the main thread.
     let content = unsafe { configuration.userContentController() };
-    let bridge = MessageHandler::new(mtm, resources);
+    let origin = url::Url::parse(&url).expect("host page URL");
+    let bridge = MessageHandler::new(mtm, resources, origin);
     // SAFETY: main thread; the controller retains `bridge` and the script, and MESSAGE_HANDLER is added once per configuration.
     unsafe {
         content.addScriptMessageHandler_name(ProtocolObject::from_ref(&*bridge), &NSString::from_str(MESSAGE_HANDLER));
@@ -415,7 +416,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "CodeGpuiWebviewMessageHandler"]
-    #[ivars = Rc<Resources>]
+    #[ivars = MessageState]
     struct MessageHandler;
 
     // SAFETY: the superclass is NSObject, which implements NSObjectProtocol.
@@ -425,17 +426,30 @@ define_class!(
     unsafe impl WKScriptMessageHandler for MessageHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            // SAFETY: WebKit passes a valid message; `frameInfo` and its `request` are retained objects it keeps alive.
+            let (main_frame, url) = unsafe {
+                let frame = message.frameInfo();
+                (frame.isMainFrame(), frame.request().URL())
+            };
+            if !main_frame || !url.and_then(|url| url.absoluteString()).is_some_and(|url| is_host_page(&self.ivars().origin, &url.to_string())) {
+                return;
+            }
             // SAFETY: WebKit passes a valid message; `body` returns a retained object.
             let body = unsafe { message.body() };
             let Ok(text) = body.downcast::<NSString>() else { return };
-            self.ivars().receive(&text.to_string());
+            self.ivars().resources.receive(&text.to_string());
         }
     }
 );
 
+struct MessageState {
+    resources: Rc<Resources>,
+    origin: url::Url,
+}
+
 impl MessageHandler {
-    fn new(mtm: MainThreadMarker, resources: Rc<Resources>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(resources);
+    fn new(mtm: MainThreadMarker, resources: Rc<Resources>, origin: url::Url) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MessageState { resources, origin });
         // SAFETY: `init` of NSObject on the object allocated above, whose ivars are set.
         unsafe { msg_send![super(this), init] }
     }

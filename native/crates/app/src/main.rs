@@ -296,6 +296,7 @@ fn main() -> anyhow::Result<()> {
     perf::mark("code/didScanExtensions");
     // Artur: user extensions live in ~/.rscode/extensions, the default user data dir's extensions folder.
     let extensions_folder = flag_value("--extensions-dir").map_or_else(|| user_data.join("extensions"), PathBuf::from);
+    #[cfg(windows)]
     configure_unc_access(&user_data, &extensions_folder);
     // code/electron-main/main.ts `initServices` makes the extensions folder; the extensions watcher watches it.
     std::fs::create_dir_all(&extensions_folder)?;
@@ -659,7 +660,10 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 workbench.extension_host_debug = host_debug.clone();
                 workbench.proposed_api = proposed_api.clone();
                 workbench.cli_profile = cli_profile.clone();
-                workbench.load_keybindings(keybindings::default_keybindings(&extensions), keybindings_file.clone());
+                let defaults = keybindings::default_keybindings(&extensions);
+                // QuickAccess already built the core menu. Complete it before binding the profile's keybindings URI.
+                command_palette::append_extensions(&mut workbench.quick_access.menu, &extensions);
+                workbench.load_keybindings(defaults, keybindings_file.clone());
                 // The watchers' errors prompt on a later turn (workspace_watcher.rs `watch_errors`), after
                 // `restore_workspace_state` below.
                 workbench.watch_settings_files(window, cx);
@@ -669,7 +673,6 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 workbench.start_keybindings_watcher(cx);
                 workbench.start_system_wide_keybindings(cx);
                 workbench.register_update_actions(window, cx);
-                workbench.set_command_palette_menu(command_palette::menu(&extensions));
                 workbench.menus.extend(menus::extension_menus(&extensions));
                 workbench.command_icons = menus::command_icons(&extensions);
                 workbench.submenu_icons = menus::submenu_icons(&extensions);
@@ -919,17 +922,49 @@ fn icon_theme_follows_workbench_icon_theme() {
     std::fs::remove_dir_all(&user_home).unwrap();
 }
 
+/// Before the first window only the default profile's settings can override these startup defaults.
+/// Use the same JSONC parser as Settings::load_user without building a separate registry and context keys.
+fn startup_settings(user_data: &Path) -> config::model::ConfigurationModel {
+    let Ok(content) = std::fs::read_to_string(user_data.join("User/settings.json")) else { return Default::default() };
+    config::model::parse_content(&content, None, &Default::default()).model
+}
+
+#[test]
+fn startup_settings_match_the_default_profile() {
+    let root = std::env::temp_dir().join(format!("rscode-startup-settings-{}", std::process::id()));
+    let user = root.join("User");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&user).unwrap();
+    for content in [
+        None,
+        Some(r#"{ /* JSONC */ "window.restoreWindows": "preserve", "window.restoreFullscreen": true, "application.shellEnvironmentResolutionTimeout": 1.5, }"#),
+        Some(r#"{ "window.restoreWindows": 42, "window.restoreFullscreen": "true", "application.shellEnvironmentResolutionTimeout": null }"#),
+        Some(r#"{ "[rust]": { "window.restoreWindows": "none", "window.restoreFullscreen": true, "application.shellEnvironmentResolutionTimeout": 2 } }"#),
+    ] {
+        if let Some(content) = content {
+            std::fs::write(user.join("settings.json"), content).unwrap();
+        }
+        let startup = startup_settings(&root);
+        let full = Settings::load(Registry::with_extensions(&[]), user.clone(), None);
+        for (key, default) in [("window.restoreWindows", json!("all")), ("window.restoreFullscreen", json!(false)), ("application.shellEnvironmentResolutionTimeout", json!(10))] {
+            assert_eq!(startup.get_value(Some(key)).or(Some(default)), full.get_value(Some(key), &Overrides::default()), "{key} in {content:?}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// windowsMainService.ts `getPathsToOpen` at startup: the last session's windows open for a start without paths, and
 /// next to the command line's paths or the documents Finder hands the app with `window.restoreWindows` `preserve`.
 fn last_session_windows(user_data: &Path, cli_paths: bool, opens_documents: bool) -> Vec<windows_state::WindowState> {
-    let user_settings = Settings::load(Registry::with_extensions(&[]), user_data.join("User"), None);
-    let setting = user_settings.get_value(Some("window.restoreWindows"), &Overrides::default()).and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_else(|| "all".into());
+    let user_settings = startup_settings(user_data);
+    let setting = user_settings.get_value(Some("window.restoreWindows"));
+    let setting = setting.as_ref().and_then(|value| value.as_str()).unwrap_or("all");
     if (cli_paths || opens_documents) && setting != "preserve" {
         return Vec::new();
     }
-    let restore_fullscreen = user_settings.get_value(Some("window.restoreFullscreen"), &Overrides::default()) == Some(json!(true));
+    let restore_fullscreen = user_settings.get_value(Some("window.restoreFullscreen")) == Some(json!(true));
     let (last_active, opened) = windows_state::load(user_data);
-    let mut windows = windows_state::to_restore(&setting, last_active, opened);
+    let mut windows = windows_state::to_restore(setting, last_active, opened);
     // windowsStateHandler.ts `getNewWindowState`: fullscreen comes back only with `window.restoreFullscreen`.
     for ui in windows.iter_mut().filter_map(|window| window.ui.as_mut()).filter(|ui| ui.mode == windows_state::FULLSCREEN && !restore_fullscreen) {
         ui.mode = windows_state::NORMAL;
@@ -1003,6 +1038,7 @@ fn open_shared_storage(shared_data: Option<PathBuf>) -> anyhow::Result<storage::
 }
 
 /// app.ts "UNC Host Allowlist" from the user's settings, and main.ts `allowWindowsUNCPath` of the extensions folder.
+#[cfg(windows)]
 fn configure_unc_access(user_data: &Path, extensions_folder: &Path) {
     let user_settings = Settings::load(Registry::with_extensions(&[]), user_data.join("User"), None);
     let setting = |key: &str| user_settings.get_value(Some(key), &Overrides::default());
@@ -1021,8 +1057,7 @@ fn configure_unc_access(user_data: &Path, extensions_folder: &Path) {
 #[cfg(unix)]
 fn apply_shell_env(force_disable: bool, user_data: &Path) -> Option<String> {
     let env: std::collections::HashMap<String, String> = std::env::vars_os().filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))).collect();
-    let user_settings = Settings::load(Registry::with_extensions(&[]), user_data.join("User"), None);
-    let timeout = shell_env::resolution_timeout(user_settings.get_value(Some("application.shellEnvironmentResolutionTimeout"), &Overrides::default()));
+    let timeout = shell_env::resolution_timeout(startup_settings(user_data).get_value(Some("application.shellEnvironmentResolutionTimeout")));
     match shell_env::resolve_shell_env(&env, force_disable, timeout) {
         Some(Ok(resolved)) => {
             for (key, value) in resolved {

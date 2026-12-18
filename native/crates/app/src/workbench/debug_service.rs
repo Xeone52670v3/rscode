@@ -457,9 +457,11 @@ impl Workbench {
     /// The launch.json of a workspace folder (`Launch.getConfig`: the folder's value of the `launch` setting).
     pub(crate) fn folder_launch(&self, folder: &std::path::Path) -> Launch {
         let settings = self.settings.lock().unwrap();
-        let overrides = config::configuration::Overrides { resource: Some(folder), override_identifier: None };
-        let inspected = settings.configuration.inspect("launch", &overrides);
-        Launch::from_section(inspected.workspace_folder.value.or(inspected.workspace.value).as_ref())
+        Launch::from_section(settings.configuration.folder_or_workspace_value("launch", folder))
+    }
+
+    pub(super) fn has_launch_configuration(&self) -> bool {
+        self.workspace().is_some_and(|workspace| Launch::has_configuration(workspace, &self.settings.lock().unwrap().configuration))
     }
 
     pub(crate) fn workspace_folders(&self) -> Vec<PathBuf> {

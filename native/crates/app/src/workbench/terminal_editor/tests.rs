@@ -1322,3 +1322,68 @@ fn new_with_profile_creates_the_named_profile(cx: &mut TestAppContext) {
     });
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// terminalMenus.ts `getTerminalActionBarArgs` (rscode#1056): the panel's chevron opens the New Terminal dropdown,
+/// not the profile picker. A Copilot or Claude profile comes first, the default profile is marked, the same
+/// profiles split from a submenu, and a profile item creates its terminal in the panel.
+#[gpui::test]
+fn the_new_terminal_chevron_opens_the_profiles_dropdown(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let (sender, _messages) = std::sync::mpsc::channel();
+    let dir = std::env::temp_dir().join(format!("code-gpui-new-dropdown-{}", std::process::id()));
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(sender), cx));
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    let shell = if cfg!(windows) { format!("{}\\System32\\cmd.exe", std::env::var("windir").unwrap()) } else { "/bin/cat".to_owned() };
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.auxiliary_windows.main_window = Some(window.window_handle());
+        let profiles = serde_json::json!({ "Named": { "path": shell }, "Claude Shell": { "path": shell } });
+        workbench.settings.lock().unwrap().update_value_derived(&crate::terminal::profiles::setting("profiles"), Some(&profiles)).unwrap();
+        workbench.settings.lock().unwrap().update_value_derived(&crate::terminal::profiles::setting("defaultProfile"), Some(&serde_json::json!("Named"))).unwrap();
+        workbench.execute_command("terminal.focus", Vec::new(), window, cx);
+    });
+    let initial_id = workbench.read_with(cx, |workbench, _| workbench.terminal_view.active_instance_id().unwrap());
+    cx.run_until_parked();
+    let chevron = workbench.read_with(cx, |workbench, cx| workbench.drawn_action_bar_item_bounds("terminal", "new-profile", cx));
+    cx.simulate_mouse_down(chevron.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+    let actions = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().expect("mouse down opens the dropdown").levels[0].actions.clone());
+    cx.simulate_mouse_up(chevron.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+    let title = |action: &MenuAction| match action {
+        MenuAction::Command { title, .. } | MenuAction::Submenu { title, .. } => title.clone(),
+        MenuAction::Separator => "---".to_owned(),
+    };
+    let titles: Vec<String> = actions.iter().map(title).collect();
+    let submenu = titles.iter().position(|title| title == "Split Terminal with Profile").expect("the split submenu");
+    // The platform's default profiles that exist (bash on Linux) are listed beside the configured ones.
+    assert_eq!(titles[..6], ["New Terminal", "New Terminal Window", "Split Terminal", "---", "Claude Shell", "---"]);
+    let named = titles.iter().position(|title| title == "Named (Default)").expect("the default profile is marked");
+    assert!(named < submenu && !titles[6..submenu].contains(&"---".to_owned()), "{titles:?}");
+    let MenuAction::Submenu { actions: split, .. } = &actions[submenu] else { unreachable!() };
+    assert_eq!(split.iter().map(title).collect::<Vec<_>>(), titles[4..submenu].iter().filter(|title| *title != "---").cloned().collect::<Vec<_>>());
+    for title in ["Select Default Profile", "Configure Terminal Settings"] {
+        assert_eq!(titles[submenu..].iter().filter(|label| *label == title).count(), 1, "{titles:?}");
+    }
+    assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.find_id(|owner| matches!(owner, Owner::Terminal(TerminalInput::Profiles { .. }))).is_none()), "no picker");
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.run_context_menu_item(0, named, false, window, cx));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.context_menu.is_none()), "selecting the profile closes the dropdown");
+    workbench.read_with(cx, |workbench, _| {
+        let id = workbench.terminal_view.group_active_instance_id().expect("the profile opens in the panel");
+        assert_ne!(id, initial_id);
+        assert_eq!(workbench.terminal_view.instance(id).unwrap().launch.executable, Path::new(&shell));
+    });
+    for key in ["enter", "space"] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            let focus = workbench.action_bar_focus("terminal", "new-profile", cx);
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).unwrap() });
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.context_menu.is_some(), "{key} opens the dropdown");
+            workbench.hide_context_menu(window, cx);
+        });
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

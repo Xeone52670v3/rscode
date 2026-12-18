@@ -9,7 +9,10 @@ const rules: Record<string, Rule[]> = {
 		[/^(workspaces_file|empty_window_backups)$/, /^Backups(?:\/workspaces\.json)?$/, 'workspace backup path'],
 		[/^read_workspaces$/, /^folders$/, 'workspace backup JSON property'],
 	],
-	'main.rs': [[/^(open_window|last_session_windows)$/, /^User$/, 'user settings directory']],
+	'main.rs': [
+		[/^open_window$/, /^User$/, 'user settings directory'],
+		[/^startup_settings$/, /^User\/settings\.json$/, 'default profile settings path'],
+	],
 	'windows_state.rs': [[/^storage_file$/, /^User\/globalStorage\/storage\.json$/, 'window state storage path']],
 	'power/windows.rs': [
 		[/^workstation_locked$/, /^default$/, 'Win32 desktop name'],

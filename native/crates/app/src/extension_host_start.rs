@@ -203,17 +203,17 @@ fn run_extension_host(
     let paths = SessionPaths { app_root: &app_root, user_data: &user_data, workspace: workspace.as_ref() };
     let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
     let mut init = init_data(&paths, &extensions, &crate::VERSION);
-    init["quality"] = json!(product::quality());
+    init.fields["quality"] = json!(product::quality());
     // localProcessExtensionHost.ts: console stacks are forwarded unless a packaged (built) stable build runs.
-    init["consoleForward"]["includeStack"] = json!(!(product::is_bundled(&app_root) && product::is_stable()));
+    init.fields["consoleForward"]["includeStack"] = json!(!(product::is_bundled(&app_root) && product::is_stable()));
     // StateService of main.ts: `storage.json` in the global storage folder.
     let global_storage = user_data.join("User/globalStorage");
     std::fs::create_dir_all(&global_storage)?;
-    init["telemetryInfo"] = storage.telemetry_info(&mut FileStorage::open(&global_storage.join("storage.json")));
+    init.fields["telemetryInfo"] = storage.telemetry_info(&mut FileStorage::open(&global_storage.join("storage.json")));
     if let Some(development) = &development {
-        development.add_to_init_data(&mut init);
+        development.add_to_init_data(&mut init.fields);
     }
-    init["environment"]["isExtensionDevelopmentDebug"] = json!(host_debug.port.is_some());
+    init.fields["environment"]["isExtensionDevelopmentDebug"] = json!(host_debug.port.is_some());
     let waker = inbox.waker();
     let host = match launch.process {
         HostProcess::Runtime(runtime) => {
@@ -227,7 +227,7 @@ fn run_extension_host(
         #[cfg(test)]
         HostProcess::Silent(opened) => {
             let (host, peer) = ExtensionHost::silent(inbox);
-            opened.send((init.clone(), peer))?;
+            opened.send((serde_json::to_value(&init)?, peer))?;
             host
         }
     };
@@ -255,7 +255,6 @@ fn run_extension_host(
     perf::mark("code/willStartExtensionHost");
     session.start(&extensions, workspace.as_ref().map(|workspace| workspace_data(&init, workspace)))?;
     perf::mark("code/didStartExtensionHost");
-    // A copy of every manifest (3 MB for the built-ins); the loop below runs for the window's life.
     drop(init);
     // No timeout: a host paused in a debugger answers once it runs on.
     let reply = session.request("ExtHostExtensionService", "$test_latency", vec![Arg::Json(json!(7))], None)?;

@@ -49,6 +49,9 @@ pub(super) struct MenuLevel {
     pub(super) parent: Option<usize>,
 }
 
+/// An `Action`'s `run`: what a menu item does in place of running its command.
+pub(super) type ItemRun = std::rc::Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
+
 pub struct ContextMenu {
     /// The root menu and its open submenus; keys go to the last.
     pub(super) levels: Vec<MenuLevel>,
@@ -64,6 +67,8 @@ pub struct ContextMenu {
     mouse_up_enabled: bool,
     /// `menuActionOptions.arg` and `getActionsContext`, passed to the command that runs.
     pub(super) args: Vec<Value>,
+    /// The items that run an action of their own instead of their command (an `Action` with a `run`), by item id.
+    pub(super) item_runs: HashMap<String, ItemRun>,
     /// A split button's dropdown: the workspace storage key that remembers the command run from it
     /// (`DropdownWithDefaultActionViewItem`'s `onWillRun`).
     pub(super) primary_action_storage_key: Option<String>,
@@ -165,6 +170,7 @@ impl Workbench {
             alt: window.modifiers().alt,
             mouse_up_enabled: false,
             args,
+            item_runs: HashMap::new(),
             primary_action_storage_key: None,
             remember_primary_action: false,
             add_tab_button: None,
@@ -443,6 +449,7 @@ impl Workbench {
             _ => id.clone(),
         };
         let args = menu.args.clone();
+        let item_run = menu.item_runs.get(&id).cloned();
         if let Some(key) = menu.primary_action_storage_key.as_ref().filter(|_| menu.remember_primary_action) {
             self.workspace_storage.lock().unwrap().set(key, id.clone());
         }
@@ -455,10 +462,18 @@ impl Workbench {
         self.hide_context_menu(window, cx);
         self.extensions_viewlet.menu_store = menu_store;
         self.appearance_editor.menu_terminal = menu_terminal;
-        let outcome = self.execute_command(&id, args, window, cx);
+        let outcome = match item_run {
+            Some(run) => {
+                run(self, window, cx);
+                None
+            }
+            None => Some(self.execute_command(&id, args, window, cx)),
+        };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
-        super::keyboard::report_failure(outcome, cx);
+        if let Some(outcome) = outcome {
+            super::keyboard::report_failure(outcome, cx);
+        }
     }
 
     /// The menu over a block that takes every mouse down outside it and hides the menu (`blockMouse`).

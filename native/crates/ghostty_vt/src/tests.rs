@@ -8,6 +8,10 @@ fn text(term: &Term, line: i32) -> String {
     term.row(Line(line)).iter().map(|cell| cell.c).collect::<String>().trim_end().to_owned()
 }
 
+fn viewport_text(term: &Term, row: usize) -> String {
+    term.viewport_rows()[row].iter().map(|cell| cell.c).collect::<String>().trim_end().to_owned()
+}
+
 #[test]
 fn printed_text_and_sgr_reach_the_cells() {
     let mut term = term(10, 3);
@@ -129,4 +133,97 @@ fn osc_colors_override_the_defaults() {
     assert_eq!(overrides[1], Some(Rgb { r: 255, g: 0, b: 0 }));
     assert_eq!(overrides[256], None);
     assert!(String::from_utf8(term.take_effects().pty_write).unwrap().starts_with("\x1b]10;rgb:0101/0101/0101"));
+}
+
+#[test]
+fn synchronized_output_holds_painted_colors_while_queries_see_live_colors() {
+    let mut term = term(8, 2);
+    term.advance(b"\x1b]4;1;#ff0000\x07\x1b[31mred\x1b[?2026h");
+    term.advance(b"\x1b]4;1;#00ff00\x07\x1b]4;1;?\x07");
+    let reply = String::from_utf8(term.take_effects().pty_write).unwrap();
+    assert!(reply.starts_with("\x1b]4;1;rgb:0000/ffff/0000"), "{reply:?}");
+    assert_eq!(term.color_overrides()[1], Some(Rgb { r: 255, g: 0, b: 0 }));
+    term.advance(b"\x1b[?2026l");
+    assert_eq!(term.color_overrides()[1], Some(Rgb { r: 0, g: 255, b: 0 }));
+}
+
+#[test]
+fn synchronized_output_holds_previous_frame_and_cursor_until_end_marker() {
+    let mut term = term(20, 3);
+    term.advance(b"frame1\x1b[?2026$p");
+    assert_eq!(String::from_utf8(term.take_effects().pty_write).unwrap(), "\x1b[?2026;2$y");
+    assert!(!term.is_render_held());
+    assert_eq!(viewport_text(&term, 0), "frame1");
+
+    // Begin synchronized output, hide the cursor, clear the screen and write a partial frame.
+    term.advance(b"\x1b[?2026h\x1b[?25l\x1b[2J\x1b[Hpartial\x1b[?2026$p");
+    let effects = term.take_effects();
+    assert_eq!(String::from_utf8(effects.pty_write).unwrap(), "\x1b[?2026;1$y");
+    assert!(!effects.render_hold_released);
+    assert!(term.is_render_held());
+    assert!(term.mode().contains(TermMode::SYNCHRONIZED_OUTPUT));
+    assert_eq!(viewport_text(&term, 0), "frame1");
+    assert_eq!(term.cursor().point, Point::new(Line(0), Column(7)));
+    assert_eq!(term.render_cursor().point, Point::new(Line(0), Column(6)));
+    assert_eq!(term.cursor_style().shape, CursorShape::Block);
+
+    // Finish the frame and end synchronized output.
+    term.advance(b" frame2\x1b[?25h\x1b[?2026l");
+    let effects = term.take_effects();
+    assert!(effects.render_hold_released);
+    assert!(!term.is_render_held());
+    assert!(!term.mode().contains(TermMode::SYNCHRONIZED_OUTPUT));
+    assert_eq!(viewport_text(&term, 0), "partial frame2");
+    assert_eq!(term.render_cursor().point, Point::new(Line(0), Column(14)));
+    assert_eq!(term.cursor_style().shape, CursorShape::Block);
+}
+
+#[test]
+fn synchronized_output_back_to_back_frames_latch_the_completed_frame() {
+    let mut term = term(20, 3);
+    term.advance(b"f1");
+    let _ = term.take_effects();
+
+    // Frame 2 finishes and frame 3 immediately begins in the same read chunk.
+    term.advance(b"\x1b[?2026h\x1b[2J\x1b[Hf2\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[Hhalf");
+    let effects = term.take_effects();
+    assert!(effects.render_hold_released);
+    assert!(term.is_render_held());
+    assert_eq!(viewport_text(&term, 0), "f2");
+    assert_eq!(term.render_cursor().point, Point::new(Line(0), Column(2)));
+}
+
+#[test]
+fn synchronized_output_release_scrollback_resize_and_reset() {
+    let mut term = term(20, 2);
+    term.advance(b"line0\r\nline1\r\nline2");
+    term.advance(b"\x1b[?2026h\x1b[2J\x1b[Hpartial");
+    assert!(term.is_render_held());
+    assert_eq!(viewport_text(&term, 0), "line1");
+    assert_eq!(viewport_text(&term, 1), "line2");
+
+    // Scrolling into scrollback while held reads the scrolled viewport, and returning restores the held frame.
+    term.scroll_display(Scroll::Delta(1));
+    assert_eq!(viewport_text(&term, 0), "line0");
+    term.scroll_display(Scroll::Bottom);
+    assert_eq!(viewport_text(&term, 0), "line1");
+
+    // Timeout fallback releases the hold and clears mode 2026 so a later ?2026h holds again.
+    assert!(term.release_render_hold());
+    assert!(!term.release_render_hold());
+    assert!(!term.is_render_held());
+    assert!(!term.mode().contains(TermMode::SYNCHRONIZED_OUTPUT));
+    assert_eq!(viewport_text(&term, 0), "partial");
+
+    term.advance(b"\x1b[?2026h\x1b[2J\x1b[Hnext");
+    assert!(term.is_render_held());
+    assert_eq!(viewport_text(&term, 0), "partial");
+    term.resize(24, 2);
+    assert!(!term.is_render_held());
+    assert_eq!(viewport_text(&term, 0), "next");
+
+    term.advance(b"\x1b[?2026h\x1b[2J\x1b[Hafter");
+    assert!(term.is_render_held());
+    term.reset();
+    assert!(!term.is_render_held());
 }

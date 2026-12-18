@@ -185,7 +185,6 @@ export function shellInvariant(file: string, symbol: string, english: string): s
 		case 'settings_import.rs#sources_in':
 			return matches(/^(User|Code|Cursor|VSCodium|\.(vscode(-oss)?|cursor)(-shared)?)$/, 'import source product or directory name');
 		case 'main.rs#configure_unc_access':
-		case 'main.rs#apply_shell_env':
 		case 'user_data_profile.rs#load':
 			return matches(/^User$/, 'user data subdirectory');
 		case 'profile_template.rs#export_template':

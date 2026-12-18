@@ -31,6 +31,19 @@ fn settings_editor_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, 
     (workbench, cx)
 }
 
+/// terminalActions.ts `ConfigureTerminalSettings` forces the UI even with the JSON editor preference.
+#[gpui::test]
+fn configure_terminal_settings_opens_the_filtered_ui_with_the_json_preference(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.close_modal_editor(window, cx);
+        workbench.update_user_setting("workbench.settings.editor", json!("json"));
+        drop(workbench.execute_command("workbench.action.terminal.openSettings", Vec::new(), window, cx));
+        assert!(workbench.settings_editor.open);
+        assert_eq!(workbench.settings_editor.search.value, "@feature:terminal");
+    });
+}
+
 /// listView.ts measures a dynamic row with `offsetHeight`: the next row starts a whole pixel count below.
 #[gpui::test]
 fn rows_advance_by_their_rounded_heights(cx: &mut TestAppContext) {

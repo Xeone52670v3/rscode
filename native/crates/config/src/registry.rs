@@ -570,11 +570,8 @@ impl Registry {
         if let Some(model) = &self.cached_default_model {
             return (**model).clone();
         }
-        let mut model = ConfigurationModel::default();
-        for key in self.keys.iter() {
-            model.set_value(key, self.properties[key].default.clone());
-        }
-        model
+        // configurations.ts resetConfigurationModel uses Object.keys. insert already keeps this list unique.
+        ConfigurationModel::from_unique_keys(&self.keys, |key| self.properties[key].default.clone())
     }
 
     /// Precomputed `config.*` context keys for `default_model()`, when cached.
@@ -758,6 +755,29 @@ mod tests {
         let properties = json!({ "app": { "type": "string", "default": "a", "scope": "application" }, "win": { "type": "string", "default": "a" } });
         let registry = registry(properties, &[json!({ "app": "b", "win": "b" })]);
         assert_eq!((&registry.property("app").unwrap().default, &registry.property("win").unwrap().default), (&json!("a"), &json!("b")));
+    }
+
+    #[test]
+    fn default_model_matches_set_value_in_registration_order() {
+        let mut registry = Registry::default();
+        registry.register_core_properties(&json!({
+            "z": { "default": 1 },
+            "z.child": { "default": 2 },
+            "editor.tabSize": { "default": 4 },
+            "[rust][js]": { "default": { "editor.tabSize": 2 } },
+            "[rust]": { "default": { "editor.tabSize": 3 } }
+        }));
+        registry.register_core_properties(&json!({ "z": { "default": 5 } }));
+        registry.finish();
+        let mut reference = ConfigurationModel::default();
+        for key in registry.keys() {
+            reference.set_value(key, registry.properties[key].default.clone());
+        }
+        let model = registry.default_model();
+        assert_eq!(model.to_json().to_string(), reference.to_json().to_string());
+        assert_eq!(model.get_value(Some("z")), Some(json!(5)));
+        assert_eq!(model.get_value(Some("z.child")), None);
+        assert_eq!(model.get_override_value(Some("editor.tabSize"), "rust"), Some(json!(3)));
     }
 
     /// configurations.test.ts `DefaultConfiguration` cases without events: the port builds the registry once per

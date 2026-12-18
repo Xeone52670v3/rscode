@@ -140,25 +140,48 @@ impl ConfigurationModel {
         let Some(override_contents) = self.contents_for_override_identifier(identifier).filter(|c| !c.is_empty()) else {
             return self.clone();
         };
-        let mut contents = Map::new();
-        let mut keys: Vec<String> = self.contents.keys().cloned().collect();
-        push_distinct(&mut keys, &override_contents.keys().cloned().collect::<Vec<_>>());
-        for key in keys {
-            let mut value = self.contents.get(&key).cloned();
-            if let Some(override_value) = override_contents.get(&key).filter(|v| is_truthy(v)) {
-                value = match (value, override_value) {
-                    (Some(Value::Object(mut base)), Value::Object(add)) => {
-                        merge_contents(&mut base, add);
-                        Some(Value::Object(base))
-                    }
-                    _ => Some(override_value.clone()),
-                };
+        let mut contents = self.contents.clone();
+        contents.extend(self.override_sections(override_contents));
+        ConfigurationModel { contents, keys: self.keys.clone(), overrides: self.overrides.clone(), raw: None }
+    }
+
+    /// createOverrideConfigurationModel replaces whole top-level sections, sharing all other sections.
+    pub(crate) fn override_sections(&self, mut sections: Map<String, Value>) -> Map<String, Value> {
+        sections.retain(|key, value| {
+            if !is_truthy(value) {
+                return false;
             }
-            if let Some(value) = value {
-                contents.insert(key, value);
+            if let (Some(Value::Object(base)), Value::Object(add)) = (self.contents.get(key), value) {
+                let mut merged = base.clone();
+                merge_contents(&mut merged, add);
+                *add = merged;
+            }
+            true
+        });
+        sections
+    }
+
+    /// A read cache needs neither the key list nor the raw input used by inspect and compare.
+    pub(crate) fn merge_for_read<'a>(&self, layers: impl Iterator<Item = &'a Self>) -> Self {
+        let mut contents = self.contents.clone();
+        let mut overrides = self.overrides.clone();
+        for layer in layers {
+            layer.merge_into(&mut contents, &mut overrides);
+        }
+        Self::new(contents, Vec::new(), overrides)
+    }
+
+    fn merge_into(&self, contents: &mut Map<String, Value>, overrides: &mut Vec<Override>) {
+        merge_contents(contents, &self.contents);
+        for other in &self.overrides {
+            match overrides.iter_mut().find(|o| o.identifiers == other.identifiers) {
+                Some(o) => {
+                    merge_contents(&mut o.contents, &other.contents);
+                    push_distinct(&mut o.keys, &other.keys);
+                }
+                None => overrides.push(other.clone()),
             }
         }
-        ConfigurationModel { contents, keys: self.keys.clone(), overrides: self.overrides.clone(), raw: None }
     }
 
     /// `merge(...others)`.
@@ -166,36 +189,26 @@ impl ConfigurationModel {
         let mut contents = self.contents.clone();
         let mut overrides = self.overrides.clone();
         let mut keys = self.keys.clone();
-        let mut raws = self.raws_or_self();
         for other in others {
-            raws.extend(other.raws_or_self());
-            if other.is_empty() {
-                continue;
-            }
-            merge_contents(&mut contents, &other.contents);
-            for other_override in &other.overrides {
-                match overrides.iter_mut().find(|o| o.identifiers == other_override.identifiers) {
-                    Some(o) => {
-                        merge_contents(&mut o.contents, &other_override.contents);
-                        push_distinct(&mut o.keys, &other_override.keys);
-                    }
-                    None => overrides.push(other_override.clone()),
-                }
-            }
+            other.merge_into(&mut contents, &mut overrides);
             push_distinct(&mut keys, &other.keys);
         }
-        let raw = (!raws.iter().all(|raw| matches!(raw, Raw::Model(_)))).then_some(raws);
+        // configurationModels.ts discards an all-model raw list. Only filtered inputs carry
+        // a raw dictionary, so avoid cloning every layer unless at least one needs it.
+        let raw = (self.raw.is_some() || others.iter().any(|other| other.raw.is_some())).then(|| {
+            let mut raws = Vec::with_capacity(1 + others.len());
+            for layer in std::iter::once(self).chain(others) {
+                match &layer.raw {
+                    Some(inputs) => raws.extend_from_slice(inputs),
+                    None => raws.push(Raw::Model(layer.clone())),
+                }
+            }
+            raws
+        });
         ConfigurationModel { contents, keys, overrides, raw }
     }
 
-    fn raws_or_self(&self) -> Vec<Raw> {
-        match &self.raw {
-            Some(raws) => raws.clone(),
-            None => vec![Raw::Model(ConfigurationModel { raw: None, ..self.clone() })],
-        }
-    }
-
-    fn contents_for_override_identifier(&self, identifier: &str) -> Option<Map<String, Value>> {
+    pub(crate) fn contents_for_override_identifier(&self, identifier: &str) -> Option<Map<String, Value>> {
         let mut identifier_only = None;
         let mut contents: Option<Map<String, Value>> = None;
         let mut merge = |add: &Map<String, Value>| match &mut contents {
@@ -216,12 +229,25 @@ impl ConfigurationModel {
         contents
     }
 
+    /// Build a model in registration order when the caller already guarantees distinct keys.
+    pub(crate) fn from_unique_keys(keys: &[String], value: impl Fn(&str) -> Value) -> Self {
+        let mut model = Self { keys: keys.to_vec(), ..Self::default() };
+        for key in keys {
+            model.set_contents(key, value(key));
+        }
+        model
+    }
+
     /// `setValue(key, value)`.
     pub fn set_value(&mut self, key: &str, value: Value) {
-        add_to_value_tree(&mut self.contents, key, value, &mut |_| {});
         if !self.keys.iter().any(|k| k == key) {
             self.keys.push(key.to_owned());
         }
+        self.set_contents(key, value);
+    }
+
+    fn set_contents(&mut self, key: &str, value: Value) {
+        add_to_value_tree(&mut self.contents, key, value, &mut |_| {});
         if is_override_key(key) {
             let override_contents = self.contents[key].as_object().cloned().unwrap_or_default();
             let identifiers = override_identifiers_from_key(key);
@@ -763,6 +789,21 @@ mod tests {
         let actual = m.override_for("x");
         assert_eq!((Value::Object(actual.contents), actual.keys), (json!({ "a": 3, "c": 1, "b": 1 }), strings(&["a", "c"])));
         assert_eq!(m.keys_for_override_identifier("x"), strings(&["a", "b"]));
+    }
+
+    #[test]
+    fn merge_keeps_raw_layers_in_order_only_when_filtered() {
+        let base = model(json!({ "a": 1 }), &["a"], vec![]);
+        let plain = base.merge(&[model(json!({ "b": 2 }), &["b"], vec![])]);
+        assert!(plain.raw.is_none());
+
+        let filtered = parse(json!({ "a": 3, "b": 4 }), ParseFilter { skip_unregistered: true, ..Default::default() });
+        assert!(filtered.is_empty());
+        let mixed = plain.merge(&[filtered]);
+        let merged = mixed.merge(&[model(json!({ "b": 5 }), &["b"], vec![])]);
+        assert_eq!(merged.keys, strings(&["a", "b"]));
+        assert_eq!(merged.get_value(None), Some(json!({ "a": 1, "b": 5 })));
+        assert_eq!(merged.raw_configuration().get_value(None), Some(json!({ "a": 3, "b": 5 })));
     }
 
     #[test]

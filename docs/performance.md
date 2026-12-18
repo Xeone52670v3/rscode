@@ -4,7 +4,7 @@
 
 The goal: the fastest code editor there is, with every feature of VS Code 1.151.0. Fastest means ahead on every benchmark we can run (startup, input latency, frame time, scroll, open a large file, search, terminal throughput, quit) and the lowest memory (RSS, peak footprint, footprint at idle), against Zed and against every smaller native editor we can measure. A feature is never cut to win a number: the port stays 1:1, and the work goes into making the feature cheap.
 
-The targets are two editors today. VS Code 1.148.0 is the floor: the port must not be worse on a budget, and one budget is ([idle CPU](#whole-app-measured-from-outside)). Zed is the bar for a native editor: the port must be ahead of it, and level is a gap. RSS at 90 s may be up to 1.2 times Zed's, for the extension host process Zed does not have ([Zed](#zed)). Another editor joins as a reference through `port/tools/perf/bench`, the way Zed did.
+The release benchmark compares RSCode with VS Code, Zed, Winc and Wu. VS Code 1.148.0 is the floor: the port must not be worse on a budget, and one budget is ([idle CPU](#whole-app-measured-from-outside)). Zed is the bar for a native editor: the port must be ahead of it, and level is a gap. RSS at 90 s may be up to 1.2 times Zed's, for the extension host process Zed does not have ([Zed](#zed)).
 
 ## Budgets
 
@@ -52,6 +52,16 @@ Terminal throughput, time to open a large file and search time have no number an
 Zed is installed on the Studio (`/Applications/Zed.app`), and `port/tools/perf/bench` runs it with its own arguments through `port/tools/perf/bench-zed`. The first run, with the numbers, the definitions for Zed and the command, is in `port/notes.md` ("Benchmarks", Zed comparison). The latest run (`port/notes.md`, "Zed gate, peak memory") is ahead of Zed or within the margin on every metric but RSS at 90 s (326 against 271 MiB): the extension host is a second process (bun, about 135 MiB RSS) that Zed does not have. Artur, 2026-12-11: `against.zed.rss_mib` is 1.2 for that process, so RSS at 90 s may be up to 1.2 times Zed's. The run of 2026-12-11 with Zed 1.32.0 (`port/results/project/benchmark.md`) is ahead on every metric but RSS at 90 s (270 against 143 MiB at the medians), which is bimodal in both apps (RSCode 128 to 320, Zed 141 to 270), so its medians fall on either side.
 
 `bun port/tools/perf/bench-check.ts <run.tsv> rscode zed` fails where the port is behind Zed in one run. The `against` object of `port/budgets.json` holds a ratio per reference and metric for a difference that is a decision. Frame times need a second method, because the headless tests of the port do not run Zed: the same scroll input in both windows and a sample of the main thread of each.
+
+### Run the release comparison
+
+On the macOS benchmark machine, install the five packaged apps in `/Applications` and run the following command from the repository root. To measure a build elsewhere, set `RSCODE`, `VSCODE`, `ZED`, `WINC` or `WU` to its window-owning executable inside the app bundle. The native editor releases are available from [Zed](https://github.com/zed-industries/zed/releases), [Winc](https://github.com/DEEIX-AI/Winc/releases) and [Wu](https://github.com/dstrml/wu/releases).
+
+```sh
+FOLDER="$(cd upstream && pwd)" port/tools/perf/bench > run.tsv
+```
+
+The runner opens the same folder in each editor, warms up each profile once, then alternates the five editors for five measured rounds. Record the app versions with the samples. In the release table, use a dash for the extension host footprint in Zed, Winc and Wu. The sampler identifies only the VS Code and RSCode extension hosts.
 
 ## Rules for hot paths
 

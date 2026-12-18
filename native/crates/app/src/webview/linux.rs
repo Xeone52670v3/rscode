@@ -7,7 +7,7 @@
 //! certificate the view's context trusts for resource hosts only, and tunnels every other host. A script message handler
 //! stands in for the window `message` event, as on macOS. GTK runs on GPUI's main thread, iterated by `pump_gtk`.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
@@ -37,7 +37,7 @@ use webkit2gtk::{
 };
 use x11::xlib;
 
-use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, PAGE_KEY, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, reason};
+use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, PAGE_KEY, RESOURCE_AUTHORITY, Resources, Response, Webview, is_host_page, is_subdomain, reason};
 
 /// The view of a webview, which `place` shows.
 pub type View = Rc<Offscreen>;
@@ -764,13 +764,30 @@ impl Native {
 
         let content = UserContentManager::new();
         content.register_script_message_handler(MESSAGE_HANDLER);
-        content.connect_script_message_received(Some(MESSAGE_HANDLER), move |_, result| {
-            let Some(text) = result.js_value().map(|value| value.to_string()) else { return };
-            resources.receive(&text);
-        });
         content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
 
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
+        // The host of the committed page: `uri()` names a requested page from the start of its load, while the old document
+        // still runs, so only `Committed` says which document is the one posting.
+        let origin = url::Url::parse(&url).expect("host page URL");
+        let committed = Rc::new(Cell::new(false));
+        web.connect_load_changed({
+            let committed = committed.clone();
+            move |web, event| {
+                if event == webkit2gtk::LoadEvent::Committed {
+                    committed.set(web.uri().is_some_and(|uri| is_host_page(&origin, &uri)));
+                }
+            }
+        });
+        content.connect_script_message_received(Some(MESSAGE_HANDLER), move |_, result| {
+            // Only the host page talks to the workbench, not a site the top frame navigated to, as windows.rs checks the source.
+            // shortcut: WebKitGTK 2.x gives no sender frame, so a cross-origin subframe of the host page is not told apart; check the frame once the API has it.
+            if !committed.get() {
+                return;
+            }
+            let Some(text) = result.js_value().map(|value| value.to_string()) else { return };
+            resources.receive(&text);
+        });
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
         load_with_http_rules(&web, &content, url);

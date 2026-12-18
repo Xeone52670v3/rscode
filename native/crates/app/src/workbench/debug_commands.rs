@@ -532,7 +532,7 @@ impl Workbench {
         self.disassembly_list_context(window, context);
         let language = self.editors.active().filter(|editor| editor.document().scheme == "file").map(|editor| editor.document().language_id.clone());
         context.insert("languageSupportsDisassembleRequest".into(), json!(language.is_some_and(|language| self.debug.debuggers.iter().any(|debugger| debugger.interested_in_language(&language)))));
-        let simple = state == State::Inactive && !self.workspace_folders().iter().any(|folder| !self.folder_launch(folder).configurations.is_empty());
+        let simple = state == State::Inactive && !self.has_launch_configuration();
         context.insert("debugUx".into(), json!(if simple { "simple" } else { "default" }));
         for setting in ["debug.toolBarLocation", "debug.hideLauncherWhileDebugging"] {
             context.insert(format!("config.{setting}"), self.setting(setting));

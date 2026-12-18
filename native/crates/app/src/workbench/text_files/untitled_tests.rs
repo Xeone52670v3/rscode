@@ -136,6 +136,176 @@ impl Drop for Untitled<'_> {
     }
 }
 
+/// editorGroupView.ts doHandleCloseConfirmation: a cancelled or failed Save As vetoes the close.
+#[gpui::test]
+fn a_close_waits_for_save_as_to_succeed(cx: &mut TestAppContext) {
+    let mut s = untitled("close-waits-for-save-as", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    s.new_untitled_file(None);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-2", "draft");
+    let target = s.dir.join("saved.txt");
+    let directory = s.dir.join("User");
+    for destination in [None, Some(directory)] {
+        close_save_as(&mut s, destination);
+        assert!(s.read(|w| w.editors.active().is_some_and(|e| e.is_dirty() && e.document().lines[0] == "draft")));
+        assert!(!target.exists());
+    }
+    close_save_as(&mut s, Some(target.clone()));
+    assert_eq!(std::fs::read(target).unwrap(), b"draft");
+    assert!(s.read(|w| w.editors.editors.len() == 1 && w.editors.editors[0].document().path == Path::new("Untitled-1")));
+
+    let associated = s.dir.join("appeared.txt");
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.api_open_editor(&[json!({ "scheme": "untitled", "path": associated.to_string_lossy() })], window, cx).unwrap();
+        w.readonly_overrides.insert(("file".into(), associated.clone()), true);
+    });
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    s.workbench.update(s.cx, |w, cx| w.close_custom_dialog(0, cx)); // Save
+    s.cx.run_until_parked();
+    assert!(s.read(|w| w.dialogs.iter().any(|dialog| dialog.dialog.message.contains("marked as read-only"))));
+    std::fs::write(&associated, "appeared while confirming").unwrap();
+    s.workbench.update(s.cx, |w, cx| w.close_custom_dialog(0, cx)); // Save Anyway cannot approve replacing this new file.
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(&associated).unwrap(), b"appeared while confirming");
+    assert!(s.is_dirty(&associated));
+}
+
+fn close_save_as(s: &mut Untitled<'_>, destination: Option<PathBuf>) {
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    s.workbench.update(s.cx, |w, cx| w.close_custom_dialog(0, cx)); // Save
+    s.cx.run_until_parked();
+    s.cx.simulate_new_path_selection(|_| destination.clone());
+    s.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn close_save_as_preserves_a_dirty_hard_link_destination(cx: &mut TestAppContext) {
+    let mut s = untitled("close-save-hard-link", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    let target = s.dir.join("original.txt");
+    let alias = s.dir.join("alias.txt");
+    std::fs::write(&target, "original").unwrap();
+    std::fs::hard_link(&target, &alias).unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.skip_dialogs = false;
+        w.open_file(target.clone(), true, window, cx);
+        w.update_model("file", &target, "unsaved changes", false, cx);
+    });
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "draft");
+    close_save_as(&mut s, Some(alias));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    assert!(s.is_dirty("Untitled-1"));
+}
+
+#[gpui::test]
+fn close_save_as_checks_target_and_waits_for_the_standard_participants(cx: &mut TestAppContext) {
+    let mut s = untitled("close-save-participants", r#"{ "window.dialogStyle": "custom", "workbench.editor.closeEmptyGroups": false, "editor.formatOnSave": true, "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } }"#, cx);
+    let target = s.dir.join("existing.txt");
+    std::fs::write(&target, "old").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(target.clone(), true, window, cx);
+        w.skip_dialogs = false;
+        w.language_features.register("$registerCodeActionSupport", vec![json!(7), json!("*"), json!({}), json!("test"), json!("test.ext"), json!(true)]);
+        let register = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: "$registerCommand".into(), args: vec![json!("test.unrelatedCommand")] };
+        drop(w.handle_host_request(register, window, cx));
+    });
+    crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&s.workbench, s.cx);
+    s.set_value("Untitled-1", "draft");
+    s.new_untitled_file(None);
+    s.workbench.update(s.cx, |w, cx| { w.editors.activate(0); w.editors_changed(cx); });
+    let (origin, tab, other) = s.read(|w| {
+        let active = w.editors.active().expect("draft tab");
+        assert!(active.is_dirty() && active.document().is("untitled", Path::new("Untitled-1")));
+        (w.editors.id, active.model_id, w.groups_in_grid_order().into_iter().find(|&group| group != w.editors.id).unwrap())
+    });
+    let mut pending = s.workbench.update(s.cx, |w, cx| w.save_model_with("file".into(), target.clone(), crate::workbench::auto_save::SaveReason::Explicit, super::SaveOptions { force: true, ..Default::default() }, cx));
+    s.cx.run_until_parked();
+    let provider = |s: &Untitled<'_>| s.host.try_iter().find(|m| m.method == "$provideCodeActions" && m.args[3]["only"] == "source.organizeImports").expect("save should request the standard source action");
+    let ordinary = provider(&s);
+    s.workbench.update_in(s.cx, |w, window, cx| w.focus_group(other, window, cx));
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    assert!(s.read(|w| w.editors.model("file", &target).is_none()), "only the in-flight save reserves the file");
+    s.workbench.update_in(s.cx, |w, window, cx| w.focus_group(origin, window, cx));
+    close_save_as(&mut s, Some(target.clone()));
+    assert!(s.is_dirty("Untitled-1"), "a pending target save must not consume the draft");
+    assert!(!s.host.try_iter().any(|m| m.method == "$provideCodeActions" && m.args[3]["only"] == "source.organizeImports"));
+    ordinary.reply.unwrap().send(Ok(json!({ "actions": [] }))).unwrap();
+    s.cx.run_until_parked();
+    assert!(matches!(pending.try_recv(), Ok(Some(false))));
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.focus_group(other, window, cx);
+        w.open_file(target.clone(), true, window, cx);
+        w.focus_group(origin, window, cx);
+    });
+    close_save_as(&mut s, Some(target.clone()));
+    assert!(s.is_dirty("Untitled-1"), "a clean but open target is not overwritten by closing");
+
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "unsaved target", false, cx));
+    close_save_as(&mut s, Some(target.clone()));
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert!(s.is_dirty("Untitled-1"));
+    assert_eq!(s.read(|w| w.editors.model("file", &target).unwrap().document().lines[0].clone()), "unsaved target");
+
+    let saved = s.dir.join("saved.txt");
+    let edit = |uri: &Value, text, column| json!({ "edits": [{ "resource": uri, "textEdit": { "range": { "startLineNumber": 1, "startColumn": column, "endLineNumber": 1, "endColumn": column }, "text": text } }] });
+    close_save_as(&mut s, Some(saved.clone()));
+    let action = provider(&s);
+    action.reply.unwrap().send(Ok(json!({ "cacheId": 1, "actions": [
+        { "title": "First", "kind": "source.organizeImports", "edit": edit(&action.args[1], "!", 6) },
+        { "title": "Second", "kind": "source.organizeImports", "cacheId": [1, 1] }
+    ] }))).unwrap();
+    s.cx.run_until_parked();
+    let resolve = s.host.try_iter().find(|m| m.method == "$resolveCodeAction").expect("resolve second action");
+    resolve.reply.unwrap().send(Ok(json!({ "command": { "id": "test.unrelatedCommand" } }))).unwrap();
+    s.cx.run_until_parked();
+    assert!(!s.host.try_iter().any(|m| m.method == "$executeContributedCommand"));
+    assert!(!saved.exists() && s.is_dirty("Untitled-1"));
+
+    close_save_as(&mut s, Some(saved.clone()));
+    let late = provider(&s);
+    s.set_value("Untitled-1", "new draft");
+    late.reply.unwrap().send(Ok(json!({ "actions": [{ "title": "Late", "kind": "source.organizeImports", "edit": edit(&late.args[1], "late ", 1) }] }))).unwrap();
+    s.cx.run_until_parked();
+    assert!(!saved.exists());
+    assert_eq!(s.read(|w| w.editors.active().unwrap().document().lines[0].clone()), "new draft");
+
+    let opened = s.dir.join("opened-while-saving.txt");
+    std::fs::write(&opened, "old").unwrap();
+    close_save_as(&mut s, Some(opened.clone()));
+    let waiting = provider(&s);
+    s.workbench.update_in(s.cx, |w, window, cx| w.open_file(opened.clone(), true, window, cx));
+    waiting.reply.unwrap().send(Ok(json!({ "actions": [] }))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(opened).unwrap(), b"old");
+    assert!(s.is_dirty("Untitled-1"));
+    s.workbench.update(s.cx, |w, cx| { w.editors.activate(0); w.editors_changed(cx); });
+
+    s.workbench.update(s.cx, |w, _| w.language_features.register("$registerDocumentFormattingSupport", vec![json!(9), json!("*"), json!({ "value": "test.ext" }), json!("Formatter")]));
+    close_save_as(&mut s, Some(saved.clone()));
+    let action = provider(&s);
+    assert_eq!(action.args[1]["scheme"], "untitled", "close prepares the draft, not a staged destination");
+    assert!(!saved.exists());
+    assert!(s.is_dirty("Untitled-1"), "close must await the participant");
+    action.reply.unwrap().send(Ok(json!({ "actions": [
+        { "title": "First", "kind": "source.organizeImports", "edit": edit(&action.args[1], "!", 10) },
+        { "title": "Second", "kind": "source.organizeImports", "edit": edit(&action.args[1], "ordered ", 1) }
+    ] }))).unwrap();
+    s.cx.run_until_parked();
+    assert!(!saved.exists());
+    let formatter = s.host.try_iter().find(|m| m.method == "$provideDocumentFormattingEdits").expect("the write waits for formatting");
+    s.workbench.update_in(s.cx, |w, window, cx| w.focus_group(other, window, cx));
+    s.host_messages();
+    formatter.reply.unwrap().send(Ok(json!([edit(&formatter.args[1], "formatted ", 1)["edits"][0]["textEdit"]]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(saved).unwrap(), b"formatted ordered new draft!");
+    assert!(s.read(|w| w.editors.id == other && w.editors.active().unwrap().document().is("file", &target) && w.close_tab_index(origin, tab).is_none() && w.editors.group_tabs(origin).0.len() == 2));
+    let actual = s.read(|w| crate::host_sync::snapshot_id(w.editors.active().unwrap()));
+    assert!(!s.host.try_iter().any(|m| (m.method == "$acceptDocumentsAndEditorsDelta" && m.args[0].get("newActiveEditor").is_some_and(|id| id.as_str() != Some(actual.as_str())))
+        || (m.method == "$acceptEditorTabModel" && m.args[0].as_array().into_iter().flatten().any(|group| group["groupId"] == origin && group["isActive"] == true))),
+        "removing the draft may resend the real active editor, never the temporary group");
+}
+
 #[gpui::test]
 fn revert_and_close_discards_only_the_active_editor_without_a_prompt(cx: &mut TestAppContext) {
     let mut untitled = untitled("revert-and-close", "{}", cx);

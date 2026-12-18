@@ -459,6 +459,10 @@ impl Workbench {
     /// Preview with `preview` or an edit that needs confirmation), then its command runs unless the edit was not
     /// applied; a failed command is an error notification. With `retrigger` an automatic request follows.
     pub(super) fn apply_code_action(&mut self, item: CodeActionItem, set: Rc<CodeActionSet>, retrigger: bool, preview: bool, window: AnyWindowHandle, cx: &mut Context<Self>) -> Task<()> {
+        self.apply_code_action_in_save(item, set, (retrigger, preview), window, None, cx)
+    }
+
+    fn apply_code_action_in_save(&mut self, item: CodeActionItem, set: Rc<CodeActionSet>, (retrigger, preview): (bool, bool), window: AnyWindowHandle, close: Option<Rc<super::actions::CloseOrigin>>, cx: &mut Context<Self>) -> Task<()> {
         let supports_resolve = self.language_features.registration(item.handle).is_some_and(|registration| registration.supports_resolve);
         let resolve = match supports_resolve && item.action["edit"].is_null() && item.action["cacheId"].is_array() {
             true => Some(self.host.call("ExtHostLanguageFeatures", "$resolveCodeAction", vec![json!(item.handle), item.action["cacheId"].clone()])),
@@ -476,13 +480,33 @@ impl Workbench {
                     action["command"] = resolved["command"].clone();
                 }
             }
-            let applied = match action["edit"]["edits"].as_array().is_some_and(|edits| !edits.is_empty()) {
-                true => apply_code_action_edit(&workbench, action["edit"].clone(), action["title"].as_str().unwrap_or_default(), preview, window, cx).await,
-                false => true,
+            let applied = if let Some(guard) = &close {
+                workbench.update(cx, |w, cx| {
+                    if !guard.is_current(w) { return false }
+                    let edit = &action["edit"];
+                    // Only edits of the closing draft may run on this path, after resolution.
+                    let allowed = action["command"].is_null() && (edit.is_null() || edit["edits"].as_array().is_some_and(|edits| {
+                        edits.iter().all(|edit| edit["textEdit"].is_object() && edit["metadata"]["needsConfirmation"] != true && edit["textEdit"]["insertAsSnippet"] != true
+                            && super::host_requests::uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| scheme == "untitled" && path == guard.path))
+                    }));
+                    if allowed && (edit.is_null() || w.apply_workspace_text_edits(&edit["edits"], &Value::Null, files::operations::new_undo_group(), action["title"].as_str(), cx).is_ok()) {
+                        guard.changed(w);
+                        true
+                    } else {
+                        guard.rejected.set(true);
+                        w.notify_error("Save As stopped because a source action could not be applied to this draft safely.");
+                        false
+                    }
+                }).unwrap_or(false)
+            } else {
+                match action["edit"]["edits"].as_array().is_some_and(|edits| !edits.is_empty()) {
+                    true => apply_code_action_edit(&workbench, action["edit"].clone(), action["title"].as_str().unwrap_or_default(), preview, window, cx).await,
+                    false => true,
+                }
             };
             let command = window.update(cx, |_, window, cx| {
                 workbench.update(cx, |workbench, cx| {
-                    if !applied {
+                    if !applied || close.is_some() {
                         return None;
                     }
                     let command = action["command"]["id"].as_str()?;

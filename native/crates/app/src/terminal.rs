@@ -202,6 +202,8 @@ pub struct Processed {
     pub shell_events: Vec<ShellEvent>,
     /// The prompt input changed (`onDidChangeInput`).
     pub input_changed: bool,
+    /// A DEC 2026 synchronized output hold ended during this chunk.
+    pub render_hold_released: bool,
 }
 
 /// terminalProcessManager.ts `ErrorLaunchThresholdDuration`: an exit this soon after launch is a failed launch.
@@ -311,6 +313,7 @@ impl TerminalInstance {
     /// terminalInstance.ts `reuseTerminal`: the next process starts on a new line after `initial_text`, with input on
     /// again; the tab keeps its title and icon (`_staticTitle`, `_icon`) and shell integration its nonce.
     pub fn reuse(&mut self, launch: ShellLaunchConfig, initial_text: &str, colors: &colors::TerminalColors) -> Option<PtyReceiver> {
+        self.term.release_render_hold();
         self.process(b"\n\x1b[G", colors);
         self.process(initial_text.as_bytes(), colors);
         self.reset_ime();
@@ -373,11 +376,12 @@ impl TerminalInstance {
         let mut shell_events = Vec::new();
         let mut fed = 0;
         let mut input_changed = false;
+        let mut render_hold_released = false;
         for sequence in self.shell_integration.scan(&text) {
             if self.shell_integration.executing() && sequence.start > fed {
                 self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..sequence.start].to_owned()));
             }
-            self.feed(&text[fed..sequence.end], colors);
+            render_hold_released |= self.feed(&text[fed..sequence.end], colors);
             fed = sequence.end;
             if let Some(data) = sequence.payload.strip_prefix("99;") {
                 self.osc99_sequences.push(data.to_owned());
@@ -406,12 +410,12 @@ impl TerminalInstance {
         if self.shell_integration.executing() && fed < text.len() {
             self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..].to_owned()));
         }
-        self.feed(&text[fed..], colors);
+        render_hold_released |= self.feed(&text[fed..], colors);
         input_changed |= self.prompt_input.sync(&self.term);
         if input_changed && self.recording.is_some() {
             self.record(json!({ "type": "promptInputChange", "data": self.prompt_input.get_combined_string(false) }));
         }
-        Processed { text, shell_events, input_changed }
+        Processed { text, shell_events, input_changed, render_hold_released }
     }
 
     /// Keeps `commands` and `cwds` as the command and cwd detection capabilities do, then queues the event.
@@ -485,8 +489,8 @@ impl TerminalInstance {
     }
 
     /// The OSC 4, 10, 11 and 12 queries answer with the theme's colors and `CSI 14 t` with the cell size, so both
-    /// are set before the text is parsed.
-    fn feed(&mut self, text: &str, colors: &colors::TerminalColors) {
+    /// are set before the text is parsed. Returns whether a DEC 2026 render hold ended while parsing.
+    fn feed(&mut self, text: &str, colors: &colors::TerminalColors) -> bool {
         let rgb = |color: gpui::Rgba| {
             let byte = |channel: f32| (channel * 255.).round() as u8;
             Rgb { r: byte(color.r), g: byte(color.g), b: byte(color.b) }
@@ -502,6 +506,7 @@ impl TerminalInstance {
             self.sequence_title = Some(title).filter(|title| !title.is_empty());
         }
         self.bell |= effects.bell;
+        effects.render_hold_released
     }
 
     /// ClipboardAddon's `_setOrReportClipboard`: `?` queries the clipboard, anything else is base64 text for it.
@@ -744,6 +749,7 @@ impl TerminalInstance {
 
     /// xterm.js `clear`: the cursor's line becomes the buffer's first and the scrollback goes.
     pub fn clear(&mut self) {
+        self.term.release_render_hold();
         let cursor = self.term.cursor().point;
         self.scroll(Scroll::Bottom);
         // SU (no scrollback in a full scroll region), ED 3 and CUP, as xterm.js `clear` moves the lines.
