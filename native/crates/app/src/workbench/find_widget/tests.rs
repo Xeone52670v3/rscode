@@ -200,6 +200,37 @@ fn an_edit_through_another_editor_of_the_model_moves_the_cursor_before_the_highl
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A peek editor shares the model of the file it previews (referencesWidget.ts `_preview.setModel`). An edit through
+/// the file's tab shortens the line under the focused peek editor's cursor, as a reload from disk does; the next frame
+/// draws the selection highlights from the cursor the peek editor follows to the edit, not from a column past the end
+/// of the line.
+#[gpui::test]
+fn an_edit_through_the_tab_moves_the_focused_peek_editors_cursor_before_the_highlights(cx: &mut TestAppContext) {
+    use crate::editor::{EditReason, PeekOwner, Position, Selection};
+    let (workbench, cx, dir) = open_find(cx, "find-stale-peek-cursor", "the cat\nand the dog");
+    workbench.update(cx, |workbench, _| {
+        let tab = workbench.editors.active().unwrap();
+        let (tab_id, scheme, path) = (tab.model_id, tab.document().scheme.clone(), tab.document().path.clone());
+        let peek = &mut workbench.editors.show_in_peek_editor(PeekOwner::References, &scheme, &path, || unreachable!("the model is open")).editor;
+        peek.set_selections(vec![Selection::caret(Position::new(1, 11))]);
+        let peek_id = peek.model_id;
+        workbench.editors.zone_editor = Some((tab_id, peek_id));
+    });
+    workbench.update(cx, |workbench, _| {
+        let tab = workbench.editors.editors.first_mut().unwrap();
+        tab.execute_edits(vec![(Position::new(1, 3), Position::new(1, 11), String::new(), false)], None, EditReason::ApplyEdits);
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let (peek, head) = workbench.read_with(cx, |workbench, _| {
+        let active = workbench.editors.active().unwrap();
+        (active.peek_preview.is_some(), active.selection().head)
+    });
+    assert!(peek, "the focused peek editor is the active code editor");
+    assert_eq!((head.line, head.column), (1, 3), "the peek editor's cursor follows the edit to the end of \"and\"");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn open_find<'a>(cx: &'a mut TestAppContext, name: &str, text: &str) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext, std::path::PathBuf) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();

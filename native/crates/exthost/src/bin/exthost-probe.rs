@@ -135,6 +135,7 @@ fn main() -> anyhow::Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     drop(session);
+    exthost::wait_for_exits();
     let _ = std::fs::remove_dir_all(&user_data);
     let _: Value = report;
     Ok(())

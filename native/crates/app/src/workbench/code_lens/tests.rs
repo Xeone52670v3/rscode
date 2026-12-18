@@ -220,3 +220,31 @@ fn a_model_shown_again_draws_its_cached_lenses_at_once(cx: &mut TestAppContext) 
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.code_lenses.groups.len()), 0);
 }
+
+/// languageSelector.ts `score` is 0 for a model the host was not given: a notebook editor with no cell focused shows
+/// its `vscode-notebook-editor:` placeholder, and a `*` provider asked for it failed "Unable to retrieve document".
+#[gpui::test]
+fn no_provider_is_asked_for_a_notebook_editor_placeholder(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver) = open(cx);
+    assert_eq!(reply(&receiver, "$provideCodeLenses", |_| json!({ "lenses": [] }), cx), 1, "the text file asks the provider");
+    let uri = json!({ "scheme": "untitled", "authority": "", "path": "Untitled-1.ipynb", "query": "", "fragment": "" });
+    workbench.update_in(cx, |workbench, window, cx| {
+        let key = crate::notebook::uri_string(&uri);
+        workbench.host.notebooks.held.push(key.clone());
+        workbench.add_notebook(uri.clone(), "jupyter-notebook", &json!({ "cells": [], "metadata": {} }), false, cx);
+        workbench.show_notebook(&key, &json!({}), window, cx).unwrap();
+        workbench.host.notebooks.held.clear();
+    });
+    cx.executor().advance_clock(DELAY);
+    cx.run_until_parked();
+    let placeholder = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri());
+    assert_eq!(placeholder["scheme"], crate::notebook::NOTEBOOK_EDITOR_SCHEME);
+    assert_eq!(reply(&receiver, "$provideCodeLenses", |_| json!({ "lenses": [] }), cx), 0, "the placeholder does not");
+    let has_provider = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window).get("editorHasCodeLensProvider").cloned());
+    assert_eq!(has_provider, Some(json!(false)));
+    let answer = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_executeCodeLensProvider", vec![placeholder], window, cx));
+    cx.run_until_parked();
+    assert_eq!(reply(&receiver, "$provideCodeLenses", |_| json!({ "lenses": [] }), cx), 0, "nor does the execute command");
+    let Outcome::Pending(mut answer) = answer else { panic!("the command answers later") };
+    assert_eq!(answer.try_recv().ok().flatten().map(|result| result.ok()), Some(Some(json!([]))));
+}

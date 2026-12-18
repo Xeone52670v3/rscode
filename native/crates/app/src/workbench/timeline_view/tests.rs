@@ -169,7 +169,7 @@ fn two_selected_items_compare_older_against_newer(cx: &mut TestAppContext) {
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.click_timeline_row("git|old", Modifiers::default(), 1, window, cx);
         assert!(!item_menu(workbench, "git|old", window).0.contains(&"Compare Selected".to_string()));
-        workbench.click_timeline_row("git|new", Modifiers { platform: true, ..Modifiers::default() }, 1, window, cx);
+        workbench.click_timeline_row("git|new", crate::workbench::explorer_actions::list_multi_select_key(), 1, window, cx);
         assert_eq!(workbench.timeline.selected, ["git|old", "git|new"]);
         let (titles, context) = item_menu(workbench, "git|new", window);
         assert!(titles.contains(&"Compare Selected".to_string()));

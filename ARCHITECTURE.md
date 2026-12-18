@@ -17,13 +17,13 @@ Upstream VS Code is a checkout of the `1.151.0` release in `upstream/`. The buil
 One app process owns every window. `app/src/main.rs::main` is the entry point of the binary `rscode`. The same binary also runs in three short-lived modes, chosen at the top of `main`:
 
 - The CLI. `bin/<applicationName>` starts the binary with `ELECTRON_RUN_AS_NODE=1`, and `app/src/cli.rs::main` handles the command line as upstream's `cli.ts` does. Extension commands (`--install-extension`) run in that process (`app/src/cli_process.rs`). Other command lines start the app.
-- The second instance. `app/src/launch.rs::send_to_running_instance` sends the arguments to the first instance over `<user data>/<version>-main.sock` and exits. The first instance listens with `app/src/launch.rs::listen` and opens the windows in `app/src/launch.rs::handle_launches`.
+- The second instance. `app/src/launch.rs::send_to_running_instance` sends the arguments to the first instance over the socket named by `app/src/launch.rs::socket_path` and exits. The first instance listens with `app/src/launch.rs::listen` and opens the windows in `app/src/launch.rs::handle_launches`.
 - The update helper. `app/src/update/install.rs::apply_update` waits for the app to quit, replaces the bundle and starts the app again. `app/src/update.rs` finds and downloads the update.
 
 Each window has its own child processes:
 
 - The extension host: one Bun process per window (Node with `--node`). A thread named `exthost-session` owns the connection (`app/src/extension_host_start.rs::run_extension_host`). See "Extension host bridge".
-- Terminals: one shell per terminal behind a pty (`app/src/terminal/pty.rs::Pty`, ConPTY in `app/src/terminal/pty/conpty.rs`). Two threads per terminal read the pty and wait for the exit.
+- Terminals: one shell per terminal behind a pty (`app/src/terminal/pty.rs::Pty`, ConPTY in `app/src/terminal/pty/conpty.rs`). Three threads per terminal read output, write input and wait for exit.
 - Search: one ripgrep process per search (`search/src/ripgrep.rs::run`).
 - Webviews: a native web view inside the app window. The OS web engine runs its own content processes.
 

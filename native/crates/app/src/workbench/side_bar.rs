@@ -106,15 +106,15 @@ impl Workbench {
     /// `compact_activity_icon`'s glyph as a drag image.
     pub(super) fn compact_activity_drag_icon(&self, container: &'static str) -> IconSvg {
         if let Some((_, icon, ..)) = VIEW_CONTAINERS.into_iter().find(|(_, _, _, command, _)| *command == container) {
-            return IconSvg::File(self.codicon_svg(icon));
+            return self.container_drag_icon(icon);
         }
         match self.compact_activity_view(container) {
-            SideBarView::Testing => IconSvg::File(self.codicon_svg("beaker")),
+            SideBarView::Testing => self.container_drag_icon("beaker"),
             SideBarView::Contributed(id) => match &self.tree_views.containers.iter().find(|contributed| contributed.id == id).expect("a contributed container").icon {
-                ContainerIcon::Codicon(name) => IconSvg::File(self.codicon_svg(name)),
+                ContainerIcon::Codicon(name) => self.container_drag_icon(name),
                 icon => icon.file_svg().expect("a file icon"),
             },
-            _ => IconSvg::File(self.codicon_svg(self.container_codicon(container))),
+            _ => self.container_drag_icon(self.container_codicon(container)),
         }
     }
 

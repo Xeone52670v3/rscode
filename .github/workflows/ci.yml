@@ -35,10 +35,13 @@ jobs:
       deps: ${{ steps.paths.outputs.deps }}
       macos: ${{ steps.paths.outputs.macos }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request's checkout is its merge commit: the first parent is the base.
           fetch-depth: 2
+          sparse-checkout: port/tools/ci/ci-changes
+          sparse-checkout-cone-mode: false
       - id: paths
         run: |
           if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
@@ -147,7 +150,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust-cache-job: test
-          build-exthost: false
+          upstream-mode: tests
       - name: cargo test
         working-directory: native
         # The dialog, keyboard and system-wide keybinding tests open X11 windows; GPUI's headless renderer uses Mesa's Vulkan.
@@ -166,7 +169,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust-cache-job: test
-          build-exthost: false
+          upstream-mode: tests
       - name: cargo test
         working-directory: native
         run: cargo test --workspace --locked --no-fail-fast --lib --bins --tests

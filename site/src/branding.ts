@@ -37,8 +37,8 @@ export const collections = [
       {
         name: "macOS Disk Image",
         files: [
-          ["assets/dmg.png", "640 × 400"],
-          ["assets/dmg@2x.png", "1280 × 800"],
+          ["assets/dmg.png", "817 × 522"],
+          ["assets/dmg@2x.png", "1634 × 1044"],
         ],
       },
       { name: "Windows Sidebar", files: [["assets/wizard.bmp", "492 × 906"]] },

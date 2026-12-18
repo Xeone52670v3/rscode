@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Fails when a path, a `path::Symbol` or a link cited in ARCHITECTURE.md, AGENTS.md, CONTRIBUTING.md, GLOSSARY.md,
-// docs/ or the tool and result indexes no longer exists, when the unsafe inventory of docs/memory-safety.md and the files that hold `unsafe` disagree,
+// docs/, agent orchestration or the tool and result indexes no longer exists, when the unsafe inventory of docs/memory-safety.md and the files that hold `unsafe` disagree,
 // and when a crate of native/crates has no row in the crate table of ARCHITECTURE.md.
 // Prints each dead reference as file:line and exits 1 if any. Run after moving code or editing the docs:
 //   bun port/tools/ci/docs-check.ts [repo root]
@@ -95,9 +95,15 @@ function checkCrateTable() {
 	}
 }
 
-const docsDir = join(root, 'docs');
-const docs = existsSync(docsDir) ? (readdirSync(docsDir, { recursive: true }) as string[]).filter(name => name.endsWith('.md')).map(name => `docs/${name}`) : [];
-for (const doc of ['ARCHITECTURE.md', 'AGENTS.md', 'CONTRIBUTING.md', 'GLOSSARY.md', 'port/tools/README.md', 'port/results/README.md', ...docs]) {
+// Only walk the orchestration directories. Other sessions can have worktrees under .agents.
+const docs = ['docs', '.agents/profiles', '.agents/workflows', '.agents/skills/rscode-team'].flatMap(dir => {
+	const path = join(root, dir);
+	if (!existsSync(path)) {
+		return [];
+	}
+	return (readdirSync(path, { recursive: true }) as string[]).filter(name => name.endsWith('.md')).map(name => `${dir}/${name}`);
+});
+for (const doc of ['ARCHITECTURE.md', 'AGENTS.md', '.agents/README.md', 'CONTRIBUTING.md', 'GLOSSARY.md', 'port/tools/README.md', 'port/results/README.md', ...docs]) {
 	if (existsSync(join(root, doc))) {
 		checkDoc(doc);
 	}

@@ -16,13 +16,22 @@ case "$(uname -m)" in arm64 | aarch64) arch=arm64 ;; *) arch=x64 ;; esac
 target=${2:-$os-$arch}
 cd "$VSCODE_SRC"
 # jq on Windows ends lines with CRLF, and the \r in the version made curl exit 3 (malformed URL).
-jq -r '(.builtInExtensions // []) + (.portBuiltInExtensions // []) | .[] | "\(.name) \(.version) \(.activationEvents | tojson)"' product.json "$port_product" | tr -d '\r' | while read -r name version events; do
+jq -r '(.builtInExtensions // []) + (.portBuiltInExtensions // []) | .[] | "\(.name) \(.version) \(.sha256 // "-") \(.activationEvents | tojson)"' product.json "$port_product" | tr -d '\r' | while read -r name version sha256 events; do
   if [[ "$(jq -r .version "$folder/$name/package.json" 2>/dev/null)" != "$version" ]]; then
     publisher=${name%%.*}
     extension=${name#*.}
     url=$(curl -sf "https://open-vsx.org/api/$publisher/$extension/$version" | jq -r --arg target "$target" '.downloads[$target] // .downloads.universal')
     vsix=$(mktemp)
     curl -sfL -o "$vsix" "$url"
+    # Upstream's product.json names the hash of each of its extensions; macOS has shasum, Git Bash and Linux sha256sum.
+    if [[ $sha256 != - ]]; then
+      actual=$(if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi <"$vsix" | cut -d' ' -f1)
+      if [[ $actual != "$sha256" ]]; then
+        echo "$name $version: sha256 $actual, product.json has $sha256" >&2
+        rm "$vsix"
+        exit 1
+      fi
+    fi
     unpacked=$(mktemp -d)
     # Git Bash on the Windows runners has no unzip; 7-Zip is on their PATH.
     if command -v unzip > /dev/null; then
@@ -34,6 +43,13 @@ jq -r '(.builtInExtensions // []) + (.portBuiltInExtensions // []) | .[] | "\(.n
     mv "$unpacked/extension" "$folder/$name"
     rm -rf "$vsix" "$unpacked"
     echo "$name $version $target"
+  fi
+  # js-debug bundles the experimentation client (vscode-tas-client), which the host cannot serve as an inert module. It
+  # stays off while `env.isTelemetryEnabled` is false; its endpoint goes too, so no build holds one (telemetry-source-check).
+  bundle=$folder/$name/src/extension.js
+  if [[ $name == ms-vscode.js-debug ]] && grep -q 'https://default\.exp-tas\.com/vscode/ab' "$bundle"; then
+    LC_ALL=C sed 's#https://default\.exp-tas\.com/vscode/ab##g' "$bundle" >"$bundle.tmp"
+    mv "$bundle.tmp" "$bundle"
   fi
   # port/product.json may narrow an extension's activation events: tombi's `workspaceContains:**/*.toml` searched every
   # opened folder and started its server with no TOML file open.

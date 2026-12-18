@@ -385,7 +385,7 @@ impl HostSync {
         let was_dirty = model.dirty;
         let event = model.cell_content_changed(index);
         let uri = model.uri.clone();
-        self.send("ExtHostNotebookDocuments", "$acceptModelChanged", vec![uri.clone(), json!({ exthost::rpc::WITH_BUFFERS_KEY: event }), json!(true), Value::Null]);
+        self.send("ExtHostNotebookDocuments", "$acceptModelChanged", vec![uri.clone(), json!({ exthost::rpc::WITH_BUFFERS_KEY: event }), json!(true), exthost::rpc::undefined()]);
         if !was_dirty {
             self.send("ExtHostNotebookDocuments", "$acceptDirtyStateChanged", vec![uri, json!(true)]);
         }

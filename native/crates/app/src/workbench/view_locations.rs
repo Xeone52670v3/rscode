@@ -9,6 +9,7 @@ use gpui::{ClickEvent, Context, Div, InteractiveElement, ParentElement, PromptLe
 use serde_json::{Value, json};
 
 use super::Workbench;
+use super::keyboard::ViewWhenContext;
 use super::hover::HoverOptions;
 use super::layout::Part;
 use super::search_view::SideBarView;
@@ -285,7 +286,8 @@ impl Workbench {
 
     /// `hideIfEmpty`: the Explorer, Search and Source Control leave the activity bar while none of their views shows.
     pub(super) fn container_hidden_if_empty(&self, container: &str) -> bool {
-        [EXPLORER_CONTAINER, SEARCH_CONTAINER, SCM_CONTAINER].contains(&container) && !self.views_in(container).iter().any(|view| self.movable_view_shown(view))
+        let when_context = self.view_when_context();
+        [EXPLORER_CONTAINER, SEARCH_CONTAINER, SCM_CONTAINER].contains(&container) && !self.views_in(container).iter().any(|view| self.movable_view_shown(view, &when_context))
     }
 
     /// The containers in `part` that hold a view and draw as the views moved into them: the generated ones and the
@@ -457,7 +459,7 @@ impl Workbench {
             let view = self.generated_container_view(id).expect("a container with a view");
             let active = self.side_bar_view == SideBarView::Generated(id) && self.is_part_visible(Part::SideBar);
             let icon = if active { self.active_view_icon(view.icon) } else { self.inactive_view_icon(view.icon, self.activity_item_foreground("activity", id, window, cx)) };
-            items.push((id, self.activity_composite_item(self.action_bar_item("activity", id, icon.id(id), cx), "activity", id, view.name, super::view_containers::IconSvg::File(self.codicon_svg(view.icon)), active, cx).relative().cursor_pointer().child(self.action_hover(view.name, id, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, _, cx| workbench.generated_activity_item_clicked(active, id, event, cx)))));
+            items.push((id, self.activity_composite_item(self.action_bar_item("activity", id, icon.id(id), cx), "activity", id, view.name, self.container_drag_icon(view.icon), active, cx).relative().cursor_pointer().child(self.action_hover(view.name, id, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, _, cx| workbench.generated_activity_item_clicked(active, id, event, cx)))));
         }
         items
     }
@@ -511,11 +513,11 @@ impl Workbench {
         let mut panes = Vec::new();
         if let Some(container) = self.side_bar_container() {
             let draws_moved_views = matches!(pane_container(container), PaneContainer::Generated(_));
-            for view in self.views_in(container) {
-                // `visibleViewDescriptors`, as the panel does: the Graph without a history provider is not drawn.
-                if (view.default_container != container || draws_moved_views) && self.movable_view_shown(&view) {
-                    panes.push(self.movable_view_pane(view.id, window, cx));
-                }
+            let mut views = self.views_in(container);
+            let when_context = self.view_when_context();
+            views.retain(|view| (view.default_container != container || draws_moved_views) && self.movable_view_shown(view, &when_context));
+            for view in views {
+                panes.push(self.movable_view_pane(view.id, window, cx));
             }
         }
         *self.moved_view_panes.borrow_mut() = panes;
@@ -636,8 +638,9 @@ impl Workbench {
     fn pick_view_to_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut entries = Vec::new();
         let mut views = Vec::new();
+        let when_context = self.view_when_context();
         for (part, container, title) in self.containers_by_location() {
-            let shown: Vec<MovableView> = self.views_in(container).into_iter().filter(|view| self.movable_view_shown(view)).collect();
+            let shown: Vec<MovableView> = self.views_in(container).into_iter().filter(|view| self.movable_view_shown(view, &when_context)).collect();
             if shown.is_empty() {
                 continue;
             }
@@ -664,8 +667,8 @@ impl Workbench {
         .detach();
     }
 
-    /// `visibleViewDescriptors`: a panel view whose `when` does not hold (Test Results without results) is left out.
-    pub(super) fn movable_view_shown(&self, view: &MovableView) -> bool {
+    /// `visibleViewDescriptors`: a panel view whose `when` does not hold (Test Results without results) is left out. `when_context` is `view_when_context`, built once by the caller for all its views.
+    pub(super) fn movable_view_shown(&self, view: &MovableView, when_context: &ViewWhenContext) -> bool {
         let has_folder = self.folder.as_ref().is_some_and(|tree| !tree.workspace.folders.is_empty());
         // viewContainerModel.ts: a view's hidden state is in the state of the container it is in now.
         let container = pane_container(self.view_container(view)).key();
@@ -678,7 +681,7 @@ impl Workbench {
             VARIABLES_VIEW | WATCH_VIEW | CALL_STACK_VIEW | LOADED_SCRIPTS_VIEW | BREAKPOINTS_VIEW | NOTEBOOK_VARIABLES_VIEW => self.debug_views().iter().any(|(id, _)| *id == view.id),
             id => match (self.panel.views.iter().find(|panel_view| panel_view.view_id == id), self.tree_views.views.iter().find(|tree_view| tree_view.id == id)) {
                 (Some(panel_view), _) => (panel_view.visible)(self),
-                (None, Some(tree_view)) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(&self.context_keys)) && !self.view_hidden(container, id),
+                (None, Some(tree_view)) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(when_context)) && !self.view_hidden(container, id),
                 (None, None) => true,
             },
         }

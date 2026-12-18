@@ -629,3 +629,13 @@ fn only_the_eight_default_group_keybindings_repeat_in_editor_context() {
     let rule = json!({ "command": "workbench.action.moveActiveEditorGroupLeft", "repeat": "true" });
     assert!(super::rule_item(&rule, "ctrl+k left", false).unwrap().repeat.is_none());
 }
+
+#[test]
+fn unsupported_window_zoom_has_no_default_shortcuts() {
+    for os in [Os::Macintosh, Os::Linux, Os::Windows] {
+        let defaults = super::default_keybindings_in(os, &[]);
+        for command in ["workbench.action.zoomIn", "workbench.action.zoomOut", "workbench.action.zoomReset"] {
+            assert!(defaults.iter().all(|item| item.command != command), "{os:?}: {command}");
+        }
+    }
+}

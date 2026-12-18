@@ -422,14 +422,24 @@ impl Workbench {
 
 
     /// tasks.json of each folder through the configuration service (`.vscode/` and `.rscode/`), then
+    /// `_computeWorkspaceFileTasks`: the workspace file under its first folder, then
     /// `_computeUserTasks`: the profile's tasks.json in the first folder, or the user home in an empty window.
     pub(super) fn configured_tasks(&mut self) -> Vec<Task> {
+        let workspace_file = self.workspace().and_then(|workspace| workspace.file.clone());
         let folders: Vec<PathBuf> = self.workspace().map(|workspace| workspace.folders.iter().filter_map(|folder| folder.local_path()).map(Path::to_path_buf).collect()).unwrap_or_default();
         let mut tasks = Vec::new();
         for folder in &folders {
             let inspected = self.settings.lock().unwrap().configuration.inspect("tasks", &config::configuration::Overrides { resource: Some(folder), override_identifier: None });
-            let Some(config) = inspected.workspace_folder.value.or(inspected.workspace.value) else { continue };
+            // In a multi-root workspace, read only each folder's own tasks.json here and parse workspace-file tasks once below.
+            let config = if workspace_file.is_some() { inspected.workspace_folder.value } else { inspected.workspace_folder.value.or(inspected.workspace.value) };
+            let Some(config) = config else { continue };
             tasks.extend(self.parse_configured_tasks(&config, folder, folder.clone()));
+        }
+        if let Some(workspace_file) = workspace_file {
+            let workspace_config = self.settings.lock().unwrap().configuration.inspect("tasks", &Default::default()).workspace.value;
+            if let (Some(config), Some(folder)) = (workspace_config, folders.first()) {
+                tasks.extend(self.parse_configured_tasks(&config, folder, workspace_file));
+            }
         }
         let user_folder = folders.first().cloned().or_else(std::env::home_dir);
         let user_config = self.settings.lock().unwrap().configuration.inspect("tasks", &Default::default()).user_local.value;
@@ -1341,5 +1351,50 @@ mod tests {
                 crate::keybindings::Resolution::KbFound { command: "workbench.action.tasks.build".into(), args: None, bubble: false }
             );
         });
+    }
+
+    #[gpui::test]
+    fn multi_root_workspace_tasks_are_not_duplicated_per_folder(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("code-gpui-multi-root-tasks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder_a = dir.join("a");
+        let folder_b = dir.join("b");
+        std::fs::create_dir_all(folder_a.join(".vscode")).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        std::fs::create_dir_all(dir.join("c")).unwrap();
+        std::fs::write(
+            folder_a.join(".vscode/tasks.json"),
+            r#"{ "version": "2.0.0", "tasks": [{ "label": "folder-a-task", "type": "shell", "command": "echo a" }] }"#,
+        )
+        .unwrap();
+        let workspace_file = dir.join("test.code-workspace");
+        std::fs::write(
+            &workspace_file,
+            r#"{
+                "folders": [{ "path": "a" }, { "path": "b" }, { "path": "c" }],
+                "tasks": {
+                    "version": "2.0.0",
+                    "tasks": [{ "label": "workspace-task", "type": "shell", "command": "echo ws" }]
+                }
+            }"#,
+        )
+        .unwrap();
+        let workspace = config::workspace::Workspace::open(workspace_file);
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(
+            config::registry::Registry::with_extensions(&[]),
+            dir.join("User"),
+            Some(workspace.clone()),
+        )));
+        let (sender, _host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| {
+            Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx)
+        });
+        let labels: Vec<String> = workbench.update(cx, |workbench, _| {
+            workbench.configured_tasks().into_iter().map(|task| task.label).collect()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(labels, vec!["folder-a-task", "workspace-task"]);
     }
 }

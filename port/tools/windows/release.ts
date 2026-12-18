@@ -4,40 +4,39 @@ import { resolve, join } from 'node:path';
 import { displayVersion, writeFeedEntries } from '../package/app-files.ts';
 
 export async function release(phase: string, root: string, commit: string, ref: string) {
-	for (const arch of ['x64', 'arm64']) {
-		const input = resolve(root, 'inputs', `unsigned-win32-${arch}`);
-		const target = join(root, 'native/target');
-		const folder = join(target, `RSCode-win32-${arch}`);
-		const out = join(root, 'release', arch);
-		if (phase === 'unpack') {
-			const dir = join(input, 'native/target');
-			const files = readdirSync(dir).filter(name => name.endsWith(`-win32-${arch}.zip`));
-			if (files.length !== 1) {
-				throw new Error(`Expected one ${arch} archive`);
-			}
-			mkdirSync(target, { recursive: true });
-			mkdirSync(folder);
-			await Bun.$`7z x -bso0 -o${folder} ${join(dir, files[0])}`;
+	const arch = 'x64';
+	const input = resolve(root, 'inputs', `unsigned-win32-${arch}`);
+	const target = join(root, 'native/target');
+	const folder = join(target, `RSCode-win32-${arch}`);
+	const out = join(root, 'release', arch);
+	if (phase === 'unpack') {
+		const dir = join(input, 'native/target');
+		const files = readdirSync(dir).filter(name => name.endsWith(`-win32-${arch}.zip`));
+		if (files.length !== 1) {
+			throw new Error(`Expected one ${arch} archive`);
 		}
-		const product = await Bun.file(join(folder, 'resources/app/product.json')).json();
-		const version = displayVersion(product);
-		if (product.commit !== commit || !/^\d+\.\d+\.\d+\.\d+(-insider)?$/.test(version)
-			|| (ref.startsWith('refs/tags/') && ref !== `refs/tags/v${version}`)) {
-			throw new Error(`Unexpected ${arch} build for ${ref}`);
-		}
-		const archive = join(out, `RSCode-${version}-win32-${arch}.zip`);
-		if (phase === 'package') {
-			mkdirSync(out, { recursive: true });
-			await Bun.$`7z a -tzip -mx=7 -bso0 ${archive} ${join(folder, '*')}`;
-			await Bun.$`bun port/tools/windows/user-setup`.env({
-				...process.env, SIGNING_ARCH: arch, OUT: out, VSCODE_SRC: join(input, 'upstream'),
-			});
-		} else if (phase === 'feeds') {
-			await writeFeedEntries(archive, product, 'win32', arch);
-			await writeFeedEntries(join(out, `RSCodeUserSetup-${arch}-${version}.exe`), product, 'win32', `${arch}-user`);
-		} else if (phase !== 'unpack') {
-			throw new Error('Expected unpack, package or feeds');
-		}
+		mkdirSync(target, { recursive: true });
+		mkdirSync(folder);
+		await Bun.$`7z x -bso0 -o${folder} ${join(dir, files[0])}`;
+	}
+	const product = await Bun.file(join(folder, 'resources/app/product.json')).json();
+	const version = displayVersion(product);
+	if (product.commit !== commit || !/^\d+\.\d+\.\d+\.\d+(-insider)?$/.test(version)
+		|| (ref.startsWith('refs/tags/') && ref !== `refs/tags/v${version}`)) {
+		throw new Error(`Unexpected ${arch} build for ${ref}`);
+	}
+	const archive = join(out, `RSCode-${version}-win32-${arch}.zip`);
+	if (phase === 'package') {
+		mkdirSync(out, { recursive: true });
+		await Bun.$`7z a -tzip -mx=7 -bso0 ${archive} ${join(folder, '*')}`;
+		await Bun.$`bun port/tools/windows/user-setup`.env({
+			...process.env, SIGNING_ARCH: arch, OUT: out, VSCODE_SRC: join(input, 'upstream'),
+		});
+	} else if (phase === 'feeds') {
+		await writeFeedEntries(archive, product, 'win32', arch);
+		await writeFeedEntries(join(out, `RSCodeUserSetup-${arch}-${version}.exe`), product, 'win32', `${arch}-user`);
+	} else if (phase !== 'unpack') {
+		throw new Error('Expected unpack, package or feeds');
 	}
 }
 

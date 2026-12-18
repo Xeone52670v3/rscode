@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use ghostty_vt::{Column, Line, Point};
 
+#[cfg(unix)]
+use super::flow_control::HIGH_WATERMARK;
 use super::pty::PtyEvent;
 use super::*;
 
@@ -48,8 +50,11 @@ fn a_shell_runs_in_a_pty_and_its_output_reaches_the_screen() {
     let mut receiver = receiver.expect("the shell spawned");
     let deadline = Instant::now() + Duration::from_secs(10);
     while instance.exit_code.is_none() && Instant::now() < deadline {
-        match receiver.try_recv() {
-            Ok(PtyEvent::Data(bytes)) => _ = instance.process(&bytes, &colors),
+        match receiver.events.try_recv() {
+            Ok(PtyEvent::Data(bytes)) => {
+                _ = instance.process(&bytes, &colors);
+                receiver.flow.ack(bytes.len());
+            }
             Ok(PtyEvent::Exit(code)) => instance.exited(code),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -59,6 +64,219 @@ fn a_shell_runs_in_a_pty_and_its_output_reaches_the_screen() {
     assert_eq!(screen_line(&instance, 1), "red");
     let red = &instance.term.cell(Point::new(Line(1), Column(0)));
     assert_eq!(red.fg, ghostty_vt::Color::Indexed(1));
+}
+
+#[cfg(unix)]
+fn wait_for_flood(receiver: &PtyReceiver) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while receiver.flow.unacked() <= HIGH_WATERMARK {
+        assert!(Instant::now() < deadline, "the reader never filled its window");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(receiver.flow.unacked() <= HIGH_WATERMARK + 64 * 1024);
+}
+
+#[cfg(unix)]
+fn read_until_exit(receiver: &mut PtyReceiver) -> (Vec<u8>, Option<i32>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut output = Vec::new();
+    loop {
+        assert!(Instant::now() < deadline, "no exit after {} bytes", output.len());
+        match receiver.events.try_recv() {
+            Ok(PtyEvent::Data(bytes)) => {
+                assert!(receiver.flow.unacked() <= HIGH_WATERMARK + 64 * 1024);
+                output.extend_from_slice(&bytes);
+                receiver.flow.ack(bytes.len());
+            }
+            Ok(PtyEvent::Exit(code)) => return (output, code),
+            Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unacknowledged_flood_stops_after_one_read_past_the_high_watermark() {
+    let launch = shell("dd if=/dev/zero bs=1024 count=512 2>/dev/null; printf tail; exit 17", "");
+    let (_instance, receiver) = TerminalInstance::new(1, launch, 40, 5, Config::default());
+    let mut receiver = receiver.expect("the shell spawned");
+    wait_for_flood(&receiver);
+    let mut bytes = 0;
+    while let Ok(event) = receiver.events.try_recv() {
+        let PtyEvent::Data(packet) = event else { panic!("exit before acknowledgement") };
+        bytes += packet.len();
+        assert!(bytes <= HIGH_WATERMARK + 64 * 1024, "{bytes} bytes without an acknowledgement");
+    }
+    assert!(bytes > HIGH_WATERMARK);
+    receiver.flow.ack(bytes);
+    let (output, code) = read_until_exit(&mut receiver);
+    assert_eq!(code, Some(17));
+    assert_eq!(bytes + output.len(), 512 * 1024 + 4);
+    assert!(output.ends_with(b"tail"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_never_ending_command_stays_bounded_and_interruptible() {
+    let (mut instance, receiver) = TerminalInstance::new(1, shell("exec yes", ""), 40, 5, Config::default());
+    let mut receiver = receiver.expect("the shell spawned");
+    wait_for_flood(&receiver);
+    instance.input("\x03");
+    let (output, code) = read_until_exit(&mut receiver);
+    assert!(output.len() > HIGH_WATERMARK);
+    assert_eq!(code, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_either_end_releases_a_paused_reader_and_reuse_rejects_stale_events() {
+    let launch = || shell("exec yes", "");
+    let (mut instance, receiver) = TerminalInstance::new(1, launch(), 40, 5, Config::default());
+    let receiver = receiver.unwrap();
+    wait_for_flood(&receiver);
+    let flow = receiver.flow.clone();
+    assert!(instance.owns_pty(&flow));
+    drop(receiver);
+    let next = instance.reuse(launch(), "", &dark_colors()).unwrap();
+    assert!(!instance.owns_pty(&flow));
+    assert!(instance.owns_pty(&next.flow));
+    wait_for_flood(&next);
+    drop(instance);
+    let (replacement, _) = TerminalInstance::new(1, shell("exit", ""), 40, 5, Config::default());
+    assert!(!replacement.owns_pty(&next.flow));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&flow) != 1 || Arc::strong_count(&next.flow) != 1 {
+        assert!(Instant::now() < deadline, "the PTY threads did not release their sessions");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_paused_flood_does_not_block_paste_keys_or_parser_replies() {
+    // A synchronous master write on macOS can stay blocked even after the child exits.
+    // Run the pump in its own process so the deadline can always release both PTY ends.
+    const WORKER: &str = "RSCODE_TEST_PTY_PUMP";
+    if std::env::var_os(WORKER).is_none() {
+        let mut pump = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "terminal::tests::a_paused_flood_does_not_block_paste_keys_or_parser_replies", "--nocapture"])
+            .stdout(std::process::Stdio::null())
+            .env(WORKER, "1")
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Some(status) = pump.try_wait().unwrap() {
+                assert!(status.success(), "pump failed: {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = pump.kill();
+                pump.wait().unwrap();
+                panic!("input blocked the pump");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // No helper inherits the slave after exec. The alarm bounds the child's lifetime.
+    let launch = shell(r#"stty raw -echo && exec perl -e '
+        alarm 8;
+        $| = 1;
+        print "\033[6n" x 16384, "\0" x 2097152;
+        my $expected = ("p" x 262144) . "k" . ("\033[1;1R" x 16384);
+        my $input = "";
+        while (length($input) < length($expected)) {
+            sysread(STDIN, $input, 8192, length($input)) or exit 2;
+        }
+        exit 3 unless $input eq $expected;
+        print "tail";
+    '"#, "");
+    let colors = dark_colors();
+    let (mut instance, receiver) = TerminalInstance::new(1, launch, 40, 5, Config::default());
+    let mut receiver = receiver.unwrap();
+    wait_for_flood(&receiver);
+    let start = Instant::now();
+    instance.paste(&"p".repeat(262144), false);
+    instance.input("k");
+    assert!(start.elapsed() < Duration::from_secs(2), "input blocked the pump");
+    let mut output = Vec::new();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(6), "pump stalled after {} bytes", output.len());
+        match receiver.events.try_recv() {
+            Ok(PtyEvent::Data(packet)) => {
+                _ = instance.process(&packet, &colors);
+                receiver.flow.ack(packet.len());
+                output.extend_from_slice(&packet);
+            }
+            Ok(PtyEvent::Exit(code)) => {
+                assert_eq!(code, Some(0), "the child checks every input byte in order");
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    let mut expected = b"\x1b[6n".repeat(16384);
+    expected.resize(expected.len() + 2097152, 0);
+    expected.extend_from_slice(b"tail");
+    assert!(output == expected, "missing or reordered output ({} bytes)", output.len());
+
+    // Cancel the pump during a second paste to a child that never reads. Both I/O
+    // workers must stop before disposal signals the child.
+    let launch = shell("stty raw -echo && exec yes", "");
+    let (mut instance, receiver) = TerminalInstance::new(2, launch, 40, 5, Config::default());
+    let receiver = receiver.unwrap();
+    wait_for_flood(&receiver);
+    instance.paste(&"p".repeat(262144), false);
+    std::thread::sleep(Duration::from_millis(20));
+    let flow = receiver.flow.clone();
+    drop(receiver);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&flow) > 3 {
+        assert!(Instant::now() < deadline, "blocked writer or reader survived pump cancellation");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(instance);
+    while Arc::strong_count(&flow) > 1 {
+        assert!(Instant::now() < deadline, "waiter survived disposal");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn disposal_releases_an_idle_reader_while_the_child_ignores_hangup() {
+    let launch = shell("trap '' HUP; printf ready; exec sleep 2", "");
+    let (instance, receiver) = TerminalInstance::new(1, launch, 40, 5, Config::default());
+    let mut receiver = receiver.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while receiver.flow.unacked() < 5 {
+        assert!(Instant::now() < deadline, "child did not install its signal handler");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(instance);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // Only the pump and the waiter should remain, before the child exits on its own.
+    while Arc::strong_count(&receiver.flow) > 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let owners = Arc::strong_count(&receiver.flow);
+    let (output, code) = read_until_exit(&mut receiver);
+    assert_eq!(output, b"ready");
+    assert_eq!(code, Some(0));
+    assert_eq!(owners, 2, "idle reader still owns the session");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_exec_releases_every_pty_worker() {
+    let flow = FlowControl::new();
+    let (events, _receiver) = unbounded();
+    let missing = PathBuf::from("/dev/null/no-shell");
+    assert!(Pty::spawn(&missing, &[], &std::env::temp_dir(), &HashMap::new(), 40, 5, false, events, flow.clone()).is_err());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&flow) != 1 {
+        assert!(Instant::now() < deadline, "worker survived failed exec");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// childProcessMonitor.ts `hasChildProcesses`: a background job of the shell counts, a shell alone does not.
@@ -71,8 +289,11 @@ fn a_background_job_is_a_child_process_of_the_shell() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut output = Vec::new();
         while !String::from_utf8_lossy(&output).contains("started") && Instant::now() < deadline {
-            match receiver.try_recv() {
-                Ok(PtyEvent::Data(bytes)) => output.extend(bytes),
+            match receiver.events.try_recv() {
+                Ok(PtyEvent::Data(bytes)) => {
+                    receiver.flow.ack(bytes.len());
+                    output.extend(bytes);
+                }
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
         }
@@ -82,11 +303,15 @@ fn a_background_job_is_a_child_process_of_the_shell() {
     assert!(!has_children_once_started("echo started; read line", "echo started & set /p line="));
 }
 
-fn run_to_exit(instance: &mut TerminalInstance, mut receiver: futures::channel::mpsc::UnboundedReceiver<PtyEvent>, colors: &colors::TerminalColors) {
+fn run_to_exit(instance: &mut TerminalInstance, receiver: Option<PtyReceiver>, colors: &colors::TerminalColors) {
+    let mut receiver = receiver.expect("the shell spawned");
     let deadline = Instant::now() + Duration::from_secs(10);
     while instance.exit_code.is_none() && Instant::now() < deadline {
-        match receiver.try_recv() {
-            Ok(PtyEvent::Data(bytes)) => _ = instance.process(&bytes, colors),
+        match receiver.events.try_recv() {
+            Ok(PtyEvent::Data(bytes)) => {
+                _ = instance.process(&bytes, colors);
+                receiver.flow.ack(bytes.len());
+            }
             Ok(PtyEvent::Exit(code)) => instance.exited(code),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -98,11 +323,11 @@ fn a_reused_terminal_runs_the_next_process_below_the_last_one_and_keeps_its_name
     let launch = |sh_script: &str, cmd_script: &str| ShellLaunchConfig { name: Some("first".into()), ..shell(sh_script, cmd_script) };
     let colors = dark_colors();
     let (mut instance, receiver) = TerminalInstance::new(1, launch("printf one", "<nul set /p =one"), 40, 5, Config::default());
-    run_to_exit(&mut instance, receiver.expect("the shell spawned"), &colors);
+    run_to_exit(&mut instance, receiver, &colors);
     instance.waiting_on_exit = true;
     let receiver = instance.reuse(ShellLaunchConfig { name: Some("second".into()), ..shell("printf two; exit 2", "<nul set /p =two & exit /b 2") }, "next\r\n", &colors);
     assert!(!instance.waiting_on_exit && instance.exit_code.is_none());
-    run_to_exit(&mut instance, receiver.expect("the shell spawned again"), &colors);
+    run_to_exit(&mut instance, receiver, &colors);
     assert_eq!(instance.exit_code, Some(Some(2)));
     assert_eq!([0, 1, 2].map(|line| screen_line(&instance, line)), ["one", "next", "two"]);
     assert_eq!(instance.title(), "first");
@@ -126,8 +351,11 @@ fn windows_powershell_reports_its_commands_through_shell_integration() {
     let mut typed = false;
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline && !events.iter().any(|event| matches!(event, shell_integration::ShellEvent::CommandFinished(_))) {
-        match receiver.try_recv() {
-            Ok(PtyEvent::Data(bytes)) => events.extend(instance.process(&bytes, &colors).shell_events),
+        match receiver.events.try_recv() {
+            Ok(PtyEvent::Data(bytes)) => {
+                events.extend(instance.process(&bytes, &colors).shell_events);
+                receiver.flow.ack(bytes.len());
+            }
             Ok(PtyEvent::Exit(code)) => panic!("PowerShell exited with {code:?}"),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -155,8 +383,11 @@ fn a_windows_terminal_names_the_program_its_shell_runs() {
     assert_eq!(instance.title(), "cmd");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !screen_line(&instance, 0).contains("started") && Instant::now() < deadline {
-        match receiver.try_recv() {
-            Ok(PtyEvent::Data(bytes)) => _ = instance.process(&bytes, &colors),
+        match receiver.events.try_recv() {
+            Ok(PtyEvent::Data(bytes)) => {
+                _ = instance.process(&bytes, &colors);
+                receiver.flow.ack(bytes.len());
+            }
             _ => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -378,7 +609,38 @@ fn localized_exit_reorders_arguments_without_changing_shell_input() {
     let script = r#"IFS= read -r line && [ "$line" = 'Kill Terminal {1} ż' ] && exit 17; exit 1"#;
     let (mut instance, receiver) = TerminalInstance::new(1, shell(script, ""), 80, 5, Config::default());
     instance.send_text("Kill Terminal {1} ż", true);
-    run_to_exit(&mut instance, receiver.expect("the shell spawned"), &dark_colors());
+    run_to_exit(&mut instance, receiver, &dark_colors());
     assert_eq!(instance.exit_code, Some(Some(17)));
     assert_eq!(instance.exit_message(17), Some(format!("Kod 17, polecenie /bin/sh '-c', '{script}'")));
+}
+
+/// The tab of a terminal read "/usr/bin/bash" on Linux, where the process's name is its first argument.
+#[cfg(not(windows))]
+#[test]
+fn the_process_title_is_the_executables_name() {
+    assert_eq!(["/usr/bin/bash", "bash", "-bash", "npm run dev", "/opt/my app/run"].map(process_name), ["bash", "bash", "-bash", "npm", "run"]);
+    let (mut instance, _receiver) = TerminalInstance::new(1, shell("sleep 5; true", ""), 20, 5, Config::default());
+    for _ in 0..50 {
+        instance.refresh_process();
+        if instance.cwd.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!instance.process_title.is_empty() && !instance.process_title.contains('/'), "{}", instance.process_title);
+}
+
+/// node-pty unixTerminal.ts `process` falls back to the launch file when the foreground process is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_launch_file_supplies_the_title_when_the_foreground_process_is_gone() {
+    let (mut instance, receiver) = TerminalInstance::new(1, shell("exit 0", ""), 20, 5, Config::default());
+    let mut receiver = receiver.expect("the shell spawned");
+    assert_eq!(read_until_exit(&mut receiver).1, Some(0));
+    // The title poll can run before the workbench handles the queued exit.
+    instance.process_title = "python".into();
+    instance.shell_type = Some("python");
+    assert!(instance.refresh_process());
+    assert_eq!(instance.process_title, "sh");
+    assert_eq!(instance.shell_type, Some("sh"));
 }

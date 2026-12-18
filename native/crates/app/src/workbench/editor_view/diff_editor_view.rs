@@ -946,11 +946,25 @@ impl Workbench {
             .on_pinch(self.editor_pinch(modified.model_id, cx))
             .child(
                 canvas(
-                    // edgeScrollbar.ts: at the window's edge the ruler hands the modified editor's scrollbar a press.
-                    |bounds, window, _| crate::workbench::edge_scrollbar::at_window_edge(bounds, window).then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)),
-                    move |bounds, probe, window, cx| {
-                        let edge = probe.map(|probe| (bounds, probe, scrollbar));
+                    |bounds, window, _| (window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal), crate::workbench::edge_scrollbar::at_window_edge(bounds, window)),
+                    move |bounds, (hitbox, at_edge), window, cx| {
+                        // edgeScrollbar.ts: at the window's edge the ruler hands the modified editor's scrollbar a press.
+                        let edge = at_edge.then(|| (bounds, hitbox.clone(), scrollbar));
                         workbench.update(cx, |workbench, _| workbench.note_edge_track(crate::workbench::edge_scrollbar::EdgeTarget::DiffOverview(group), edge));
+                        // overviewRulerFeature.ts: a pointer down on the ruler is `delegateVerticalScrollbarPointerDown` of
+                        // the modified editor, so a press on the track jumps there and one on the viewport slider drags it.
+                        window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                            if phase != gpui::DispatchPhase::Bubble || event.button != gpui::MouseButton::Left || !scrollbar.needed || !hitbox.is_hovered(window) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            workbench.update(cx, |workbench, cx| {
+                                if group != workbench.editors.id {
+                                    workbench.focus_group(group, window, cx);
+                                }
+                                workbench.press_scrollbar(gpui::Axis::Vertical, f32::from(event.position.y - bounds.top()), f32::from(event.position.y), cx);
+                            });
+                        });
                         let height = f32::from(bounds.size.height);
                         for (left, top, bottom, color) in &zones {
                             let (top, bottom) = (top / scroll_height * height, (bottom / scroll_height * height).max(top / scroll_height * height + 2.));

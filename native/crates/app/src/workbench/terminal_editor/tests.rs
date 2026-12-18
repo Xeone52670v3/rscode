@@ -535,12 +535,15 @@ fn the_next_command_waits_for_the_paste_prompt(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_answered_paste_focuses_its_own_terminal(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = paste_workbench(cx, "paste-target", "");
+    // A printable key goes through the painted panel's input handler on macOS.
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
     let (to_target, to_other) = (std::rc::Rc::default(), std::rc::Rc::<std::cell::RefCell<String>>::default());
     let (target, other) = workbench.update_in(cx, |workbench, window, cx| {
         let target = extension_terminal(workbench, crate::workbench::terminal_view::TerminalLocation::Panel { split_from: None }, std::rc::Rc::clone(&to_target), window, cx);
         let other = extension_terminal(workbench, crate::workbench::terminal_view::TerminalLocation::Panel { split_from: None }, to_other.clone(), window, cx);
         workbench.terminal_view.set_active(target);
-        workbench.sync_terminals_to_host();
+        workbench.show_terminal_tab(window, cx);
         (target, other)
     });
     cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\nb".into()));
@@ -936,6 +939,42 @@ fn closing_the_only_window_stores_its_terminals_to_revive(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// terminalService.ts `_onWillShutdown`: a reload keeps the terminals under `enablePersistentSessions`, whatever
+/// `persistentSessionReviveProcess` says (rscode#897).
+#[gpui::test]
+fn a_reload_stores_the_terminals_to_revive(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let dir = std::env::temp_dir().join(format!("code-gpui-terminal-reload-{}", std::process::id()));
+    let cases = [
+        (serde_json::json!({}), true),
+        (serde_json::json!({ "terminal.integrated.persistentSessionReviveProcess": "never" }), true),
+        (serde_json::json!({ "terminal.integrated.enablePersistentSessions": false }), false),
+    ];
+    for (user_settings, kept) in cases {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        std::fs::write(dir.join("User/settings.json"), user_settings.to_string()).unwrap();
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+        let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (workbench, vcx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+        workbench.update_in(vcx, |workbench, window, cx| {
+            workbench.skip_dialogs = true;
+            workbench.auxiliary_windows.main_window = Some(window.window_handle());
+            workbench.execute_command("workbench.action.terminal.new", Vec::new(), window, cx);
+            let id = workbench.terminal_view.group_instances()[0][0];
+            let colors = crate::terminal::colors::TerminalColors::new(&workbench.theme);
+            workbench.terminal_view.instance_mut(id).unwrap().process(b"before-the-reload\r\n", &colors);
+            workbench.shutdown(crate::workbench::lifecycle::ShutdownReason::Reload, window, cx, |_, _, _| {});
+        });
+        vcx.run_until_parked();
+        let storage = workbench.update(vcx, |workbench, _| workbench.workspace_storage.clone());
+        let storage = storage.lock().unwrap();
+        assert_eq!(storage.get("terminal.integrated.bufferState").is_some_and(|buffers| buffers.contains("before-the-reload")), kept, "{user_settings}");
+        assert_eq!(storage.get("terminal.integrated.layoutInfo").is_some(), kept, "{user_settings}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// terminalProfileQuickpick.ts's contributed section and terminalService.ts `createContributedTerminalProfile`: the
 /// pick activates the extension, asks its registered provider, and the terminal it creates opens where it was asked.
 #[gpui::test]
@@ -981,6 +1020,278 @@ fn a_contributed_profile_is_picked_and_created_by_its_provider(cx: &mut TestAppC
         let id = workbench.active_terminal_editor().expect("TerminalLocation.Editor opens a terminal editor");
         assert!(workbench.terminal_view.groups.is_empty());
         assert_eq!(workbench.terminal_view.instance(id).unwrap().launch.ext_host_terminal_id.as_deref(), Some("ext-1"));
+    });
+}
+
+/// A workbench with no terminal, for the requests an extension's `Terminal.show` and commands send.
+fn extension_host_workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut gpui::VisualTestContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    // AppKit's input handler only accepts typing in an active, painted window.
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    workbench.update_in(cx, |workbench, window, _| workbench.auxiliary_windows.main_window = Some(window.window_handle()));
+    (workbench, cx)
+}
+
+/// `window.createTerminal({ location: { viewColumn } })` of the extension host: the id of the terminal editor it opens.
+fn create_extension_terminal_editor(workbench: &mut Workbench, ext_host_id: &str, window: &mut gpui::Window, cx: &mut gpui::Context<Workbench>) -> u32 {
+    let config = serde_json::json!({ "name": "Ext", "isExtensionCustomPtyTerminal": true, "location": { "viewColumn": -1 } });
+    let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTerminalService", method: "$createTerminal".into(), args: vec![serde_json::json!(ext_host_id), config] };
+    drop(workbench.handle_terminal_request(request, window, cx));
+    workbench.active_terminal_editor().expect("a view column opens a terminal editor")
+}
+
+/// `Terminal.show(preserveFocus)` of the extension host.
+fn show_extension_terminal(workbench: &mut Workbench, ext_host_id: &str, preserve_focus: bool, window: &mut gpui::Window, cx: &mut gpui::Context<Workbench>) {
+    let request = exthost::session::ForwardedRequest { req: 2, proxy: "MainThreadTerminalService", method: "$show".into(), args: vec![serde_json::json!(ext_host_id), serde_json::json!(preserve_focus)] };
+    drop(workbench.handle_terminal_request(request, window, cx));
+}
+
+/// mainThreadTerminalService.ts `$show`: a terminal of the editor area shows in its editor (terminalEditorService.ts
+/// `revealActiveEditor`), in the group that holds it (editorGroupFinder.ts: the input has `ForceReveal`), and the
+/// panel stays closed.
+#[gpui::test]
+fn showing_an_editor_terminal_reveals_its_editor_and_not_the_panel(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    let (first, group) = workbench.update_in(cx, |workbench, window, cx| {
+        let first = create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        show_extension_terminal(workbench, "ext-1", false, window, cx);
+        assert!(!workbench.terminal_view_visible(), "the panel stays closed");
+        assert!(workbench.terminal_view.groups.is_empty(), "an editor's terminal joins no panel group");
+        assert_eq!(workbench.active_terminal_editor(), Some(first));
+        (first, workbench.editors.id)
+    });
+
+    // Another terminal editor covers it in its group, and a side group becomes the active one.
+    let side = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.execute_command("workbench.action.createTerminalEditorSameGroup", Vec::new(), window, cx);
+        workbench.execute_command("workbench.action.createTerminalEditorSide", Vec::new(), window, cx);
+        assert_ne!(workbench.editors.id, group);
+        workbench.editors.id
+    });
+    let shown_in_group = |workbench: &Workbench| {
+        let (tabs, active) = workbench.editors.group_tabs(group);
+        active.and_then(|index| terminal_editor_id(&tabs[index]))
+    };
+    assert_ne!(workbench.read_with(cx, |workbench, _| shown_in_group(workbench)), Some(first));
+
+    // `preserveFocus` (`EditorActivation.PRESERVE`): its group shows it, and the active group and the focus stay.
+    focus_elsewhere(&workbench, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        show_extension_terminal(workbench, "ext-1", true, window, cx);
+        assert_eq!(shown_in_group(workbench), Some(first));
+        assert_eq!(workbench.editors.id, side, "the active group stays");
+        assert!(!workbench.terminal_view.focus.is_focused(window), "the focus stays where it was");
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(first), "`setActiveInstance`: it is the active terminal");
+    });
+
+    workbench.update_in(cx, |workbench, window, cx| {
+        show_extension_terminal(workbench, "ext-1", false, window, cx);
+        assert_eq!(workbench.editors.id, group, "its group becomes the active one");
+        assert_eq!(workbench.active_terminal_editor(), Some(first));
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(first));
+        assert!(workbench.terminal_view.focus.is_focused(window), "the terminal has the focus");
+        assert!(!workbench.terminal_view_visible(), "the panel stays closed");
+        assert!(workbench.terminal_view.groups.is_empty());
+    });
+}
+
+/// editorPanes.ts preserves the text editor's focus even after the other group paints the revealed terminal.
+#[gpui::test]
+fn revealing_a_terminal_in_an_inactive_group_keeps_typing_in_the_text_editor(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    let received = std::rc::Rc::<std::cell::RefCell<String>>::default();
+    let (group, id) = workbench.update_in(cx, |workbench, window, cx| {
+        let id = create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        let input = received.clone();
+        workbench.terminal_view.instance_mut(id).unwrap().process_input = Some(Box::new(move |data| input.borrow_mut().push_str(data)));
+        let group = workbench.editors.id;
+        workbench.open_untitled(None, window, cx);
+        workbench.activate_column(&serde_json::json!(-2), None);
+        workbench.open_untitled(None, window, cx);
+        assert_ne!(workbench.editors.id, group);
+        (group, id)
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert!(workbench.editor_focus.is_focused(window));
+        show_extension_terminal(workbench, "ext-1", true, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("x");
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.group_active_tab(group).and_then(terminal_editor_id), Some(id));
+        assert_eq!(workbench.editors.active().unwrap().document().lines[0], "x");
+    });
+    assert!(received.borrow().is_empty());
+}
+
+/// The host serves requests in the main window even when a terminal in another window owns the keyboard.
+#[gpui::test]
+fn revealing_a_terminal_in_the_main_window_preserves_auxiliary_input(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    let received = std::rc::Rc::<std::cell::RefCell<String>>::default();
+    let other = workbench.update_in(cx, |workbench, window, cx| {
+        create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        workbench.open_untitled(None, window, cx);
+        let id = extension_terminal(workbench, crate::workbench::terminal_view::TerminalLocation::Editor, received.clone(), window, cx);
+        workbench.open_terminal_editor(id, super::EditorTarget::NewWindow, window, cx);
+        id
+    });
+    cx.run_until_parked();
+    let target = workbench.read_with(cx, |workbench, _| workbench.group_window(workbench.editors.id).unwrap());
+    cx.update(|window, cx| {
+        assert_ne!(target, window.window_handle());
+        window.focus(&workbench.read(cx).editor_focus.clone(), cx);
+    });
+    target.update(cx, |_, window, cx| {
+        window.activate_window();
+        window.focus(&workbench.read(cx).terminal_view.focus.clone(), cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| show_extension_terminal(workbench, "ext-1", true, window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.active_instance_id()), Some(other));
+    gpui::VisualTestContext::from_window(target, cx).simulate_keystrokes("x");
+    assert_eq!(&*received.borrow(), "x");
+
+    // Without preserveFocus the main window must also become the window receiving key events.
+    cx.update(|window, cx| {
+        assert_eq!(cx.active_window(), Some(target));
+        workbench.update(cx, |workbench, cx| show_extension_terminal(workbench, "ext-1", false, window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(cx.active_window(), Some(window.window_handle()));
+        assert!(workbench.read(cx).terminal_view.focus.is_focused(window));
+    });
+}
+
+/// terminalService.ts `activeInstance`: a focused panel terminal takes precedence over a newly revealed editor.
+#[gpui::test]
+fn showing_an_editor_terminal_preserves_input_to_the_focused_panel(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    let received = std::rc::Rc::default();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let first = create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        workbench.open_untitled(None, window, cx);
+        let panel = extension_terminal(workbench, crate::workbench::terminal_view::TerminalLocation::Panel { split_from: None }, std::rc::Rc::clone(&received), window, cx);
+        workbench.execute_command("terminal.focus", Vec::new(), window, cx);
+        assert!(workbench.terminal_view_visible());
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(panel));
+
+        show_extension_terminal(workbench, "ext-1", true, window, cx);
+        assert_eq!(workbench.active_terminal_editor(), Some(first));
+        assert_eq!(workbench.terminal_view.group_instances(), vec![vec![panel]]);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("x");
+    assert_eq!(&*received.borrow(), "x");
+}
+
+/// A terminal in another group keeps the keys. A tab covered by the reveal must stop receiving them.
+#[gpui::test]
+fn showing_an_editor_terminal_preserves_input_only_to_a_visible_editor(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    let received = std::rc::Rc::default();
+    workbench.update_in(cx, |workbench, window, cx| {
+        create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        let side = extension_terminal(workbench, crate::workbench::terminal_view::TerminalLocation::Editor, std::rc::Rc::clone(&received), window, cx);
+        workbench.open_terminal_editor(side, super::EditorTarget::Side, window, cx);
+        show_extension_terminal(workbench, "ext-1", true, window, cx);
+        assert_eq!(workbench.active_terminal_editor(), Some(side));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("x");
+    assert_eq!(&*received.borrow(), "x");
+    let shown = std::rc::Rc::<std::cell::RefCell<String>>::default();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let second = create_extension_terminal_editor(workbench, "ext-2", window, cx);
+        let input = shown.clone();
+        workbench.terminal_view.instance_mut(second).unwrap().process_input = Some(Box::new(move |data| input.borrow_mut().push_str(data)));
+        let covered = extension_terminal(workbench, crate::workbench::terminal_view::TerminalLocation::Editor, std::rc::Rc::default(), window, cx);
+        workbench.open_terminal_editor(covered, super::EditorTarget::SameGroup, window, cx);
+        show_extension_terminal(workbench, "ext-2", true, window, cx);
+        assert_eq!(workbench.active_terminal_editor(), Some(second));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("y");
+    assert_eq!(&*shown.borrow(), "y");
+}
+
+#[gpui::test]
+fn showing_a_terminal_editor_focuses_the_window_that_holds_it(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        workbench.execute_command("workbench.action.moveEditorToNewWindow", Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    let target = workbench.read_with(cx, |workbench, _| workbench.group_window(workbench.editors.id).unwrap());
+    target.update(cx, |_, window, cx| window.focus(&workbench.read(cx).editor_focus.clone(), cx)).unwrap();
+    // Entity::update_in picks the last window to draw. Send the host request in the main window.
+    cx.update(|window, cx| {
+        assert_ne!(target, window.window_handle());
+        workbench.update(cx, |workbench, cx| show_extension_terminal(workbench, "ext-1", false, window, cx));
+    });
+    cx.run_until_parked();
+    target.update(cx, |_, window, cx| assert!(workbench.read(cx).terminal_view.focus.is_focused(window))).unwrap();
+}
+
+/// terminalGroupService.ts `createGroup` activates the first panel instance without a call to show().
+#[gpui::test]
+fn focus_terminal_follows_the_first_panel_terminal_created_by_an_extension(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let editor = create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        workbench.open_untitled(None, window, cx);
+        let hidden = crate::terminal::ShellLaunchConfig { extension_pty: true, hide_from_user: true, cwd: std::env::temp_dir(), ..Default::default() };
+        workbench.add_terminal(hidden, None, window, cx);
+        assert_eq!(workbench.terminal_view.last_active_editor, Some(editor));
+
+        let panel = extension_terminal(workbench, crate::workbench::terminal_view::TerminalLocation::Panel { split_from: None }, std::rc::Rc::default(), window, cx);
+        assert!(!workbench.terminal_view_visible());
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(panel));
+        workbench.execute_command("workbench.action.terminal.focus", Vec::new(), window, cx);
+        assert!(workbench.terminal_view_visible());
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(panel));
+        assert!(workbench.terminal_view.focus.is_focused(window));
+    });
+}
+
+/// terminalActions.ts `focusActiveTerminal`: activating a text editor leaves the last terminal available to Focus Terminal.
+#[gpui::test]
+fn focus_terminal_reveals_the_last_editor_terminal_after_a_text_editor(cx: &mut TestAppContext) {
+    let (workbench, cx) = extension_host_workbench(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let id = create_extension_terminal_editor(workbench, "ext-1", window, cx);
+        workbench.open_untitled(None, window, cx);
+        assert_eq!(workbench.active_terminal_editor(), None);
+        assert_eq!(workbench.terminal_view.active_instance_id(), None, "a hidden tab is not an input target");
+        workbench.execute_command("workbench.action.terminal.focus", Vec::new(), window, cx);
+        assert!(workbench.terminal_view.groups.is_empty(), "no terminal is created in the panel");
+        assert!(!workbench.terminal_view_visible(), "the panel stays closed");
+        assert_eq!(workbench.active_terminal_editor(), Some(id));
+        assert!(workbench.terminal_view.focus.is_focused(window));
+
+        workbench.execute_command("terminal.focus", Vec::new(), window, cx);
+        assert!(workbench.terminal_view_visible(), "explicitly opening the Terminal view still shows the panel");
+        let panel = workbench.terminal_view.group_active_instance_id().unwrap();
+        workbench.open_untitled(None, window, cx);
+        workbench.execute_command("workbench.action.terminal.focus", Vec::new(), window, cx);
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(panel));
+
+        workbench.close_terminal_view(cx);
+        show_extension_terminal(workbench, "ext-1", false, window, cx);
+        workbench.open_untitled(None, window, cx);
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(panel));
+        workbench.execute_command("workbench.action.terminal.focus", Vec::new(), window, cx);
+        assert_eq!(workbench.active_terminal_editor(), Some(id));
+        assert!(!workbench.terminal_view_visible());
     });
 }
 

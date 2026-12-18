@@ -330,6 +330,71 @@ fn the_scm_input_keeps_its_first_line_at_the_top_in_its_font_size(cx: &mut TestA
     assert_eq!(first_line(&workbench, cx), (3., 20., 2. * 30. + 4. + 2.));
 }
 
+/// snippetController2 in scmInput.ts (#966): `editor.action.insertSnippet` with the SCM input focused writes the snippet
+/// there, at its selection with `$TM_SELECTED_TEXT` resolved and the first placeholder selected, not into the active
+/// editor.
+#[gpui::test]
+fn insert_snippet_writes_into_the_focused_scm_input(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-input-snippet", cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    let file = std::env::temp_dir().join(format!("code-gpui-scm-input-snippet-{}.txt", std::process::id()));
+    std::fs::write(&file, "file text").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.open_file(file.clone(), true, window, cx);
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/zeta"), window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+        workbench.focus_scm_input(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("fix");
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("editor.action.selectAll", vec![], window, cx));
+        drop(workbench.execute_command("editor.action.insertSnippet", vec![json!({ "snippet": "feat($TM_SELECTED_TEXT): ${1:subject}" })], window, cx));
+    });
+    cx.run_until_parked();
+    let (value, selected, file_text) = workbench.read_with(cx, |workbench, _| {
+        let input = &workbench.scm.input;
+        (workbench.scm.model.provider(0).unwrap().input.value.clone(), input.selected_text(), workbench.editors.active().map(|editor| editor.document().lines.join("\n")))
+    });
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(value, "feat(fix): subject");
+    assert_eq!(selected, "subject", "the first placeholder is selected");
+    assert_eq!(file_text.as_deref(), Some("file text"), "the active editor is left as it is");
+}
+
+/// insertSnippet.ts in the SCM input: `name` looks in `langId` when given (nothing for an unregistered one), else in
+/// `scminput`; snippetSession.ts `adjustWhitespace` indents the following lines as the insert line, and
+/// `ModelBasedVariableResolver` reads the line and word variables from the input.
+#[gpui::test]
+fn insert_snippet_in_the_scm_input_takes_lang_id_indentation_and_line_variables(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-input-snippet-language", cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    let folder = workbench.read_with(cx, |workbench, _| workbench.settings.lock().unwrap().user_home().join("snippets"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("plaintext.json"), r#"{ "Greet": { "prefix": "greet", "body": "plain" } }"#).unwrap();
+    std::fs::write(folder.join("scminput.json"), r#"{ "Greet": { "prefix": "greet", "body": "scm" } }"#).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/zeta"), window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+        workbench.focus_scm_input(window, cx);
+    });
+    cx.run_until_parked();
+    let insert = |args: Value, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.insertSnippet", vec![args], window, cx)));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| (workbench.scm.input.value.clone(), workbench.scm.input.selected_text()))
+    };
+    assert_eq!(insert(json!({ "name": "Greet", "langId": "plaintext" }), cx).0, "plain");
+    assert_eq!(insert(json!({ "name": "Greet", "langId": "no-such-language" }), cx).0, "plain", "an unregistered langId inserts nothing");
+    assert_eq!(insert(json!({ "name": "Greet" }), cx).0, "plainscm");
+    workbench.update(cx, |workbench, _| workbench.scm.input.set_value("a\n  x".into()));
+    let inserted = insert(json!({ "snippet": "$TM_LINE_INDEX$TM_LINE_NUMBER:$TM_CURRENT_WORD:$TM_CURRENT_LINE\n\t${1:item}" }), cx);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(inserted, ("a\n  x12:x:  x\n    item".to_owned(), "item".to_owned()));
+}
+
 /// scmViewService.ts: a click selects one repository, Cmd+click adds one in `multiple` mode, `single` mode keeps the
 /// first shown, and `toggleRepositoryVisibility` in `single` mode swaps the shown repository.
 #[gpui::test]
@@ -343,7 +408,7 @@ fn the_repositories_selection_is_what_changes_shows(cx: &mut TestAppContext) {
         assert_eq!(shown(workbench), [0, 1, 2]);
         workbench.click_scm_tree_row("repo:1", Default::default());
         assert_eq!((shown(workbench), workbench.scm.focused), (vec![1], Some(1)));
-        workbench.click_scm_tree_row("repo:2", gpui::Modifiers { platform: true, ..Default::default() });
+        workbench.click_scm_tree_row("repo:2", crate::workbench::explorer_actions::list_multi_select_key());
         assert_eq!((shown(workbench), workbench.scm.focused), (vec![1, 2], Some(2)));
         drop(workbench.execute_command("workbench.scm.action.repositories.setSelectionMode.single", vec![], window, cx));
         assert_eq!((shown(workbench), workbench.scm.focused), (vec![1], Some(1)));
@@ -361,7 +426,7 @@ fn the_repositories_selection_is_what_changes_shows(cx: &mut TestAppContext) {
 fn the_repositories_tree_takes_shift_clicks_and_keys(cx: &mut TestAppContext) {
     let (workbench, _receiver, cx) = workbench_in("scm-repositories-keys", cx);
     let shown = |workbench: &Workbench| workbench.visible_scm_providers().iter().map(|provider| provider.handle).collect::<Vec<_>>();
-    let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+    let cmd = crate::workbench::explorer_actions::list_multi_select_key();
     let shift = gpui::Modifiers { shift: true, ..Default::default() };
     workbench.update_in(cx, |workbench, window, cx| {
         for (handle, root) in [(0, "/w/zeta"), (1, "/w/alpha"), (2, "/w/beta"), (3, "/w/gamma")] {

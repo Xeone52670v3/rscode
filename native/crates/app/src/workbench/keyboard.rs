@@ -3,6 +3,7 @@
 //! focused element sees it. Multi-chord mode, its status messages and the context keys live here too.
 
 use std::cell::{LazyCell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -76,6 +77,18 @@ struct HoldMode {
 impl Default for Keybindings {
     fn default() -> Self {
         Keybindings { defaults: Vec::new(), overrides: Vec::new(), user_file: None, watcher: None, reload: None, resolver: Resolver::new(Vec::new(), Vec::new()), generation: 0, chords: Vec::new(), chord_checker: None, repeat: None, system_wide: Rc::default(), logging: false, dispatching: None, hold_mode: None, single_modifier: None, single_modifier_clear: None }
+    }
+}
+
+/// The keys of `Workbench::view_when_context`: the workspace and trust keys over the borrowed keys extensions set.
+pub(in crate::workbench) struct ViewWhenContext<'a> {
+    workspace: [(&'static str, Value); 7],
+    extension: &'a HashMap<String, Value>,
+}
+
+impl crate::contextkey::Context for ViewWhenContext<'_> {
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.workspace.iter().find(|(name, _)| *name == key).map(|(_, value)| value).or_else(|| self.extension.get(key))
     }
 }
 
@@ -283,7 +296,7 @@ impl Workbench {
             self.log_keybinding(&format!("| Converted keydown event - modifiers: [{}], code: {code}, keyCode: {} ('{}')", modifiers.join(","), chord.key, crate::keybindings::key_codes::KEY_CODES[chord.key].0));
         }
         // isKeyInComposition: the IME owns the keys while it composes.
-        if self.marked_text.is_some() || self.input_composing() {
+        if self.marked_text.is_some() || self.input_composing() || self.terminal_composing(window) {
             self.cancel_keybinding_repeat();
             self.log_keybinding("+ Ignoring keybinding dispatch because an IME composition is in progress.");
             return;
@@ -592,6 +605,34 @@ impl Workbench {
         context
     }
 
+    /// The workspace and trust keys of `key_context` (contextkeys.ts `WorkbenchContextKeysHandler`, workspace.contribution.ts
+    /// `WorkspaceTrustContextKeys`).
+    fn workspace_context(&self) -> [(&'static str, Value); 7] {
+        let workspace = self.workspace();
+        let state = match workspace {
+            None => "empty",
+            Some(workspace) if workspace.file.is_some() => "workspace",
+            Some(_) => "folder",
+        };
+        let virtual_scheme = workspace.and_then(|workspace| workspace.virtual_location()).map_or("", |uri| uri.scheme.as_str());
+        [
+            ("workbenchState", json!(state)),
+            ("workspaceFolderCount", json!(workspace.map_or(0, |workspace| workspace.folders.len()))),
+            ("workspaceHasVirtualContent", json!(workspace.is_some_and(|workspace| workspace.has_virtual_content()))),
+            ("virtualWorkspace", json!(virtual_scheme)),
+            ("remoteName", json!("")),
+            ("isWorkspaceTrustEnabled", json!(self.workspace_trust.enabled)),
+            ("isWorkspaceTrusted", json!(self.workspace_trust.is_trusted())),
+        ]
+    }
+
+    /// The context a contributed view's `when` sees (viewContainerModel.ts evaluates it against the global context key
+    /// service): the keys extensions set plus the workspace and trust keys. Not `key_context`, whose focus and part keys
+    /// would make every view list depend on the focused part, and which builds keys for every workbench part.
+    pub(super) fn view_when_context(&self) -> ViewWhenContext<'_> {
+        ViewWhenContext { workspace: self.workspace_context(), extension: &self.context_keys }
+    }
+
     /// The context keys the keybindings' `when` clauses see: the keys extensions set, then the focused part's.
     pub fn key_context(&self, window: &Window) -> crate::contextkey::KeyContext {
         #[cfg(test)]
@@ -674,23 +715,8 @@ impl Workbench {
         self.view_containers_context(&mut context);
         self.refactor_preview_context(&mut context);
         self.modal_group_context(window, &mut context);
-        // contextkeys.ts WorkbenchContextKeysHandler: the desktop build supports every workspace kind.
-        let workbench_state = match self.workspace() {
-            None => "empty",
-            Some(workspace) if workspace.file.is_some() => "workspace",
-            Some(_) => "folder",
-        };
-        context.insert("workbenchState".into(), json!(workbench_state));
-        context.insert("workspaceFolderCount".into(), json!(self.workspace().map_or(0, |workspace| workspace.folders.len())));
-        context.insert("workspaceHasVirtualContent".into(), json!(self.workspace().is_some_and(|workspace| workspace.has_virtual_content())));
-        let virtual_scheme = self.workspace().and_then(|workspace| workspace.virtual_location()).map_or("", |uri| uri.scheme.as_str());
-        context.insert("virtualWorkspace".into(), json!(virtual_scheme));
+        context.extend(self.workspace_context().map(|(key, value)| (key.to_owned(), value)));
         context.insert("resourceSelectedForCompare".into(), json!(self.resource_to_compare.is_some()));
-        // RemoteNameContext of a local window.
-        context.insert("remoteName".into(), json!(""));
-        // workspace.contribution.ts WorkspaceTrustContextKeys.
-        context.insert("isWorkspaceTrustEnabled".into(), json!(self.workspace_trust.enabled));
-        context.insert("isWorkspaceTrusted".into(), json!(self.workspace_trust.is_trusted()));
         for key in ["openFolderWorkspaceSupport", "enterMultiRootWorkspaceSupport", "emptyWorkspaceSupport"] {
             context.insert(key.into(), json!(true));
         }

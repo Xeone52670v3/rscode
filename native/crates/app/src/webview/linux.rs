@@ -16,8 +16,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_openssl::SslStream;
+use base64::Engine;
 use futures::channel::oneshot;
-use futures::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use futures::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use gpui::{
     AnyWindowHandle, App, Bounds, ContentMask, DevicePixels, DispatchPhase, DynamicTexture, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent,
     Window, canvas, point, prelude::*, px, size,
@@ -47,6 +48,10 @@ thread_local! {
     static SUPPORTED: OnceCell<bool> = const { OnceCell::new() };
     /// Every live view, for `pump_gtk` to upload what GTK painted and to hand keys to the one with the keyboard.
     static VIEWS: RefCell<Vec<Weak<Offscreen>>> = const { RefCell::new(Vec::new()) };
+    /// The straight-alpha rows `Offscreen::upload` hands GPUI. Every upload runs on this thread, one after another
+    /// (`upload_painted`), so the views share one buffer, as large as the largest region, kept between uploads so a
+    /// frame allocates nothing and freed with the last view.
+    static PIXELS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// GTK lives on the thread that initialized it: GPUI's main thread, which unit tests do not run on.
@@ -182,10 +187,28 @@ struct OffscreenState {
     pressed: bool,
 }
 
+impl OffscreenState {
+    /// Whether this view gives up the keyboard when `taker` gets it: a window has one focused element, as upstream's
+    /// document has one focused iframe. A view not placed yet has no window to share.
+    fn loses_keyboard_to(&self, taker: &OffscreenState) -> bool {
+        self.keyboard && self.window.is_some() && self.window == taker.window
+    }
+}
+
 impl Drop for Offscreen {
     fn drop(&mut self) {
         if let Some((texture, _)) = self.state.get_mut().texture.take() {
             texture.remove();
+        }
+        // With the last view gone nothing uploads until a webview opens again, so the shared rows go too. The
+        // `try_` forms keep a view dropped while the thread's locals are torn down from panicking.
+        let last = VIEWS.try_with(|views| views.try_borrow().is_ok_and(|views| views.iter().all(|view| view.strong_count() == 0))).unwrap_or(false);
+        if last {
+            let _ = PIXELS.try_with(|pixels| {
+                if let Ok(mut pixels) = pixels.try_borrow_mut() {
+                    *pixels = Vec::new();
+                }
+            });
         }
     }
 }
@@ -249,9 +272,10 @@ impl Offscreen {
         let device = |pixels: Pixels| DevicePixels((f32::from(pixels) * scale).round() as i32);
         let visible = clip.intersect(&frame);
         let shown = Bounds::new(point(device(visible.origin.x - frame.origin.x), device(visible.origin.y - frame.origin.y)), size(device(visible.size.width), device(visible.size.height)));
-        {
+        let placed_with_keyboard = {
             let mut state = self.state.borrow_mut();
-            state.window = Some(Window::window_handle(window));
+            let handle = Some(Window::window_handle(window));
+            let moved = std::mem::replace(&mut state.window, handle) != handle;
             if state.zoom != zoom {
                 state.zoom = zoom;
                 self.web.set_zoom_level(zoom);
@@ -261,6 +285,12 @@ impl Offscreen {
                 state.shown = shown;
                 state.damage = Some(shown);
             }
+            moved && state.keyboard
+        };
+        // It took the keyboard before it was placed in this window (the first placement, or a move from another window), so
+        // a view here may still have it.
+        if placed_with_keyboard {
+            self.release_other_views();
         }
         let pieces = |rects: &[Bounds<Pixels>]| -> Vec<Bounds<Pixels>> { rects.iter().map(|rect| rect.intersect(&visible)).filter(|rect| !rect.is_empty()).flat_map(|rect| subtract(rect, hole)).collect() };
         let (painted, hit) = (pieces(&[visible]), pieces(&hit_rects));
@@ -345,7 +375,8 @@ impl Offscreen {
 
     /// Copies what GTK painted inside the shown part into the texture.
     fn upload(&self, window: &mut Window, cx: &mut App) {
-        let mut state = self.state.borrow_mut();
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
         let Some(damage) = state.damage.take() else { return };
         let shown = state.shown;
         if shown.is_empty() {
@@ -356,30 +387,37 @@ impl Offscreen {
         if region.is_empty() {
             return;
         }
-        let Some((bytes, stride)) = self.read(region) else { return };
-        if rebuild {
-            if let Some((texture, _)) = state.texture.take() {
-                window.remove_dynamic_texture(texture);
+        PIXELS.with_borrow_mut(|pixels| {
+            let Some(stride) = self.read(region, pixels) else { return };
+            if rebuild {
+                if let Some((texture, _)) = state.texture.take() {
+                    window.remove_dynamic_texture(texture);
+                }
+                state.texture = window.create_dynamic_texture(shown.size, pixels, stride).ok().map(|texture| (texture, shown.size));
+                // The view painting the texture paints the new one; the rest of the window is as it was.
+                match state.painted_in {
+                    Some(view) => cx.notify(view),
+                    None => window.refresh(),
+                }
+                return;
             }
-            state.texture = window.create_dynamic_texture(shown.size, &bytes, stride).ok().map(|texture| (texture, shown.size));
-            // The view painting the texture paints the new one; the rest of the window is as it was.
-            match state.painted_in {
-                Some(view) => cx.notify(view),
-                None => window.refresh(),
+            let (texture, _) = state.texture.expect("not rebuilt");
+            let at = Bounds::new(point(region.origin.x - shown.origin.x, region.origin.y - shown.origin.y), region.size);
+            if window.update_dynamic_texture(texture, at, pixels, stride).is_err() {
+                // The renderer still holds earlier uploads; this region goes again after the next frame.
+                state.damage = Some(region);
             }
-            return;
-        }
-        let (texture, _) = state.texture.expect("not rebuilt");
-        let at = Bounds::new(point(region.origin.x - shown.origin.x, region.origin.y - shown.origin.y), region.size);
-        if window.update_dynamic_texture(texture, at, &bytes, stride).is_err() {
-            // The renderer still holds earlier uploads; this region goes again after the next frame.
-            state.damage = Some(region);
-        }
+        });
     }
 
-    /// The view's pixels in `region` (device pixels) as straight-alpha BGRA rows, and their stride.
-    fn read(&self, region: Bounds<DevicePixels>) -> Option<(Vec<u8>, u32)> {
+    /// The view's pixels in `region` (device pixels) as straight-alpha BGRA rows into `out`, and their stride. GTK
+    /// paints an offscreen window into an image surface in device pixels, whose rows are copied straight out of it;
+    /// any other surface is painted into one first.
+    fn read(&self, region: Bounds<DevicePixels>, out: &mut Vec<u8>) -> Option<u32> {
         let surface = self.window.surface()?;
+        if let Some(stride) = read_image(&surface, region, out) {
+            return Some(stride);
+        }
         let mut image = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, region.size.width.0, region.size.height.0).ok()?;
         {
             let context = gtk::cairo::Context::new(&image).ok()?;
@@ -392,25 +430,28 @@ impl Offscreen {
         }
         image.flush();
         let stride = image.stride() as u32;
-        let mut bytes = image.data().ok()?.to_vec();
-        // Cairo's ARGB32 is BGRA in memory, premultiplied; GPUI's sprites take straight alpha.
-        for pixel in bytes.chunks_exact_mut(4) {
-            let alpha = u32::from(pixel[3]);
-            if alpha != 0 && alpha != 255 {
-                for channel in &mut pixel[..3] {
-                    *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
-                }
-            }
-        }
-        Some((bytes, stride))
+        out.clear();
+        out.extend_from_slice(&image.data().ok()?);
+        unpremultiply_bgra(out);
+        Some(stride)
     }
 
     fn take_keyboard(&self) {
         if std::mem::replace(&mut self.state.borrow_mut().keyboard, true) {
             return;
         }
+        self.release_other_views();
         self.send_focus(true);
         self.web.grab_focus();
+    }
+
+    /// Takes the keyboard from the window's other views: `keyboard_view` hands the keys to the first view that has it.
+    fn release_other_views(&self) {
+        for view in live_views() {
+            if !std::ptr::eq(&*view, self) && view.state.borrow().loses_keyboard_to(&self.state.borrow()) {
+                view.release_keyboard();
+            }
+        }
     }
 
     fn release_keyboard(&self) {
@@ -613,6 +654,58 @@ fn keyval_from_name(name: &str) -> Option<u32> {
     (keyval != 0xff_ffff).then_some(keyval)
 }
 
+/// `region` (device pixels) of `surface` as straight-alpha BGRA rows into `out`, and their stride, when `surface` is an
+/// ARGB32 image surface holding all of `region`: its rows are copied straight out, without the paint, the surface and
+/// the copy a cairo readback costs per upload. Else none, for `Offscreen::read` to paint it.
+fn read_image(surface: &gtk::cairo::Surface, region: Bounds<DevicePixels>, out: &mut Vec<u8>) -> Option<u32> {
+    let image = gtk::cairo::ImageSurface::try_from(surface.clone()).ok()?;
+    if image.format() != gtk::cairo::Format::ARgb32 {
+        return None;
+    }
+    let [x, y, width, height] = [region.origin.x.0, region.origin.y.0, region.size.width.0, region.size.height.0].map(|value| usize::try_from(value).ok());
+    let (x, y, width, height) = (x?, y?, width?, height?);
+    if width == 0 || height == 0 || x + width > usize::try_from(image.width()).ok()? || y + height > usize::try_from(image.height()).ok()? {
+        return None;
+    }
+    let stride = usize::try_from(image.stride()).ok()?;
+    let row = width * 4;
+    out.clear();
+    out.reserve(row * height);
+    image
+        .with_data(|data| {
+            for line in data.chunks_exact(stride).skip(y).take(height) {
+                out.extend_from_slice(&line[x * 4..x * 4 + row]);
+            }
+        })
+        .ok()?;
+    unpremultiply_bgra(out);
+    u32::try_from(row).ok()
+}
+
+/// Cairo's ARGB32 is BGRA in memory, premultiplied; GPUI's sprites take straight alpha. A lookup per channel instead
+/// of a division: `UNPREMULTIPLY[a][c]` is `c * 255 / a`, at most 255.
+fn unpremultiply_bgra(bytes: &mut [u8]) {
+    static UNPREMULTIPLY: OnceLock<Box<[[u8; 256]; 256]>> = OnceLock::new();
+    let table = UNPREMULTIPLY.get_or_init(|| {
+        let mut table = Box::new([[0u8; 256]; 256]);
+        for (alpha, row) in table.iter_mut().enumerate().skip(1) {
+            for (channel, straight) in row.iter_mut().enumerate() {
+                *straight = (channel * 255 / alpha).min(255) as u8;
+            }
+        }
+        table
+    });
+    for pixel in bytes.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha != 0 && alpha != 255 {
+            let row = &table[usize::from(alpha)];
+            for channel in &mut pixel[..3] {
+                *channel = row[usize::from(*channel)];
+            }
+        }
+    }
+}
+
 /// `rect` without `hole`: up to four rects around it.
 fn subtract(rect: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bounds<Pixels>> {
     let Some(hole) = hole.map(|hole| hole.intersect(&rect)).filter(|hole| !hole.is_empty()) else { return vec![rect] };
@@ -640,14 +733,15 @@ impl Native {
         let address = gio::InetSocketAddress::new(&gio::InetAddress::new_loopback(gio::SocketFamily::Ipv4), 0);
         let address = proxy.add_address(&address, gio::SocketType::Stream, gio::SocketProtocol::Tcp, None::<&glib::Object>).expect("a loopback port");
         let port = address.downcast::<gio::InetSocketAddress>().expect("an inet address").port();
-        let state = Rc::new(ProxyState { resources: resources.clone(), context: context.clone(), certificate, tls, port });
+        let (proxy_token, proxy_auth) = proxy_credentials();
+        let state = Rc::new(ProxyState { resources: resources.clone(), context: context.clone(), certificate, tls, port, proxy_auth });
         proxy.connect_incoming(move |_, connection, _| {
             glib::MainContext::default().spawn_local(serve(connection.clone(), state.clone()));
             false
         });
         proxy.start();
         let mut settings = NetworkProxySettings::new(None, &[]);
-        settings.add_proxy_for_scheme("https", &format!("http://127.0.0.1:{port}"));
+        settings.add_proxy_for_scheme("https", &format!("http://rscode:{proxy_token}@127.0.0.1:{port}"));
         context.website_data_manager().expect("a context has a data manager").set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
         let host_resources = resources.clone();
         context.register_uri_scheme(HOST_SCHEME, move |request| {
@@ -841,6 +935,39 @@ struct ProxyState {
     certificate: gio::TlsCertificate,
     tls: SslContext,
     port: u16,
+    proxy_auth: String,
+}
+
+/// Per-proxy random token and its expected `Proxy-Authorization` header value, used when a transparent local proxy
+/// (e.g. corporate AV) rewrites the loopback client socket UID so `/proc/net/tcp` no longer matches ours.
+fn proxy_credentials() -> (String, String) {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the OS random source is readable");
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let header = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("rscode:{token}")));
+    (token, header)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProxyAuth {
+    Allowed,
+    Challenge,
+    Denied,
+}
+
+fn authorize_proxy_client(own_connection: bool, provided: Option<&str>, expected: &str) -> ProxyAuth {
+    if own_connection {
+        return ProxyAuth::Allowed;
+    }
+    match provided {
+        Some(value) if constant_time_eq(value.as_bytes(), expected.as_bytes()) => ProxyAuth::Allowed,
+        None => ProxyAuth::Challenge,
+        Some(_) => ProxyAuth::Denied,
+    }
 }
 
 /// One proxy connection: `CONNECT host:port`, then resources over TLS, or a tunnel to another host.
@@ -848,17 +975,31 @@ async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
     let client = connection.remote_address().ok().and_then(|address| address.downcast::<gio::InetSocketAddress>().ok()).map(SocketAddr::from);
     let uid = std::fs::metadata("/proc/self").map(|metadata| metadata.uid());
     let table = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
-    // Any local user can reach a loopback port; only WebKit's network process, ours, gets an answer.
-    let (Some(SocketAddr::V4(client)), Ok(uid)) = (client, uid) else { return };
-    if !is_own_connection(&table, client, state.port, uid) {
-        return;
-    }
+    let own_connection = match (client, uid) {
+        (Some(SocketAddr::V4(client)), Ok(uid)) => is_own_connection(&table, client, state.port, uid),
+        _ => false,
+    };
     let Ok(stream) = connection.clone().into_async_read_write() else { return };
     let mut stream = BufReader::new(stream);
     let Some(head) = read_head(&mut stream).await else { return };
+    let output = connection.output_stream();
+    // Any local user can reach a loopback port; accept our own UID directly, or fall back to Proxy-Authorization
+    // when a transparent loopback proxy (e.g. corporate AV) owns the client socket under another UID.
+    match authorize_proxy_client(own_connection, head.proxy_authorization.as_deref(), &state.proxy_auth) {
+        ProxyAuth::Allowed => {}
+        ProxyAuth::Challenge => {
+            let _ = output
+                .write_all_future(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"rscode\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    glib::Priority::DEFAULT,
+                )
+                .await;
+            return;
+        }
+        ProxyAuth::Denied => return,
+    }
     let Some(target) = head.line.strip_prefix("CONNECT ").and_then(|rest| rest.split(' ').next()).map(str::to_string) else { return };
     let host = target.rsplit_once(':').map_or(target.as_str(), |(host, _)| host).to_ascii_lowercase();
-    let output = connection.output_stream();
     if !is_subdomain(&host, RESOURCE_AUTHORITY) {
         let Ok(upstream) = gio::SocketClient::new().connect_to_host_future(&target, 443).await else {
             let _ = output.write_all_future(b"HTTP/1.1 502 Bad Gateway\r\n\r\n", glib::Priority::DEFAULT).await;
@@ -904,28 +1045,38 @@ async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
 struct Head {
     line: String,
     range: Option<String>,
+    proxy_authorization: Option<String>,
 }
 
-/// A request line and its headers, of which the `Range` one is kept; `None` once the connection closed.
+const MAX_LINE_BYTES: usize = 8192;
+
+/// A request line and its headers, of which `Range` and `Proxy-Authorization` are kept; `None` once the connection closed or exceeded bounds.
 async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Head> {
     let line = read_line(reader).await?;
     let mut range = None;
-    loop {
+    let mut proxy_authorization = None;
+    for _ in 0..64 {
         let header = read_line(reader).await?;
         if header.is_empty() {
-            return Some(Head { line, range });
+            return Some(Head { line, range, proxy_authorization });
         }
-        if let Some((_, value)) = header.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("range")) {
-            range = Some(value.trim().to_string());
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("range") {
+                range = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("proxy-authorization") {
+                proxy_authorization = Some(value.trim().to_string());
+            }
         }
     }
+    None
 }
 
-/// A line without its line break; `None` once the connection closed.
+/// A line without its line break; `None` once the connection closed or exceeded `MAX_LINE_BYTES`.
 async fn read_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
     let mut line = String::new();
-    match reader.read_line(&mut line).await {
+    match reader.take((MAX_LINE_BYTES + 1) as u64).read_line(&mut line).await {
         Ok(0) | Err(_) => None,
+        Ok(n) if n > MAX_LINE_BYTES => None,
         Ok(_) => Some(line.trim_end().to_string()),
     }
 }
@@ -962,7 +1113,41 @@ mod tests {
     use gpui::{Modifiers, MouseButton};
     use gtk::gdk;
 
-    use super::{GdkPointer, Pointer, gdk_pointer, is_own_connection};
+    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxy_credentials, read_image, unpremultiply_bgra};
+
+    #[test]
+    fn unpremultiply_matches_the_division_for_every_alpha_and_channel() {
+        for alpha in 0..=255u32 {
+            let mut bytes: Vec<u8> = (0..=255u8).flat_map(|channel| [channel, channel, channel, alpha as u8]).collect();
+            unpremultiply_bgra(&mut bytes);
+            for (channel, pixel) in bytes.chunks_exact(4).enumerate() {
+                let expected = if alpha == 0 || alpha == 255 { channel as u32 } else { (channel as u32 * 255 / alpha).min(255) };
+                assert_eq!(pixel, [expected as u8, expected as u8, expected as u8, alpha as u8], "alpha {alpha}, channel {channel}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_image_copies_the_region_rows_as_straight_alpha() {
+        use gpui::{Bounds, DevicePixels, point, size};
+        let mut image = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 5, 4).unwrap();
+        let stride = image.stride() as usize;
+        {
+            let mut data = image.data().unwrap();
+            for y in 0..4 {
+                for x in 0..5 {
+                    let at = y * stride + x * 4;
+                    data[at..at + 4].copy_from_slice(&[(10 * y + x) as u8, 1, 2, if x == 3 { 128 } else { 255 }]);
+                }
+            }
+        }
+        let region = Bounds::new(point(DevicePixels(2), DevicePixels(1)), size(DevicePixels(2), DevicePixels(2)));
+        let mut out = vec![9; 3];
+        assert_eq!(read_image(&image, region, &mut out), Some(8));
+        assert_eq!(out, [12, 1, 2, 255, 25, 1, 3, 128, 22, 1, 2, 255, 45, 1, 3, 128]);
+        let outside = Bounds::new(point(DevicePixels(4), DevicePixels(3)), size(DevicePixels(2), DevicePixels(1)));
+        assert_eq!(read_image(&image, outside, &mut out), None);
+    }
 
     fn loopback(last: u8, port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, last), port)
@@ -983,6 +1168,28 @@ mod tests {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0200007F:A2F0 0100007F:A2F0 01 00000000:00000000 00:00000000 00000000  1001        0 123 1\n   1: 0100007F:A2F0 0200007F:A2F0 01 00000000:00000000 00:00000000 00000000  1000        0 124 1\n";
         assert!(!is_own_connection(table, loopback(2, 0xA2F0), 0xA2F0, 1000));
         assert!(is_own_connection(table, loopback(2, 0xA2F0), 0xA2F0, 1001));
+    }
+
+    #[test]
+    fn proxy_auth_falls_back_to_token_when_uid_does_not_match() {
+        let (_token, expected) = proxy_credentials();
+        assert_eq!(authorize_proxy_client(true, None, &expected), ProxyAuth::Allowed);
+        assert_eq!(authorize_proxy_client(false, None, &expected), ProxyAuth::Challenge);
+        assert_eq!(authorize_proxy_client(false, Some("Basic wrong"), &expected), ProxyAuth::Denied);
+        assert_eq!(authorize_proxy_client(false, Some(&expected), &expected), ProxyAuth::Allowed);
+    }
+
+    /// rscode#864: two chat panels, a click into the second one: the first gives up the keyboard, and a view of another
+    /// window or one without the keyboard is left alone.
+    #[gpui::test]
+    fn a_view_taking_the_keyboard_takes_it_from_the_others_of_its_window(cx: &mut gpui::TestAppContext) {
+        let [window, other]: [gpui::AnyWindowHandle; 2] = std::array::from_fn(|_| cx.add_window(|_, _| gpui::Empty).into());
+        let view = |window, keyboard| OffscreenState { window, keyboard, ..OffscreenState::default() };
+        let taker = view(Some(window), true);
+        assert!(view(Some(window), true).loses_keyboard_to(&taker));
+        assert!(!view(Some(window), false).loses_keyboard_to(&taker));
+        assert!(!view(Some(other), true).loses_keyboard_to(&taker));
+        assert!(!view(None, true).loses_keyboard_to(&view(None, true)), "views not placed yet share no window");
     }
 
     /// A drag selects text only if WebKitGTK sees the button held: each move with it down carries its mask (rscode#401).

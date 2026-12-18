@@ -95,6 +95,21 @@ fn raster_icon_svg(path: &Path) -> Option<Arc<[u8]>> {
 }
 
 impl Workbench {
+    pub(super) fn icon_glyph(&self, ids: &[&str], size: f32) -> Option<Arc<[u8]>> {
+        self.product_icons.as_ref().and_then(|theme| theme.svg(ids, size)).or_else(|| self.tree_views.extension_icons.svg(ids, size))
+    }
+
+    pub(super) fn container_drag_icon(&self, name: &str) -> IconSvg {
+        let ids = self.tree_views.extension_icons.resolve_ids(name);
+        match self.icon_glyph(&ids, 24.) {
+            Some(svg) => IconSvg::Data(Some(svg)),
+            None => {
+                let codicon = ids.last().expect("icon_ids starts with the id");
+                IconSvg::File(crate::codicons::svg_path(&self.app_root, crate::symbol_icons::svg_name(codicon)).to_string_lossy().into_owned().into())
+            }
+        }
+    }
+
     /// Reads the raster icons of the contributed containers on the background executor, once per registration, and
     /// keeps their SVGs in `ContainerIcon::Raster` for the activity bar to draw.
     pub(super) fn load_raster_icons(&self, cx: &mut Context<Self>) {
@@ -468,15 +483,16 @@ impl Workbench {
 
     /// viewDescriptorService.ts `<view id>.active` of the contributed views.
     pub(super) fn view_containers_context(&self, context: &mut crate::contextkey::KeyContext) {
+        let when_context = self.view_when_context();
         let mut enabled = std::collections::HashSet::new();
         if !self.tree_views.containers.is_empty() {
-            enabled.extend(self.movable_views().iter().filter(|view| self.view_when_holds(view)).map(|view| self.view_container(view)));
+            enabled.extend(self.movable_views().iter().filter(|view| self.view_when_holds(view, &when_context)).map(|view| self.view_container(view)));
         }
         for container in &self.tree_views.containers {
             context.insert(format!("viewContainer.{}.enabled", container.id), json!(enabled.contains(container.id)));
         }
         for view in &self.tree_views.views {
-            if view.when.as_ref().is_none_or(|when| when.evaluate(&self.context_keys)) {
+            if view.when.as_ref().is_none_or(|when| when.evaluate(&when_context)) {
                 context.insert(format!("{}.active", view.id), json!(true));
             }
         }
@@ -504,7 +520,7 @@ impl Workbench {
             };
             let title: &'static str = static_id(&container.title);
             let drag_icon = match &container.icon {
-                ContainerIcon::Codicon(name) => IconSvg::File(self.codicon_svg(name)),
+                ContainerIcon::Codicon(name) => self.container_drag_icon(name),
                 icon => icon.file_svg().expect("a file icon"),
             };
             items.push((id, self.activity_composite_item(self.action_bar_item("activity", id, icon.id(id), cx), "activity", id, title, drag_icon, active, cx).relative().children(self.container_activity_badge(id, false)).cursor_pointer().child(self.composite_hover(title, id, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.activity_item_clicked(active, id, event, window, cx)))));

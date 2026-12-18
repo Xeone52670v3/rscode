@@ -9,6 +9,8 @@ docker run --rm --tmpfs /dev/dri --network none --shm-size=512m \
     if ldconfig -p | grep libwebkit2gtk; then exit 1; fi
     cd "$HOME"
     /image --appimage-extract >/dev/null
+    # libxkbcommon has to match the Compose file of the host (rscode#1077).
+    if ls "$HOME/squashfs-root/lib" | grep xkbcommon; then exit 1; fi
     cd /work
     cmp "$HOME/squashfs-root/.DirIcon" port/AppIcon.png
     export APP="$HOME/squashfs-root/AppRun"

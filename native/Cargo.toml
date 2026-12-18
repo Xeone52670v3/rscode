@@ -45,6 +45,7 @@ criterion = "0.8.2"
 gpui = { path = "vendor/gpui-fast/crates/gpui" }
 gpui_platform_apple = { path = "vendor/gpui-fast/crates/gpui_platform_apple" }
 gpui_platform_linux = { path = "vendor/gpui-fast/crates/gpui_platform_linux" }
+gpui_platform_macos = { path = "vendor/gpui-fast/crates/gpui_platform_macos" }
 gpui_platform_windows = { path = "vendor/gpui-fast/crates/gpui_platform_windows" }
 
 # onig 6.5.3 with a search or match error read as no match, where the crate panics (vendor/README.md).

@@ -73,6 +73,8 @@ impl Languages {
         languages.configure(PLAINTEXT, &plaintext);
         // files.contribution.ts: BINARY_TEXT_FILE_MODE, the language of a binary file opened as text anyway.
         languages.register(&serde_json::json!({ "id": BINARY_TEXT_FILE_MODE, "aliases": ["Binary"], "mimetypes": ["text/x-code-binary"] }), None);
+        // scm.contribution.ts: the SCM input's language, without aliases so the language picker hides it.
+        languages.register(&serde_json::json!({ "id": "scminput", "extensions": [], "aliases": [], "mimetypes": ["text/x-scm-input"] }), None);
         for extension in extensions {
             let Some(contribution) = extension.description["contributes"].get("languages") else { continue };
             let error = |message: String| crate::perf::extension_point_message(&extension.id, crate::notifications::Severity::Error, message);
@@ -338,6 +340,11 @@ impl Languages {
     /// `getLanguageIdByLanguageName`: the language one of its aliases or its id names, ignoring case.
     pub fn id_by_name(&self, name: &str) -> Option<&str> {
         self.lowercase_names.get(&name.to_lowercase()).map(String::as_str)
+    }
+
+    /// `getLanguageName`: `None` for a language that is not registered or has no name, as one with empty `aliases`.
+    pub fn language_name(&self, id: &str) -> Option<&str> {
+        self.names.get(id).map(String::as_str)
     }
 
     pub fn name<'a>(&'a self, id: &'a str) -> &'a str {

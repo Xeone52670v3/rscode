@@ -270,15 +270,11 @@ mod line_comment {
     }
 
     #[test]
-    fn fall_back_to_block_comment_command() {
-        line_as_parens(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 1), &["( first )", "\tsecond line", "third line", "fourth line", "fifth"], (1, 3, 1, 3));
-    }
-
-    #[test]
     fn fall_back_to_block_comment_command_toggle() {
         line_as_parens(&["(first)", "\tsecond line", "third line", "fourth line", "fifth"], (1, 7, 1, 2), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 6, 1, 1));
     }
 
+    // lineCommentCommand.test.ts uses the same input and expected selection for the block-comment fallback and bug 9513.
     #[test]
     fn bug_9513_expand_single_line_to_uncomment_auto_block() {
         line_as_parens(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 1), &["( first )", "\tsecond line", "third line", "fourth line", "fifth"], (1, 3, 1, 3));

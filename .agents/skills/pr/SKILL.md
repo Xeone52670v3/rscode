@@ -9,17 +9,23 @@ The repo's own version of `~/.agents/skills/pr`: the same title and body rules, 
 
 ## Steps
 
-1. `git status --porcelain`, `git branch --show-current`, `gh pr view --json url,state`. Stop and say so if there are uncommitted changes, if `main` is checked out, or if this branch already has an open PR.
+1. Select the reviewed head. For the current checkout use `git status --porcelain` and `git branch --show-current`. Stop if it is dirty or on `main`. For an isolated worker's branch use the [explicit head](#explicit-head) procedure instead. Check for an open PR on the selected head. If one exists, return its URL or update it when requested. Never open a duplicate.
 2. Base: `main`, unless the branch stacks on an unmerged branch. In that case the base is that branch, and the body says `Stacked on #<n>`.
 3. Title: Conventional Commits, `type(scope): subject`. Copy the scopes of `gh pr list --state merged --limit 10` and `git log --oneline -10`. The subject names what the change does for the reader, not the mechanism, in at most 72 characters. The type also picks the PR's type label (see [Labels](#labels)).
 4. Body from the [Body](#body) template. If asked only for the title or body: show them and stop.
 5. Before pushing, read the body as a stranger would: the repo is public, so the body holds no credentials, personal data, local paths outside the repo, or internal links.
-6. `git push -u rscode HEAD` (the remote is `rscode`, not `origin`). Write the body into `f=$(mktemp)`, then run `gh pr create --base <base> --title '...' --body-file "$f"`, then `rm "$f"`. Open a real PR, not a draft: review bots skip drafts.
+6. Open a ready PR on `rscode`. Use the runner's required PR tools for all supported operations, including the equivalent of any CLI examples. In T3 pass `head` and `base` to `pull_request_create`. When using the CLI, push the selected branch with `git push -u rscode <branch>`. Write the body to `f=$(mktemp)`, run `gh pr create --head <branch> --base <base> --title '...' --body-file "$f"` and remove the temporary file afterwards.
 7. Judgement labels from [Labels](#labels), if any apply: `gh pr edit <n> --add-label 'a,b'`.
 8. Reviewer: none by default. Only when the user asks for the bot's review: `gh pr edit <n> --add-reviewer rokartur-review`, then check it took: `gh pr view <n> --json reviewRequests --jq '[.reviewRequests[].login]'` must list `rokartur-review`. `gh pr edit` prints `ok` even when GitHub drops the request, for example when the account is not a collaborator. The bot reviews the owner's PRs only on this request, and takes itself off the list when its review is posted.
 9. Report: the URL, the labels you set, and whether a requested review held.
 
 Done when the PR exists and, if a review was asked for, `reviewRequests` lists `rokartur-review` or the report says why it does not.
+
+## Explicit Head
+
+The director publishes from the returned branch after the writer confirms a clean handoff. From the director's checkout verify the named local branch is not `main`, its tip matches the reviewed commit and its diff against the chosen base contains only the agreed changes. Leave the current checkout and the worker's worktree untouched. Stop on a missing ref, unexpected remote changes or a mismatched commit.
+
+For an authorized update verify the PR repository, branch and prior head. Push only the reviewed follow-up to that branch. Verify the resulting PR head and check CI on that commit when requested.
 
 ## Labels
 
@@ -65,7 +71,7 @@ BAD: Removed implicit workspace carry-over from every "new thread" entry point (
 
 GOOD: The "new worktree" default was ignored when starting new threads on existing worktrees. Now the preference always applies.
 
-A difference from upstream 1.148.0 cites the upstream file and the `port/notes.md` decision or the ledger row that records it.
+A difference from the upstream version in `AGENTS.md` cites the upstream file and the `port/notes.md` decision or the ledger row that records it.
 
 Then add the smallest view that makes the key point clear. Pick one or a few:
 - pseudocode for logic;
@@ -94,4 +100,4 @@ Name the check that proves each claim, as AGENTS.md asks. Add these when the cha
 
 ### Issue links
 
-Add `Closes #<n>` on its own line for each issue the PR finishes. A PR that finishes part of an epic adds `Part of #<epic>`. Closing keywords work only in a PR whose base is `main`. A stacked PR's issues therefore go into the `Closes` lines of the PR that lands on `main`.
+Add `Closes #<n>` on its own line for each issue this PR finishes on `main`. A PR that finishes part of an epic adds `Part of #<epic>`. On a stacked PR use `Addresses #<n>` until it targets `main`. Never put a dependent issue on a base PR that lacks its fix.

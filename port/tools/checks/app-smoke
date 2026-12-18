@@ -30,9 +30,17 @@ grep -qE "eager extensions activated: (.*, )?vscode\.git(, |$)" "$dir/log" && co
 # Issue 160: prepare_terminal_launch reads these from the bundle. Without the zsh scripts,
 # ZDOTDIR points at a folder with no .zshrc and the user's startup files never run.
 scripts=$APP/Contents/Resources/app/src/vs/workbench/contrib/terminal/common/scripts
-for script in shellIntegration-{rc,profile,env,login}.zsh shellIntegration-bash.sh shellIntegration.fish shellIntegration.ps1; do
+code_cli() { VSCODE_IPC_HOOK_CLI= "$APP/Contents/Resources/app/bin/code" --user-data-dir "$dir/user-data" "$@"; }
+for entry in bash:shellIntegration-bash.sh pwsh:shellIntegration.ps1 zsh:shellIntegration-rc.zsh fish:shellIntegration.fish shellIntegration-{profile,env,login}.zsh; do
+  script=${entry#*:}
   [[ -s "$scripts/$script" ]] || { echo "missing shell integration script: $script"; code=1; }
+  if [[ $entry == *:* ]]; then
+    found=$(code_cli --locate-shell-integration-path "${entry%%:*}" --list-extensions) &&
+      [[ $found -ef "$scripts/$script" ]] || { echo "wrong CLI path for $script: $found"; code=1; }
+  fi
 done
+found=$(code_cli --locate-shell-integration-path bash --locate-shell-integration-path= --list-extensions --category=) &&
+  [[ $found == "Possible Categories:"*$'\n'* ]] || { echo "empty shell did not fall through to extension listing: $found"; code=1; }
 
 # Issue 134: the language servers resolve their packages from server/node_modules. --no-install: bun would fetch a
 # missing package from npm instead. A server that loads exits 1 with no output at the end of stdin; 124 is a hang.

@@ -1,6 +1,6 @@
 // Emits native/crates/app/src/icon_registry.json from the upstream sources: each registered icon id with the id of
 // its default (iconRegistry.ts `IconDefaults` as a ThemeIcon), for registerIcon calls and codicons registered over
-// another codicon (codicons.ts `register('dialog-error', 'error')`). Ids with a font character are not listed.
+// another codicon (codicons.ts `register('dialog-error', 'error')`). A font character ends the walk (null).
 import { Glob } from 'bun';
 import { join } from 'node:path';
 import { vscodeSrc } from '../lib/vscode-src.ts';
@@ -51,7 +51,8 @@ for (const { id, target } of calls) {
 		skipped++;
 	}
 }
-const sorted = Object.fromEntries(Object.entries(defaults).sort(([a], [b]) => a.localeCompare(b)));
+const registry = { ...Object.fromEntries([...fontCharacters.keys()].map(id => [id, null])), ...defaults };
+const sorted = Object.fromEntries(Object.entries(registry).sort(([a], [b]) => a.localeCompare(b)));
 await Bun.write('native/crates/app/src/icon_registry.json', JSON.stringify(sorted, null, '\t') + '\n');
 console.log(`${Object.keys(sorted).length} icons, ${skipped} registerIcon calls without a resolvable default`);
 

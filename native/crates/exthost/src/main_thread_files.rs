@@ -3,7 +3,7 @@
 //! and the changes of the workspace folder, of extension watchers and of extension providers (`$onFileEvent`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,12 +39,19 @@ struct ExtensionProvider {
     capabilities: u32,
 }
 
+struct WorkspaceFileWatch {
+    path: PathBuf,
+    has_fallback: bool,
+}
+
 pub struct MainThreadFiles {
     /// Extensions' uncorrelated watches outside the workspace folders; `None` when the system refused a watcher
     /// (inotify `max_user_instances`), and the session goes on unwatched.
     watcher: Option<Watcher>,
     /// The window's workspace changes (`FileChanges`), forwarded as uncorrelated `file` events.
-    _workspace_changes: FileChangesSubscription,
+    workspace_changes: FileChangesSubscription,
+    /// Requests that reused the workspace stream, retained until `$unwatch` across coverage changes.
+    reused: HashMap<u64, WorkspaceFileWatch>,
     /// Correlated extension watchers and `vscode-userdata` watchers each get their own, so their events carry the
     /// session and the scheme.
     correlated: HashMap<u64, Watcher>,
@@ -99,7 +106,8 @@ impl MainThreadFiles {
         }
         MainThreadFiles {
             watcher,
-            _workspace_changes: subscription,
+            workspace_changes: subscription,
+            reused: HashMap::new(),
             correlated: HashMap::new(),
             sender,
             receiver,
@@ -115,7 +123,12 @@ impl MainThreadFiles {
     /// The `$onFileEvent` arguments of the disk changes seen since the last call.
     pub fn take_events(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
+        let mut coverage_changed = false;
         while let Ok((session, scheme, changes)) = self.receiver.try_recv() {
+            if changes.is_empty() {
+                coverage_changed = true;
+                continue;
+            }
             let to_uri = |change: &Change| match scheme {
                 files::user_data::SCHEME => uri(&files::user_data::to_user_data_resource(&Resource::from_fs_path(&change.path))),
                 _ => file_uri(&change.path),
@@ -126,6 +139,22 @@ impl MainThreadFiles {
                 event["session"] = json!(session);
             }
             events.push(event);
+        }
+        // A replacement may stop and start several roots before the session wakes.
+        if coverage_changed && let Some(watcher) = &mut self.watcher {
+            for (&id, request) in &mut self.reused {
+                let covered = self.workspace_changes.covers_file(&request.path);
+                if covered && request.has_fallback {
+                    watcher.unwatch(id);
+                    request.has_fallback = false;
+                } else if !covered && !request.has_fallback {
+                    // Watcher retains the request even if starting its suspension poller fails.
+                    if let Err(error) = watcher.watch(id, &request.path, false, &[]) {
+                        eprintln!("[File Watcher] {}: {error}", request.path.display());
+                    }
+                    request.has_fallback = true;
+                }
+            }
         }
         events
     }
@@ -224,6 +253,7 @@ fn call(session: &mut Session, method: &str, args: &[Arg]) -> Result<Reply, File
             if let Some(watcher) = &mut main_thread.watcher {
                 watcher.unwatch(watch_session);
             }
+            main_thread.reused.remove(&watch_session);
             main_thread.correlated.remove(&watch_session);
             if let Some(handle) = main_thread.provider_watches.remove(&watch_session) {
                 fs.session.notify("ExtHostFileSystem", "$unwatch", vec![json!(handle), json!(watch_session)]);
@@ -285,6 +315,10 @@ fn watch(fs: &mut Providers, watch_session: u64, uri: &Value, options: &Value, c
             main_thread.correlated.insert(watch_session, watcher);
             Ok(())
         })
+    } else if !recursive && excludes.is_empty() && main_thread.workspace_changes.covers_file(&path) {
+        // nodejsWatcherLib.ts `doWatchWithExistingWatcher`: uncorrelated changes already arrive via `$onFileEvent`.
+        main_thread.reused.insert(watch_session, WorkspaceFileWatch { path, has_fallback: false });
+        return;
     } else if let Some(watcher) = &mut main_thread.watcher {
         watcher.watch(watch_session, &path, recursive, &excludes)
     } else {
@@ -636,8 +670,6 @@ fn source_targets(files: &[SourceTarget]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use config::registry::Registry;
 
     use super::*;
@@ -677,6 +709,88 @@ mod tests {
         assert!(own.is_empty(), "the session watched the folder itself: {own:?}");
         assert_eq!(forwarded.len(), 1);
         assert_eq!(forwarded[0]["created"][0], file_uri(&folder.join("published.txt")));
+    }
+
+    /// nodejsWatcherLib.ts `doWatchWithExistingWatcher`: tsserver asks for one flat watch per file.
+    /// The recursive registration belongs to the window, not the session (rscode#839).
+    #[test]
+    fn flat_file_watches_reuse_the_windows_recursive_watch() {
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None)));
+        let folder = std::env::temp_dir().join(format!("workspace-flat-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Card.tsx");
+        std::fs::write(&file, "export const card = 1;").unwrap();
+        let changes = FileChanges::default();
+        let publisher = changes.clone();
+        let mut window = Watcher::new(move |batch| publisher.publish(&batch)).unwrap();
+        window.watch(1, &folder, true, &[]).unwrap();
+        changes.set_workspace_watcher(&window);
+        let local = config::workspace::WorkspaceFolder::file(folder.clone(), "local".into());
+        let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.workspace = Some(crate::main_thread_workspace::MainThreadWorkspace::new(vec![local], settings.clone(), Path::new("/app"), crate::Inbox::default().waker()));
+        session.files = Some(MainThreadFiles::new(&changes, &[], settings, crate::Inbox::default().waker(), Arc::new(|_| {})));
+        let args = [json!("vscode.typescript-language-features"), json!(7), file_uri(&file), json!({ "recursive": false, "excludes": [], "includes": ["**/.git/objects/**"] }), json!(false)].map(Arg::Json);
+        assert!(matches!(serve(&mut session, 1, "$watch", &args), Message::ReplyOk { .. }));
+        let main = files(&mut session);
+        let roots = main.watcher.as_ref().unwrap().roots();
+        std::fs::write(&file, "export const card = 2;").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (id, scheme, batch) = main.receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            if batch.iter().any(|change| change.path == file) {
+                assert_eq!((id, scheme), (None, "file"));
+                break;
+            }
+        }
+        assert!(roots.is_empty(), "redundant extension host registration: {roots:?}");
+        // A second subscriber that unwatches before the folder leaves must not be registered at fallback.
+        let mut second = args;
+        second[1] = Arg::Json(json!(8));
+        assert!(matches!(serve(&mut session, 2, "$watch", &second), Message::ReplyOk { .. }));
+        assert!(matches!(serve(&mut session, 3, "$unwatch", &[Arg::Json(json!(8))]), Message::ReplyOk { .. }));
+        drop(window);
+        let main = files(&mut session);
+        main.take_events();
+        assert_eq!(main.watcher.as_ref().unwrap().roots(), std::slice::from_ref(&file));
+        std::fs::write(&file, "export const card = 3;").unwrap();
+        let (id, scheme, batch) = main.receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!((id, scheme), (None, "file"));
+        assert!(batch.iter().any(|change| change.path == file));
+
+        let publisher = changes.clone();
+        let mut replacement = Watcher::new(move |batch| publisher.publish(&batch)).unwrap();
+        replacement.watch(2, &folder, true, &[]).unwrap();
+        changes.set_workspace_watcher(&replacement);
+        main.take_events();
+        assert!(main.watcher.as_ref().unwrap().roots().is_empty(), "fallback survived restored workspace coverage");
+
+        // Drain FSEvents' startup batch before measuring a single write. Count the URIs
+        // in outgoing `$onFileEvent` arguments across batches from both possible sources.
+        std::thread::sleep(Duration::from_millis(400));
+        main.take_events();
+        std::fs::write(&file, "export const card = 4;").unwrap();
+        let wanted = file_uri(&file);
+        let mut changed = 0;
+        let mut deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            for event in main.take_events() {
+                let hits = event["changed"].as_array().unwrap().iter().filter(|uri| **uri == wanted).count();
+                if hits > 0 && changed == 0 {
+                    deadline = std::time::Instant::now() + Duration::from_millis(400);
+                }
+                changed += hits;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(changed, 1, "changed URIs for one write after workspace coverage returned");
+
+        assert!(matches!(serve(&mut session, 4, "$unwatch", &[Arg::Json(json!(7))]), Message::ReplyOk { .. }));
+        drop(replacement);
+        let main = files(&mut session);
+        main.take_events();
+        assert!(main.watcher.as_ref().unwrap().roots().is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// mainThreadFileSystemEventService.ts `$watch`: an uncorrelated recursive request inside a workspace folder is

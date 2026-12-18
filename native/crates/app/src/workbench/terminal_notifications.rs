@@ -32,6 +32,15 @@ impl Workbench {
         self.apply_osc99_effects(id, effects, window, cx);
     }
 
+    /// Revoke pending callbacks before closing the old process's notifications. A reused
+    /// terminal keeps its instance id and its next handler can issue the same key.
+    pub(super) fn clear_terminal_notifications(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let keys: Vec<_> = self.terminal_view.osc99_notifications.extract_if(.., |entry| entry.0 == id).map(|entry| entry.2).collect();
+        for key in keys {
+            self.close_notification(key, window, cx);
+        }
+    }
+
     fn apply_osc99_effects(&mut self, id: u32, effects: Vec<Effect>, window: &mut Window, cx: &mut Context<Self>) {
         for effect in effects {
             match effect {
@@ -56,7 +65,7 @@ impl Workbench {
                 }
                 Effect::Write(text) => {
                     if let Some(instance) = self.terminal_view.instance_mut(id) {
-                        instance.input(&text);
+                        instance.answer_notification(&text);
                     }
                 }
             }
@@ -117,6 +126,9 @@ impl Workbench {
             cx.spawn_in(window, async move |workbench, cx| {
                 cx.background_executor().timer(Duration::from_millis(ms)).await;
                 let _ = workbench.update_in(cx, |workbench, window, cx| {
+                    if !workbench.terminal_view.osc99_notifications.contains(&(id, handler_key, key)) {
+                        return;
+                    }
                     let Some(instance) = workbench.terminal_view.instance_mut(id) else { return };
                     let effects = instance.osc99.auto_closed(handler_key);
                     workbench.apply_osc99_effects(id, effects, window, cx);

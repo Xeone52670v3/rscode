@@ -375,8 +375,9 @@ impl Workbench {
             }
         }
         // viewsExtensionPoint.ts: an extension's panel containers order after the built-in ones and `hideIfEmpty`.
+        let when_context = self.view_when_context();
         for id in self.tree_views.containers.iter().map(|container| container.id).collect::<Vec<_>>() {
-            if self.container_location(id) == part && let Some(view) = self.views_in(id).into_iter().find(|view| self.view_when_holds(view)) {
+            if self.container_location(id) == part && let Some(view) = self.views_in(id).into_iter().find(|view| self.view_when_holds(view, &when_context)) {
                 let title = self.tree_views.containers.iter().find(|container| container.id == id).expect("a contributed container").title.as_str();
                 tabs.push(CompositeTab { id, title: super::tree_view::static_id(title), view: view.id });
             }
@@ -507,7 +508,8 @@ impl Workbench {
         };
         let content_bounds = self.composite_bar(part).content_bounds.clone();
         // part.css: the composite progress bar at the title's bottom 2px; a merged view's own bar sits there too.
-        let merged_view = active.and_then(|container| match self.views_in(container).iter().filter(|view| self.movable_view_shown(view)).collect::<Vec<_>>()[..] {
+        let when_context = self.view_when_context();
+        let merged_view = active.and_then(|container| match self.views_in(container).iter().filter(|view| self.movable_view_shown(view, &when_context)).collect::<Vec<_>>()[..] {
             [view] => Some(view.id),
             _ => None,
         });
@@ -633,7 +635,8 @@ impl Workbench {
             self.layout_extensions_panes(f32::from(height), cx);
             return (self.extensions_view(window, cx).into_any_element(), Some(self.extensions_title_actions(cx).into_any_element()));
         }
-        let mut views: Vec<&'static str> = self.views_in(container).into_iter().filter(|view| self.movable_view_shown(view)).map(|view| view.id).collect();
+        let when_context = self.view_when_context();
+        let mut views: Vec<&'static str> = self.views_in(container).into_iter().filter(|view| self.movable_view_shown(view, &when_context)).map(|view| view.id).collect();
         // testing.contribution.ts: the Test Explorer comes first while `testing.providerCount > 0`.
         if container == super::view_locations::TESTING_CONTAINER && !self.testing.controllers.is_empty() {
             views.insert(0, super::testing_view::TESTING_VIEW);
@@ -948,7 +951,8 @@ impl Workbench {
         let mut size = self.composite_bar(self.container_location(container)).content_bounds.get().size;
         let Some(view) = self.panel.views.iter().find(|view| view.id == container).map(|view| view.view_id) else { return size };
         let Some(holder) = self.movable_view(view).map(|movable| self.view_container(&movable)) else { return size };
-        if self.views_in(holder).iter().filter(|view| self.movable_view_shown(view)).count() < 2 {
+        let when_context = self.view_when_context();
+        if self.views_in(holder).iter().filter(|view| self.movable_view_shown(view, &when_context)).count() < 2 {
             return size;
         }
         let Some(panes) = self.generated_panes.get(holder).and_then(|panes| panes.view.as_ref()) else { return size };

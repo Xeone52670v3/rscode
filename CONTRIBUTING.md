@@ -1,10 +1,12 @@
 # Contributing to RSCode
 
-RSCode is a 1:1 port of VS Code 1.151.0 to Rust and [GPUI](https://www.gpui.rs): the same look, keyboard, mouse, settings, extension API and tests. The port lives in `native/` (Rust) and `port/` (tools, ledger, notes, patches). Upstream VS Code is a plain checkout of its `1.150.0` tag in `upstream/` and is never edited: the few changes the extension host needs are `port/patches/*.patch`, applied to a build copy, and the port's product settings are `port/product.json`.
+RSCode is a 1:1 port of VS Code 1.151.0 to Rust and [GPUI](https://www.gpui.rs): the same look, keyboard, mouse, settings, extension API and tests. The port lives in `native/` (Rust) and `port/` (tools, ledger, notes, patches). Upstream VS Code is a plain checkout in `upstream/` and is never edited: the few changes the extension host needs are `port/patches/*.patch`, applied to a build copy, and the port's product settings are `port/product.json`.
 
 ## Setup
 
-You need Rust (stable) with [cargo-gc](https://cargo-gc.leostera.dev) 0.2.0 (`cargo install cargo-gc --version 0.2.0 --locked`), [Bun](https://bun.sh) 1.4.5, Node.js 24 (for VS Code's own install and compile) and [Zig](https://ziglang.org) 0.17.1 (libghostty-vt-sys builds libghostty-vt with it). Every cargo command runs as `cargo gc <cmd>`: it removes the build artifacts no recent build used, so `native/target` stays bounded.
+To install RSCode without building it, use a [release package](README.md#download). For a source build, run the steps below from an RSCode checkout; `cargo install` alone does not install the extension host or built-in extensions.
+
+You need Rust (stable) with [cargo-gc](https://cargo-gc.leostera.dev) 0.2.0 (`cargo install cargo-gc --version 0.2.0 --locked`), [Bun](https://bun.sh) 1.4.5, Node.js 24 (for VS Code's own install and compile) and [Zig](https://ziglang.org) 0.17.1 to build libghostty-vt. Run `zig version` in the shell that runs Cargo, or check the executable named by `ZIG` if set. Every cargo command runs as `cargo gc <cmd>`: it removes the build artifacts no recent build used, so `native/target` stays bounded.
 
 Building Wasmtime also requires [CMake](https://cmake.org/download/) on your `PATH` (`brew install cmake` on macOS with Homebrew). Check with `cmake --version`.
 

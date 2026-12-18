@@ -10,7 +10,7 @@
 	"updateUrl": "https://github.com/rokartur/rscode/releases",
 	"downloadUrl": "https://github.com/rokartur/rscode/releases/latest",
 	"releaseNotesUrl": "https://github.com/rokartur/rscode/releases",
-	"release": 3,
+	"release": 4,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"

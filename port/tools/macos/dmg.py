@@ -6,7 +6,8 @@ app = os.path.abspath(defines["app"])
 files = [app]
 symlinks = {"Applications": "/Applications"}
 background = os.path.abspath("port/assets/dmg.png")
-window_rect = ((160, 140), (640, 400))
-icon_size = 104
-text_size = 13
-icon_locations = {os.path.basename(app): (162, 213), "Applications": (478, 213)}
+# Finder includes the 32-point title bar in the saved window frame.
+window_rect = ((160, 140), (817, 522 + 32))
+icon_size = 128
+text_size = 14
+icon_locations = {os.path.basename(app): (207, 272), "Applications": (610, 272)}

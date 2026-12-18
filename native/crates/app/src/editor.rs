@@ -1716,11 +1716,15 @@ impl EditorGroup {
         }
     }
 
+    /// Every code editor of every group: `code_editors` and the other groups' tabs. `active` can return any of
+    /// them, so one left out keeps a cursor past the end of a line another editor of its model shortened.
     fn synced_editors_mut(&mut self) -> impl Iterator<Item = &mut OpenEditor> {
         let others = self.other_groups.iter_mut().flat_map(|group| &mut group.editors);
         let diff_editors = self.diffs.values_mut().flat_map(|diff| [diff.original_editor.as_mut(), diff.modified_editor.as_mut()]).flatten();
         let file_editors = self.multi_diffs.values_mut().flat_map(MultiDiffInput::editors_mut);
-        self.editors.iter_mut().chain(others).chain(diff_editors).chain(file_editors)
+        let input_editors = self.merges.values_mut().flat_map(|merge| &mut merge.input_editors).flatten();
+        let peek_editors = self.peek_editors.iter_mut().map(|peek| &mut peek.editor);
+        self.editors.iter_mut().chain(&mut self.models).chain(others).chain(diff_editors).chain(file_editors).chain(input_editors).chain(peek_editors)
     }
 
     /// Shows the model at `index` of `models` in a new editor.

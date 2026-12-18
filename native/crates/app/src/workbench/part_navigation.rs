@@ -23,6 +23,12 @@ pub(super) enum FocusPart {
 
 impl Workbench {
     pub(super) fn register_part_navigation_commands(&mut self) {
+        // sidebarActions.ts FocusSideBarAction reveals and focuses the active pane composite.
+        self.commands.register("workbench.action.focusSideBar", |workbench, _, window, cx| {
+            workbench.set_part_hidden(Part::SideBar, false, cx);
+            workbench.focus_pane_composite(Part::SideBar, window, cx);
+            Outcome::done()
+        });
         self.commands.register("workbench.action.focusNextPart", |workbench, _, window, cx| {
             workbench.focus_next_or_previous_part(true, window, cx);
             Outcome::done()

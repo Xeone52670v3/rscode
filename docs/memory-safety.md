@@ -61,8 +61,8 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `app/src/system_wide_keybindings/macos.rs` | Carbon hot keys | The sender box is leaked for the life of the app. A hot key is unregistered once. |
 | `app/src/system_wide_keybindings/windows.rs` | `RegisterHotKey` on a message-only window | The app makes one `HotKeys` for all its workbench windows, a message-only window on the main thread; dropping a `HotKeys` unregisters its hot keys and destroys its window once. A hot key is unregistered once. |
 | `app/src/terminal/profiles.rs` | `getpwuid_r` | The buffer belongs to the caller, so the call is safe on any thread. |
-| `app/src/terminal/pty.rs` | `openpty`, termios, `ioctl`, `kill`, `proc_pidinfo`, `pre_exec` | The fds are owned once. Kernel structs are valid when zeroed. Only async-signal-safe calls between fork and exec. |
-| `app/src/terminal/pty/conpty.rs` | ConPTY, pipes, `CreateProcessW` | Each handle is closed once. The attribute list outlives the process start. |
+| `app/src/terminal/pty.rs` | `openpty`, termios, `ioctl`, `poll`, `waitid`, `kill`, `proc_pidinfo`, `pre_exec` | The nonblocking master and cancellation pipe stay open in each worker while it polls. The waiter uses `WNOWAIT` and disables signals under the same lock as `kill` before reaping the child. Kernel structs are valid when zeroed. Only async-signal-safe calls between fork and exec. |
+| `app/src/terminal/pty/conpty.rs` | ConPTY, pipes, `CreateProcessW` | Each handle is closed once. The attribute list outlives the process start. Disposal transfers the console to a guard even if a worker fails to start. |
 | `app/src/touch_bar.rs` | `-[NSObject removeObserver:forKeyPath:]` and `removeObserver:forKeyPath:context:` replaced at run time, Objective-C exceptions caught | The replacements have the signatures of the originals, which are stored before the replacements are installed, and call them with the caller's arguments. Only an `NSRangeException` of a `_NSTouchBarFinderObservation` observer is caught; every other exception is thrown again. |
 | `app/src/update.rs` | `NSProcessInfo` activity token | The token is the one `beginActivity` returned. |
 | `app/src/update/install.rs` | libc `access`, `kill` with signal 0 | A NUL-terminated path. Signal 0 only tests for the process. |
@@ -73,14 +73,17 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `app/src/win32.rs` | Window style and z-order of an `HWND` | The window is alive. |
 | `app/src/workbench/accessibility.rs` | Two `NSApplication` accessibility methods replaced at run time | The replacements have the signatures of the originals and call them for other attributes. |
 | `app/src/workbench/dialogs.rs` | libc `uname` | The call writes only into the zeroed struct it is given; the strings are read from it without `unsafe`. |
+| `app/src/workbench/external_terminal/windows.rs` | `CreateProcessW`, process wait and exit query in the Windows test | The writable command line and terminated UTF-16 buffers live through creation. Each returned handle has one owner. The test holds its process handle through both calls. |
 | `app/src/workbench/menubar.rs` | `NSMenuItem` with a selector | The selectors are ones AppKit answers. Main thread. |
 | `app/src/workbench/process_explorer.rs` | libc `kill`, `sysconf` | The pid is a row of the process list. |
 | `app/src/workbench/terminal_quick_fix.rs` | libc `kill` | The pid is a field of digits from `lsof`, never 0 or negative (`capture_pid`). |
 | `exthost/src/job.rs` | Windows job creation, limits and process assignment. Tests query the console and wait for a process. | Each unnamed job has a single non-inheritable owned handle. The limit buffer and both handles stay live through their calls. |
+| `exthost/src/lib.rs` | libc `kill`: SIGTERM to a host process past its grace time | The reaper holds the child mutex from the live-status check through the signal, excluding concurrent waits and PID reuse. |
 | `exthost/src/main_thread_secret_state/windows.rs` | Credential Manager | Credentials that the system allocates are freed once with `CredFree`. |
 | `exthost/src/pipe.rs` | Named pipes with overlapped I/O | A buffer and its `OVERLAPPED` outlive the operation: the function returns only after the operation ends. |
 | `exthost/src/request/macos.rs` | NSURLSession, CFNetwork proxies and PAC, GSS | Copy-rule objects are released once. The PAC callback writes into a slot that outlives its run loop. |
 | `exthost/src/request/windows.rs` | WinHTTP proxy settings | Strings that WinHTTP allocates are freed once. |
+| `exthost/src/exit_tests.rs` | libc `kill`: whether a test's process is alive, and ending its own `sleep` | Signal 0 only checks that a pid exists; the test signals only the processes it started. |
 
 ## The checks
 
@@ -114,6 +117,5 @@ Notes on the checks:
 ## Known weak points
 
 - `app/src/main.rs::apply_shell_env` and `use_shared_memory_webview_frames` call `set_var` while the `launch` thread already runs. The thread reads no environment variable, so there is no race today. The fact is fragile: a later change to `app/src/launch.rs::listen` can break it without a compile error.
-- `app/src/terminal/pty.rs::kill` signals the stored pid. After the shell exits, the OS can give that pid to a different process.
 - `app/src/workbench/accessibility.rs` sends `boolValue` to the value an accessibility client sets. A client that sends an object without that method stops the app with an exception.
 - `app/src/touch_bar.rs` catches the `NSRangeException` KVO raises when a Touch Bar finder observation removes an observation the view does not hold. It relies on KVO raising that exception before it changes any observation and after it releases its registration lock, which Apple does not document. Protective libraries for iOS (XXShield, JJException) wrap the same method the same way, and the Touch Bar Macs of rscode#337 ran on after the catch.

@@ -97,3 +97,15 @@ fn a_session_without_completions_asks_nothing(cx: &mut TestAppContext) {
     assert!(answer(&workbench, &receiver, cx, json!([])).is_none());
     assert!(labels(&workbench, cx).is_empty());
 }
+
+/// repl.ts: the console input is a code editor with `SnippetController2` (`getSimpleCodeEditorWidgetOptions`), so
+/// `editor.action.insertSnippet` writes into it at its caret, with its line variables and first placeholder selected.
+#[gpui::test]
+fn insert_snippet_writes_into_the_focused_console_input(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench(cx, json!({}));
+    type_text(&workbench, cx, "x = ");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.insertSnippet", vec![json!({ "snippet": "print(${1:value}, $TM_LINE_NUMBER)" })], window, cx)));
+    cx.run_until_parked();
+    let (value, selected) = workbench.read_with(cx, |workbench, _| (workbench.debug_console.input.value.clone(), workbench.debug_console.input.selected_text()));
+    assert_eq!((value.as_str(), selected.as_str()), ("x = print(value, 1)", "value"));
+}

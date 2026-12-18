@@ -2,7 +2,7 @@
 //! and the code editor's view parts (margin, current line, word highlights, indent guides, text, cursor,
 //! decorationsOverviewRuler.ts). Sizes are the reference's CSS pixels with editor.fontSize 12 and lineHeight 18.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,7 @@ use super::terminal_editor::TERMINAL_EDITOR_SCHEME;
 use super::webview_panels::WEBVIEW_PANEL_SCHEME;
 use super::model_events::Cursor;
 use crate::brackets::BracketRange;
+use crate::contextkey::KeyContext;
 use crate::editor::minimap::MinimapLayoutInfo;
 use crate::editor::{
     Indentation, OpenEditor, PeekOwner, Position, Reveal, Scrollbar, Selection, VERTICAL_SCROLLBAR_WIDTH, VerticalReveal, Viewport, column_at_visible, commands,
@@ -110,10 +111,13 @@ impl Workbench {
         let show_tabs = if self.drawing_compact_part() { "none" } else { self.editor_show_tabs() };
         let breadcrumbs = self.setting("breadcrumbs.enabled") != json!(false) && self.editor_has_breadcrumbs(editor);
         let part = div().flex_1().min_w_0().min_h_0().relative().flex().flex_col();
+        // The title's add tab buttons and editor actions share one key context (it clones every setting's context key),
+        // built when the first of them asks for it.
+        let context = OnceCell::new();
         self.measure_group_height(part)
             .map(|part| match show_tabs {
-                "multiple" => part.child(self.tab_strip(window, cx)),
-                "single" => part.child(self.single_editor_tab_title(self.active_text_editor_control().unwrap_or(editor), breadcrumbs, window, cx)),
+                "multiple" => part.child(self.tab_strip(&context, window, cx)),
+                "single" => part.child(self.single_editor_tab_title(self.active_text_editor_control().unwrap_or(editor), breadcrumbs, &context, window, cx)),
                 _ => part,
             })
             .children(self.editor_progress_bar(cx).map(|bar| bar.top(px((self.editor_title_offset(show_tabs) - 2.).max(0.)))))
@@ -190,15 +194,15 @@ impl Workbench {
 
     /// One strip behind every tab; the active tab is an editor-colored fill whose bottom shoulders curve
     /// into the strip, so the active tab and the editor below read as one surface.
-    fn tab_strip(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn tab_strip(&self, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
         // multieditortabscontrol.css: .editor-actions is cursor default, its action items pointer (actionbar.css).
         // Centered above the strip's bottom border, as the tabs are.
-        let actions = self.editor_title_toolbar(window, cx).map(|actions| actions.debug_selector(|| "editor-tab-toolbar".into()).cursor_default().h(px(TAB_STRIP_HEIGHT - 1.)).px(px(4.)).gap(px(4.)));
+        let actions = self.editor_title_toolbar(context, window, cx).map(|actions| actions.debug_selector(|| "editor-tab-toolbar".into()).cursor_default().h(px(TAB_STRIP_HEIGHT - 1.)).px(px(4.)).gap(px(4.)));
         if self.wraps_tabs() && actions.is_none() {
             self.tab_wrap(self.editors.id).toolbar_width.set(0.);
         }
         if let Some(wrap) = self.tab_wrap_rows() {
-            return self.wrapped_tab_strip(wrap, actions, window, cx);
+            return self.wrapped_tab_strip(wrap, actions, context, window, cx);
         }
         let actions = actions.map(|actions| actions.relative());
         // The line under the strip (tabs-border-bottom) runs below the shoulders; the active fill covers it. Pills
@@ -226,7 +230,7 @@ impl Workbench {
             })
             .when(!two_bars, |lower| self.clip_to_part_corners(lower))
             .children(bottom_line)
-            .child(self.tab_bar_tabs(lower_tabs, false, TAB_STRIP_HEIGHT, window, cx));
+            .child(self.tab_bar_tabs(lower_tabs, false, TAB_STRIP_HEIGHT, context, window, cx));
         let (lower, actions) = self.measure_tab_strip(lower, actions, 0.);
         let lower = lower.children(actions);
         if !two_bars {
@@ -236,8 +240,8 @@ impl Workbench {
         // tabs.css: pills keep both bars 32px high and shift their fills instead.
         let upper = div().flex_none().cursor_pointer().pl(px(2.)).flex();
         let upper = match connected {
-            true => upper.h(px(UPPER_TAB_BAR_HEIGHT)).pt(px(2.)).bg(self.tab_strip_background()).child(self.tab_bar_tabs(0..sticky_count, true, UPPER_TAB_BAR_HEIGHT - 2., window, cx)),
-            false => upper.h(px(TAB_STRIP_HEIGHT)).bg(self.pill_tab_strip_background()).child(self.tab_bar_tabs(0..sticky_count, true, TAB_STRIP_HEIGHT, window, cx)),
+            true => upper.h(px(UPPER_TAB_BAR_HEIGHT)).pt(px(2.)).bg(self.tab_strip_background()).child(self.tab_bar_tabs(0..sticky_count, true, UPPER_TAB_BAR_HEIGHT - 2., context, window, cx)),
+            false => upper.h(px(TAB_STRIP_HEIGHT)).bg(self.pill_tab_strip_background()).child(self.tab_bar_tabs(0..sticky_count, true, TAB_STRIP_HEIGHT, context, window, cx)),
         };
         // tabs.css: the last pinned border is the line between the two bars.
         let last_pinned = self.theme.editor_tab_strokes(!self.editor_groups.drawing_inactive).last_pinned_border;
@@ -262,14 +266,14 @@ impl Workbench {
     /// The editor actions toolbar of a group title (`MenuId.EditorTitle`, Split Editor, lock, more), drawn only with
     /// `workbench.editor.editorActionsLocation: default` and tabs (editorTabsControl.ts `editorActionsEnabled`). The
     /// active group's is a tab stop.
-    fn editor_title_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    fn editor_title_toolbar(&self, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.editor_actions_location() != "default" {
             return None;
         }
         let icon_color = self.color("icon.foreground");
         let bar = (!self.editor_groups.drawing_inactive).then_some(EDITOR_ACTIONS);
         let more = self.title_action(bar, "more", self.editor_title_more_button(icon_color, false, cx), cx);
-        let toolbar = div().flex_none().flex().items_center().children(self.editor_title_primary_actions(bar, icon_color, window, cx)).child(more);
+        let toolbar = div().flex_none().flex().items_center().children(self.editor_title_primary_actions(bar, icon_color, context, window, cx)).child(more);
         Some(match bar {
             Some(bar) => self.action_bar(bar, false, toolbar, cx),
             None => toolbar,
@@ -285,7 +289,8 @@ impl Workbench {
     }
 
     /// The editor title toolbar's primary actions; the title bar shows them in `color` when the editor actions are there.
-    pub(super) fn editor_title_primary_actions(&self, bar: Option<&'static str>, color: gpui::Rgba, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    /// `context`: the key context its caller shares among its parts.
+    pub(super) fn editor_title_primary_actions(&self, bar: Option<&'static str>, color: gpui::Rgba, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mut actions = Vec::new();
         // searchEditor.contribution.ts: Rerun Search sits in the editor title of a search editor.
         if self.active_search_editor().is_some() {
@@ -298,7 +303,7 @@ impl Workbench {
         if self.editor_groups.drawing_inactive {
             return actions;
         }
-        let mut ordered = self.editor_title_actions(bar, window, cx);
+        let mut ordered = self.editor_title_actions(bar, context, window, cx);
         let split = self.icon("split-horizontal", 22., 16., color).id("split-editor").debug_selector(|| "split-editor".into()).cursor_pointer().on_click(cx.listener(|workbench, _, window, cx| {
             workbench.execute_command("workbench.action.splitEditor", Vec::new(), window, cx);
         }));
@@ -351,7 +356,7 @@ impl Workbench {
 
     /// singleEditorTabsControl.ts with `workbench.editor.showTabs: single`: the active editor's label, its breadcrumbs
     /// inline while the group is active (else its description), and the actions at half opacity in an inactive group.
-    fn single_editor_tab_title(&self, editor: &OpenEditor, breadcrumbs: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn single_editor_tab_title(&self, editor: &OpenEditor, breadcrumbs: bool, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let active_group = !self.editor_groups.drawing_inactive;
         let title = div().id("single-tab-title").debug_selector(|| "single-tab-title".into()).h(px(SINGLE_TAB_TITLE_HEIGHT)).flex_none().flex().bg(self.color("editorGroupHeader.noTabsBackground"));
         let Some(index) = self.editors.active_index() else { return title };
@@ -390,7 +395,7 @@ impl Workbench {
         title
             .cursor_pointer()
             .child(div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(label).children(breadcrumbs))
-            .children(self.editor_title_toolbar(window, cx).map(|actions| actions.cursor_default().pr(px(8.)).gap(px(4.)).when(!active_group, |actions| actions.opacity(0.5))))
+            .children(self.editor_title_toolbar(context, window, cx).map(|actions| actions.cursor_default().pr(px(8.)).gap(px(4.)).when(!active_group, |actions| actions.opacity(0.5))))
             .on_click(cx.listener(|workbench, event: &gpui::ClickEvent, window, cx| {
                 if event.click_count() == 2 {
                     workbench.execute_command("workbench.action.keepEditor", Vec::new(), window, cx);
@@ -447,19 +452,21 @@ impl Workbench {
 
     /// The `navigation` group of `MenuId.EditorTitle` by order: the diff editor's built-in actions and the
     /// extensions' `editor/title` items, run with the active editor's resource.
-    fn editor_title_actions(&self, bar: Option<&'static str>, window: &Window, cx: &mut Context<Self>) -> Vec<(f64, gpui::AnyElement)> {
+    fn editor_title_actions(&self, bar: Option<&'static str>, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Vec<(f64, gpui::AnyElement)> {
         let mut items = self.diff_title_actions(cx);
-        let mut context = self.key_context(window);
+        // Copied only when the title sees another `editorLangId` than the shared context has.
+        let mut context = std::borrow::Cow::Borrowed(context.get_or_init(|| self.key_context(window)));
         // A notebook's cell editors and a multi diff's file sides keep `editorLangId` in their own scoped context, which
         // the title does not see.
         if self.active_notebook_editor().is_some() || self.editors.active_multi_diff().is_some() {
-            context.remove("editorLangId");
+            context.to_mut().remove("editorLangId");
         }
         // A focused comment editor's or peek preview's language is in its own scoped context; the title sees the pane's editor.
         if let Some(editor) = self.editors.pane_editor().filter(|_| self.editors.focused_zone_editor().is_some()) {
-            context.insert("editorLangId".into(), json!(editor.document().language_id));
+            context.to_mut().insert("editorLangId".into(), json!(editor.document().language_id));
         }
-        items.extend(self.multi_diff_title_actions(&context, cx));
+        let context: &KeyContext = &context;
+        items.extend(self.multi_diff_title_actions(context, cx));
         items.extend(self.merge_title_actions(cx));
         // Keyed by their place: actionbar.ts keeps the focused item's index when the actions change.
         let mut actions: Vec<_> = items.into_iter().enumerate().map(|(key, (order, action))| (order, self.title_action(bar, &key.to_string(), action, cx))).collect();
@@ -482,14 +489,14 @@ impl Workbench {
                 actions.push((order, self.title_action(bar, &actions.len().to_string(), button, cx)));
             }
         }
-        let mut navigation: Vec<_> = self.menus.iter().filter(|item| item.menu == crate::menus::MenuId::EditorTitle && item.group == "navigation" && item.when.as_ref().is_none_or(|when| when.evaluate(&context))).collect();
+        let mut navigation: Vec<_> = self.menus.iter().filter(|item| item.menu == crate::menus::MenuId::EditorTitle && item.group == "navigation" && item.when.as_ref().is_none_or(|when| when.evaluate(context))).collect();
         // `MenuInfo.compareMenuItems`: equal orders sort by title (the stable sort by order below keeps it).
         navigation.sort_by(|a, b| crate::command_palette::locale_compare(&a.title, &b.title));
         for item in navigation {
             match &item.entry {
                 crate::menus::Entry::Command { id, toggled, .. } => {
                     // menuEntryActionViewItem.ts: a checked item shows its toggled title and icon, on `actionBar.toggledBackground`.
-                    let toggled = toggled.as_ref().filter(|toggled| toggled.condition.evaluate(&context));
+                    let toggled = toggled.as_ref().filter(|toggled| toggled.condition.evaluate(context));
                     let title = toggled.and_then(|toggled| toggled.title.clone()).unwrap_or_else(|| item.title.clone());
                     let toggled_icon = toggled.and_then(|toggled| toggled.icon.clone()).map(crate::menus::CommandIcon::Codicon);
                     let icon = toggled_icon.as_ref().or(self.command_icons.get(id));
@@ -504,7 +511,7 @@ impl Workbench {
                 }
                 crate::menus::Entry::Submenu { submenu: submenu @ (crate::menus::MenuId::EditorTitleRun | crate::menus::MenuId::MultiDiffEditorFileListToggle), .. } => {
                     let exclude_primary = *submenu == crate::menus::MenuId::MultiDiffEditorFileListToggle;
-                    if let Some(button) = self.split_button(*submenu, item.title.clone(), exclude_primary, &context, resource.clone(), foreground, cx) {
+                    if let Some(button) = self.split_button(*submenu, item.title.clone(), exclude_primary, context, resource.clone(), foreground, cx) {
                         actions.push((item.order, self.title_action(bar, &actions.len().to_string(), button, cx)));
                     }
                 }
@@ -4350,6 +4357,39 @@ mod tests {
         cx.run_until_parked();
         let x = |cx: &mut VisualTestContext, selector: &'static str| cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} draws")).left();
         assert!(x(cx, "codicon-arrow-down") < x(cx, "codicon-compare-changes"), "Next Conflict before Open Changes");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A group's title builds one key context for its sticky tabs' and its other tabs' add tab buttons and its editor
+    /// actions, as the title bar does for its editor and global actions.
+    #[gpui::test]
+    fn a_group_title_and_the_title_bar_build_the_key_context_once_each(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        use super::super::keyboard::KEY_CONTEXT_BUILDS;
+        let settings = json!({ "workbench.editor.pinnedTabsOnSeparateRow": true }).to_string();
+        let (dir, workbench, cx) = workbench_in("key-context-builds", &settings, cx);
+        for name in ["a.txt", "b.txt"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "one\n").unwrap();
+            workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file, true, window, cx));
+        }
+        workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("workbench.action.pinEditor", vec![json!({ "editorIndex": 0 })], window, cx));
+        cx.run_until_parked();
+        let builds = |draw: &dyn Fn(&Workbench, &mut gpui::Window, &mut gpui::Context<Workbench>), cx: &mut VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| {
+                KEY_CONTEXT_BUILDS.with(|builds| builds.set(0));
+                draw(workbench, window, cx);
+                KEY_CONTEXT_BUILDS.with(Cell::get)
+            })
+        };
+        assert!(workbench.read_with(cx, |workbench, _| workbench.two_tab_bars()), "the pinned tab has a bar of its own");
+        assert_eq!(builds(&|workbench, window, cx| drop(workbench.text_editor_part(None, None, window, cx)), cx), 1, "the group's title");
+
+        workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("workbench.action.hideEditorTabs", Vec::new(), window, cx));
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.title_bar_has_editor_actions()), "the editor actions are in the title bar");
+        assert_eq!(builds(&|workbench, window, cx| drop(workbench.title_bar(1200., window, None, cx)), cx), 1, "the title bar");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

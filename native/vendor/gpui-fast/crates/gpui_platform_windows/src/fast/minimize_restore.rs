@@ -52,6 +52,7 @@ pub(crate) fn on_restored(window: &WindowsWindowInner, wparam: WPARAM) -> Option
         return None;
     }
     if let Some(saved) = window.state.restore_from_minimized.take() {
+        window.state.fast_frame_request.wake_for_frame();
         let current = window.state.callbacks.request_frame.take();
         window
             .state

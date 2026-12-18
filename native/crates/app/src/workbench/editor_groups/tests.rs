@@ -232,6 +232,25 @@ fn the_output_view_shows_in_the_panel_and_takes_the_focus_from_the_groups(cx: &m
 }
 
 #[gpui::test]
+fn a_file_opens_in_an_editor_group_while_the_output_panel_has_the_focus(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("output-panel-open", &["a.txt"], cx);
+    std::fs::write(dir.join("renderer.log"), "started\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.output.register_window_log(dir.join("renderer.log"));
+        workbench.show_output_channel(crate::output::WINDOW_LOG_ID, false, window, cx);
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert_eq!(workbench.editors.id, crate::editor::PANEL_GROUP);
+        workbench.open_disk_resource("file", dir.join("b.txt"), false, window, cx);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| assert_ne!(workbench.editors.id, crate::editor::PANEL_GROUP));
+    assert_eq!(groups(&workbench, cx), (vec![vec!["a.txt".to_string(), "b.txt".to_string()]], 0));
+}
+
+#[gpui::test]
 fn close_editors_in_other_groups_leaves_the_active_group(cx: &mut TestAppContext) {
     let (_dir, workbench, cx) = workbench_with("close-others", &["a.txt"], cx);
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-\\"));
@@ -814,6 +833,10 @@ fn model_commands_answer_for_a_model_in_another_group(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with("other-group-model-commands", &["a.txt"], cx);
     move_active_editor_to_another_group(&workbench, cx);
     let uri = exthost::scan::file_uri(&dir.join("a.txt"));
+    // smartSelect.ts answers synchronously for the model when there are no providers.
+    let answer = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_executeSelectionRangeProvider", vec![uri.clone(), json!([{ "lineNumber": 1, "column": 2 }])], window, cx));
+    let crate::commands::Outcome::Ready(Ok(ranges)) = answer else { panic!("answered at once without providers") };
+    assert!(!ranges[0].as_array().unwrap().is_empty(), "{ranges}");
     let (highlights, symbols) = workbench.update_in(cx, |workbench, window, cx| {
         let highlights = workbench.execute_command("_executeDocumentHighlights", vec![uri.clone(), json!({ "lineNumber": 1, "column": 1 })], window, cx);
         let symbols = workbench.execute_command("_executeDocumentSymbolProvider", vec![uri], window, cx);
@@ -833,19 +856,6 @@ fn a_dirty_file_in_another_group_sets_dirty_working_copies(cx: &mut TestAppConte
     move_active_editor_to_another_group(&workbench, cx);
     let dirty = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window)["dirtyWorkingCopies"].clone());
     assert_eq!(dirty, json!(true));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// smartSelect.ts `_executeSelectionRangeProvider` takes the model from `modelService.getModel(resource)`: a file
-/// shown only in another group answers its ranges, not an empty list.
-#[gpui::test]
-fn selection_ranges_answer_for_a_model_in_another_group(cx: &mut TestAppContext) {
-    let (dir, workbench, cx) = workbench_with("other-group-selection-ranges", &["a.txt"], cx);
-    move_active_editor_to_another_group(&workbench, cx);
-    let uri = exthost::scan::file_uri(&dir.join("a.txt"));
-    let answer = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_executeSelectionRangeProvider", vec![uri, json!([{ "lineNumber": 1, "column": 2 }])], window, cx));
-    let crate::commands::Outcome::Ready(Ok(ranges)) = answer else { panic!("answered at once without providers") };
-    assert!(!ranges[0].as_array().unwrap().is_empty(), "{ranges}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

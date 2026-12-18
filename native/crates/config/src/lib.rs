@@ -6,6 +6,7 @@
 
 pub mod configuration;
 pub mod debuggers;
+pub mod external_terminal;
 pub mod indentation;
 pub mod json;
 pub mod json_edit;

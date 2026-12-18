@@ -594,3 +594,51 @@ fn editor_localization_keeps_diff_navigation_and_shortcuts(cx: &mut TestAppConte
     assert_eq!(navigate(cx), english);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// overviewRulerFeature.ts: a pointer down on the diff overview is the modified editor's
+/// `delegateVerticalScrollbarPointerDown`, so a press on the track jumps there and the viewport slider drags.
+#[gpui::test]
+fn the_diff_overview_track_and_slider_scroll_the_modified_editor(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-overview-press", cx);
+    let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+    std::fs::write(dir.join("a.txt"), &text).unwrap();
+    // A change in view, so the first diff is not revealed.
+    std::fs::write(dir.join("b.txt"), text.replace("line 2\n", "line 2 changed\n")).unwrap();
+    let args = vec![file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt"))];
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", args, window, cx)));
+    cx.run_until_parked();
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let overview = cx.debug_bounds("diff-overview").expect("the diff draws its overview ruler");
+    let state = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            let modified = workbench.editors.active_diff().unwrap().modified_editor.as_ref().unwrap();
+            (modified.scroll.top, modified.vertical_scrollbar(workbench.editors.viewport))
+        })
+    };
+    let (top, bar) = state(cx);
+    assert_eq!(top, 0.);
+    assert!(bar.needed, "300 lines overflow the editor");
+
+    // A press on the track below the slider jumps there.
+    let track = point(overview.center().x, overview.bottom() - px(20.));
+    cx.simulate_mouse_down(track, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(track, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let (jumped, bar) = state(cx);
+    assert!(jumped > 0., "a press on the track scrolls the modified editor");
+
+    // A press on the slider keeps the position; dragging it up scrolls back.
+    let slider = point(overview.center().x, overview.top() + px(bar.slider_position + bar.slider_size / 2.));
+    cx.simulate_mouse_down(slider, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(state(cx).0, jumped, "a press on the slider does not jump");
+    cx.simulate_mouse_move(slider - point(px(0.), px(40.)), Some(MouseButton::Left), Modifiers::none());
+    cx.run_until_parked();
+    let dragged = state(cx).0;
+    assert!(dragged < jumped, "dragging the slider up scrolls up: {dragged} < {jumped}");
+    cx.simulate_mouse_up(slider - point(px(0.), px(40.)), MouseButton::Left, Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

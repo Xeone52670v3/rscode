@@ -402,6 +402,8 @@ impl WindowsWindowInner {
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
+        // The worker may have parked the first request before ShowWindow.
+        self.state.fast_frame_request.wake_for_frame();
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {

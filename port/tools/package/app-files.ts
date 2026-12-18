@@ -2,11 +2,11 @@
 // package.json, the extension host bundle, the upstream media the workbench reads,
 // the shipped built-in extensions (port/tools/package/shipped-files.ts, with port/patches/extensions-*.patch applied) with the
 // packages they and the host resolve, the licenses; and the update feed entries of port/notes.md "Update feed".
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
-import { inertPackages, packageDirs, portBuiltins, shippedBuiltins, treeSitterLanguages } from './shipped-files.ts';
+import { basename, dirname, join, relative, sep } from 'node:path';
+import { inertPackages, packageDirs, portBuiltins, shippedBuiltins, shipsFetchedFile, treeSitterLanguages } from './shipped-files.ts';
 import { copyTsrs } from '../tsrs/package.ts';
 import { vscodeSrc } from '../lib/vscode-src.ts';
 
@@ -125,7 +125,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	}
 	// The Open VSX ones ship their bundled node_modules.
 	for (const extension of portBuiltins(`${platform}-${arch}`)) {
-		cpSync(extension, join(app, 'extensions', basename(extension)), { recursive: true, filter: source => !/\.(ts|map)$/.test(source) });
+		cpSync(extension, join(app, 'extensions', basename(extension)), { recursive: true, filter: source => shipsFetchedFile(source, `${platform}-${arch}`) });
 	}
 	for (const patch of new Bun.Glob('port/patches/extensions-*.patch').scanSync(root)) {
 		await Bun.$`patch -s -p1 -d ${app} -i ${join(root, patch)}`;
@@ -134,6 +134,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	const tsExtension = join(app, 'extensions/typescript-language-features');
 	install(join(extensionsDir, 'json-language-features'), ['vscode-languageclient'], tsExtension);
 	const tsrs = await copyTsrs(tsExtension, platform, arch);
+	writeDistEntry(tsExtension);
 	install(extensionsDir, ['typescript'], join(app, 'extensions'));
 	// The extension host bundle keeps its packages external; codicons and ripgrep are read by the workbench and search,
 	// vscode-languagedetection by the language detection worker.
@@ -172,6 +173,14 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	const dangling = (await Bun.$`find ${app} -type l ${['!', '-exec', 'test', '-e', '{}', ';', '-print', '-delete']}`.text()).split('\n').filter(Boolean);
 	console.log(`removed ${dangling.length} links to packages that are not shipped`);
 	return copiedEntries;
+}
+
+// Upstream's release build ships typescript-language-features as dist/extension.js; the port ships its `out`, where
+// port/patches/extensions-typescript-language-features.patch adds tsrs. vue.volar finds the extension by resolving
+// dist/extension.js (rscode#422), so that path loads out/extension.js.
+export function writeDistEntry(extension: string) {
+	mkdirSync(join(extension, 'dist'), { recursive: true });
+	writeFileSync(join(extension, 'dist/extension.js'), "module.exports = require('../out/extension.js');\n");
 }
 
 function notice(title: string, url: string, license: string) {
@@ -222,17 +231,24 @@ async function crateNotices(crate: string) {
 // relative to the package. `nodeGypArgs` adds the target, e.g. ['--arch=x64']. A module the source builds nothing
 // for is deleted.
 export async function rebuildNativeModule(file: string, app: string, copiedEntries: Map<string, string>, nodeGypArgs: string[]) {
-	const [entryId, , ...rest] = relative(join(app, 'node_modules/.pnpm'), file).split('/');
-	const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'rscode-native-')));
-	const nodeModules = join(scratch, 'node_modules');
-	cpSync(join(copiedEntries.get(entryId)!, 'node_modules'), nodeModules, { recursive: true, dereference: true });
-	let packageDir = dirname(join(nodeModules, ...rest));
-	while (!existsSync(join(packageDir, 'binding.gyp'))) {
+	const [entryId, dir, ...rest] = relative(join(app, 'node_modules/.pnpm'), file).split(sep);
+	const source = copiedEntries.get(entryId);
+	if (!source || dir !== 'node_modules' || !rest.length) {
+		throw new Error(`cannot rebuild ${relative(app, file)}: not in a copied pnpm entry`);
+	}
+	using scratch = mkdtempDisposableSync(join(tmpdir(), 'rscode-native-'));
+	const nodeModules = join(realpathSync(scratch.path), 'node_modules');
+	cpSync(join(source, 'node_modules'), nodeModules, { recursive: true, dereference: true });
+	const built = join(nodeModules, ...rest);
+	let packageDir = dirname(built);
+	while (packageDir !== nodeModules && !existsSync(join(packageDir, 'binding.gyp'))) {
 		packageDir = dirname(packageDir);
+	}
+	if (packageDir === nodeModules) {
+		throw new Error(`cannot rebuild ${relative(app, file)}: no binding.gyp in ${entryId}`);
 	}
 	const nodeGyp = await installNodeGyp();
 	await Bun.$`${nodeGyp} rebuild ${nodeGypArgs}`.cwd(packageDir).quiet();
-	const built = join(nodeModules, ...rest);
 	// A binding.gyp with no sources on this OS (@vscode/fs-copyfile off macOS) builds nothing: the package does without.
 	if (existsSync(built)) {
 		cpSync(built, file);
@@ -241,7 +257,6 @@ export async function rebuildNativeModule(file: string, app: string, copiedEntri
 		rmSync(file);
 		console.log(`removed ${relative(app, file)}: its binding.gyp builds nothing here`);
 	}
-	rmSync(scratch, { recursive: true, force: true });
 }
 
 // node-gyp from port/tools/package/node-gyp's lockfile: `npm ci` checks every package's integrity. Installed once per run.

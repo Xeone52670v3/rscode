@@ -3,6 +3,7 @@
 // app packaging (port/tools/macos/package-app), so the check covers exactly what ships.
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { vscodeSrc } from '../lib/vscode-src.ts';
 
 // native/crates/exthost/src/scan.rs REMOVED_BUILTINS and TEST_BUILTINS, read from the source so they cannot drift.
 const scanSource = readFileSync(join(import.meta.dir, '../../../native/crates/exthost/src/scan.rs'), 'utf8');
@@ -33,9 +34,22 @@ export function packageDirs(extension: string) {
 	return ['.', ...[...new Bun.Glob('*/package.json').scanSync(extension)].map(dirname)];
 }
 
+/** The extensions port/tools/build/fetch-builtin-extensions downloads: upstream's `builtInExtensions` (js-debug), then the port's. */
+export function fetchedBuiltinNames(upstreamProduct: string, portProduct: string): string[] {
+	const list = (file: string, key: string): { name: string }[] => JSON.parse(readFileSync(file, 'utf8'))[key] ?? [];
+	return [...list(upstreamProduct, 'builtInExtensions'), ...list(portProduct, 'portBuiltInExtensions')].map(extension => extension.name);
+}
+
+/** Whether a fetched built-in's file ships for `target`: no types, no maps, and no Windows module of another target
+ * (js-debug has win32-app-container-tokens.win32-<arch>-msvc-*.node for both, each required in a `try`). */
+export function shipsFetchedFile(path: string, target: string): boolean {
+	const module = /\.(win32-(?:x64|arm64))-msvc[^/\\]*\.node$/.exec(path);
+	return !/\.(ts|map)$/.test(path) && (!module || module[1] === target);
+}
+
 /**
- * The port's built-ins (port/notes.md "Built-in extensions"): its own in port/extensions, then port/product.json
- * `portBuiltInExtensions` fetched for `target` (VS Code's target platform name, darwin-arm64) into native/target.
+ * The port's built-ins (port/notes.md "Built-in extensions"): its own in port/extensions, then `fetchedBuiltinNames`
+ * fetched for `target` (VS Code's target platform name, darwin-arm64) into native/target.
  */
 export function portBuiltins(target: string): string[] {
 	const root = join(import.meta.dir, '../../..');
@@ -45,7 +59,7 @@ export function portBuiltins(target: string): string[] {
 	if (!fetch.success) {
 		throw new Error(`port/tools/build/fetch-builtin-extensions exited ${fetch.exitCode}`);
 	}
-	const names: string[] = JSON.parse(readFileSync(join(root, 'port/product.json'), 'utf8')).portBuiltInExtensions.map((extension: { name: string }) => extension.name);
+	const names = fetchedBuiltinNames(join(vscodeSrc, 'product.json'), join(root, 'port/product.json'));
 	return [...shippedBuiltins(join(root, 'port/extensions')), ...names.map(name => join(fetched, name))];
 }
 

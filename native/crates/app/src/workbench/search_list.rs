@@ -48,7 +48,7 @@ impl Workbench {
     /// A click with the multi-select modifier toggles the row in the selection, with Shift selects the range from
     /// the anchor (`isSelectionChangeEvent`); returns false for a plain click, which selects and opens.
     pub(super) fn search_selection_click(&mut self, key: &RowKey, modifiers: Modifiers, cx: &mut Context<Self>) -> bool {
-        let multi = if self.list_click_mode().alt_multi_select { modifiers.alt } else { modifiers.platform };
+        let multi = self.list_click_mode().multi_select(modifiers);
         if !multi && !modifiers.shift {
             return false;
         }

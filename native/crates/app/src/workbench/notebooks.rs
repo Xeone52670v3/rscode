@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use exthost::main_thread::serialized_error;
 use exthost::main_thread_files::resource;
-use exthost::rpc::{VSBUFFER_KEY, WITH_BUFFERS_KEY};
+use exthost::rpc::{VSBUFFER_KEY, WITH_BUFFERS_KEY, undefined};
 use futures::channel::oneshot;
 use gpui::{AsyncApp, Context, WeakEntity, Window};
 use serde_json::{Value, json};
@@ -381,7 +381,9 @@ impl Workbench {
             })
             .collect();
         let mut applied = model.apply_edits(edits).map_err(|error| serialized_error(&error))?;
-        let (uri, dirty, metadata, view_type) = (model.uri.clone(), model.dirty, model.metadata.clone(), model.view_type.clone());
+        let (uri, dirty, view_type) = (model.uri.clone(), model.dirty, model.view_type.clone());
+        // mainThreadNotebookDocuments.ts only passes metadata for ChangeDocumentMetadata.
+        let metadata = applied.document_metadata_changed.then(|| model.metadata.clone());
         // replEditor.ts `handleAppend`: a REPL editor that gets a cell is the most recent one.
         if !applied.added.is_empty() && self.host.notebooks.interactives.iter().any(|interactive| interactive.repl && interactive.notebook == key) {
             self.host.notebooks.most_recent_repl = Some(key.to_owned());
@@ -400,8 +402,7 @@ impl Workbench {
         let removed: Vec<(String, std::path::PathBuf)> = applied.removed.iter().filter_map(|cell| uri_parts(&cell.uri).ok()).map(|(scheme, path)| (scheme.to_owned(), path)).collect();
         self.editors.models.retain(|model| !removed.iter().any(|(scheme, path)| model.document().is(scheme, path)));
         if let Some(event) = &applied.event {
-            let metadata = if applied.document_metadata_changed { metadata } else { Value::Null };
-            self.host.send("ExtHostNotebookDocuments", "$acceptModelChanged", vec![uri.clone(), json!({ WITH_BUFFERS_KEY: event }), json!(dirty), metadata]);
+            self.host.send("ExtHostNotebookDocuments", "$acceptModelChanged", vec![uri.clone(), json!({ WITH_BUFFERS_KEY: event }), json!(dirty), metadata.unwrap_or_else(undefined)]);
         }
         if dirty != was_dirty {
             self.host.send("ExtHostNotebookDocuments", "$acceptDirtyStateChanged", vec![uri, json!(dirty)]);

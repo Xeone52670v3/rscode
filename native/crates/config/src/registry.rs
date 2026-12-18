@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use serde_json::{Map, Value, json};
 
+use crate::external_terminal;
 use crate::model::{ConfigurationModel, is_override_key};
 
 /// `ConfigurationScope`.
@@ -78,8 +79,8 @@ pub struct Property {
 
 #[derive(Clone, Default)]
 pub struct Registry {
-    keys: Vec<String>,
-    properties: HashMap<String, Property>,
+    keys: Arc<Vec<String>>,
+    properties: Arc<HashMap<String, Property>>,
     /// `configurationDefaultsOverrides`: the merged value each key's `configurationDefaults` contributions give it.
     default_overrides: Vec<(String, Value, Option<String>)>,
     /// `registerOverrideIdentifiers`: the language ids languagesRegistry.ts registers.
@@ -158,6 +159,16 @@ impl Registry {
         }
         if !cfg!(target_os = "macos") {
             settings.extend(windows_and_linux_settings());
+        }
+        // externalTerminal.contribution.ts: the external terminal settings default to the platform's terminal.
+        for (key, default) in [
+            ("terminal.external.windowsExec", external_terminal::default_windows_terminal()),
+            ("terminal.external.osxExec", external_terminal::DEFAULT_TERMINAL_OSX.to_owned()),
+            ("terminal.external.linuxExec", external_terminal::default_linux_terminal()),
+        ] {
+            if let Some(Value::Object(schema)) = settings.get_mut(key) {
+                schema.insert("default".into(), Value::String(default));
+            }
         }
         for (key, schema) in settings {
             if schema["included"] == false {
@@ -254,7 +265,7 @@ impl Registry {
     /// formatActionsMultiple.ts `_updateConfigValues`: `editor.defaultFormatter` offers None, then the extensions with
     /// code: the ones with a registered formatter first, then Formatters or Programming Languages, each group by name.
     pub fn list_default_formatters(&mut self, extensions: &[(&str, &Value)], formatter_ids: &[String]) {
-        let Some(property) = self.properties.get_mut("editor.defaultFormatter") else { return };
+        let Some(property) = Arc::make_mut(&mut self.properties).get_mut("editor.defaultFormatter") else { return };
         let mut with_code: Vec<_> = extensions.iter().filter(|(_, description)| description.get("main").is_some() || description.get("browser").is_some()).collect();
         let is_boosted = |description: &Value| description["categories"].as_array().is_some_and(|categories| categories.iter().any(|category| category == "Formatters" || category == "Programming Languages"));
         let has_formatter = |id: &str| formatter_ids.iter().any(|formatter| formatter.eq_ignore_ascii_case(id));
@@ -278,7 +289,7 @@ impl Registry {
     pub fn list_code_actions_on_save(&mut self, source_kinds: &[&str]) {
         for kind in source_kinds {
             let description = format!("Controls whether '{kind}' actions should be run on file save.");
-            if let Some(property) = self.properties.get_mut("editor.codeActionsOnSave")
+            if let Some(property) = Arc::make_mut(&mut self.properties).get_mut("editor.codeActionsOnSave")
                 && property.schema["properties"].get(*kind).is_none()
             {
                 Arc::make_mut(&mut property.schema)["properties"][*kind] = json!({
@@ -295,7 +306,7 @@ impl Registry {
                     "description": description,
                 });
             }
-            if let Some(property) = self.properties.get_mut("notebook.codeActionsOnSave")
+            if let Some(property) = Arc::make_mut(&mut self.properties).get_mut("notebook.codeActionsOnSave")
                 && property.schema["properties"].get(*kind).is_none()
             {
                 Arc::make_mut(&mut property.schema)["properties"][*kind] = json!({
@@ -317,7 +328,7 @@ impl Registry {
     /// folding.contribution.ts `_updateConfigValues`: `editor.defaultFoldingRangeProvider` offers All, then the
     /// extensions with code, Programming Languages first, each group by name.
     fn list_folding_range_providers(&mut self, extensions: &[(&str, &Value)]) {
-        let Some(property) = self.properties.get_mut("editor.defaultFoldingRangeProvider") else { return };
+        let Some(property) = Arc::make_mut(&mut self.properties).get_mut("editor.defaultFoldingRangeProvider") else { return };
         let mut with_code: Vec<_> = extensions.iter().filter(|(_, description)| description.get("main").is_some() || description.get("browser").is_some()).collect();
         let is_language = |description: &Value| description["categories"].as_array().is_some_and(|categories| categories.iter().any(|category| category == "Programming Languages"));
         with_code.sort_by_key(|(_, description)| (!is_language(description), description["name"].as_str().unwrap_or_default().to_lowercase()));
@@ -504,9 +515,9 @@ impl Registry {
         self.cached_default_model = None;
         self.cached_context_keys = None;
         if !self.properties.contains_key(&key) {
-            self.keys.push(key.clone());
+            Arc::make_mut(&mut self.keys).push(key.clone());
         }
-        self.properties.insert(key, property);
+        Arc::make_mut(&mut self.properties).insert(key, property);
     }
 
     /// Resolves every default (`updatePropertyDefaultValue`) and adds a `[lang]` property per language default
@@ -528,11 +539,12 @@ impl Registry {
                 self.insert(key, Property { schema: Arc::new(schema), scope: Scope::Window, restricted: false, default: Value::Null, default_default: Some(value), source });
             }
         }
-        for property in self.properties.values_mut() {
+        let properties = Arc::make_mut(&mut self.properties);
+        for property in properties.values_mut() {
             property.default = property.default_default.clone().unwrap_or_else(|| default_for_type(&property.schema["type"]));
         }
         for (key, value, source) in &self.default_overrides {
-            let Some(property) = self.properties.get_mut(key) else { continue };
+            let Some(property) = properties.get_mut(key) else { continue };
             if is_override_key(key) || property.schema["disallowConfigurationDefault"] != true || source.is_none() {
                 property.default = value.clone();
             }
@@ -559,7 +571,7 @@ impl Registry {
             return (**model).clone();
         }
         let mut model = ConfigurationModel::default();
-        for key in &self.keys {
+        for key in self.keys.iter() {
             model.set_value(key, self.properties[key].default.clone());
         }
         model

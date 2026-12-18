@@ -2469,6 +2469,17 @@ impl PlatformInputHandler {
             .unwrap_or(false)
     }
 
+    /// See [`InputHandler::dispatches_key_ending_composition`].
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn dispatches_key_ending_composition(&mut self, keystroke: &Keystroke) -> bool {
+        self.cx
+            .update(|window, cx| {
+                self.handler
+                    .dispatches_key_ending_composition(keystroke, window, cx)
+            })
+            .unwrap_or(keystroke.key != "enter")
+    }
+
     /// See [`InputHandler::text_input_configuration`].
     pub fn text_input_configuration(
         &mut self,
@@ -2686,6 +2697,28 @@ pub trait InputHandler: 'static {
     /// The terminal keeps the default `false` so that raw keys reach the terminal process.
     fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
         false
+    }
+
+    /// Whether a key that began while text was marked still reaches the application after the
+    /// input method has committed the composition (macOS: AppKit commits, then calls
+    /// `doCommandBySelector:` for the key).
+    ///
+    /// Defaults to every key but Enter: an Enter that commits a composition only commits it, so a
+    /// chat box does not send the unfinished draft. A terminal, as xterm.js in VS Code, runs the
+    /// line on that Enter and drops the Escape that cancelled the composition.
+    ///
+    /// ```ignore
+    /// fn dispatches_key_ending_composition(&mut self, keystroke: &Keystroke, _: &mut Window, _: &mut App) -> bool {
+    ///     keystroke.key != "escape"
+    /// }
+    /// ```
+    fn dispatches_key_ending_composition(
+        &mut self,
+        keystroke: &Keystroke,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> bool {
+        keystroke.key != "enter"
     }
 
     /// Get this handler's preferences for platform text assistance.

@@ -7,22 +7,22 @@ import { screenshots } from "./seo";
 
 const [screenshot, screenshotLight] = screenshots;
 
-// RSCode 1.151.0.1 release notes, opening the VS Code 1.151.0 source, median of 5 runs.
+// RSCode 1.151.0.3 release notes, opening the VS Code 1.151.0 source, median of 5 runs.
 const benchmark = [
   {
     name: "Ready (CPU settled)",
     rows: [
-      ["RSCode", 1.68, "1.68 s"],
-      ["VS Code", 11.91, "11.91 s"],
-      ["Zed", 2.28, "2.28 s"],
+      ["RSCode", 1.14, "1.14 s"],
+      ["VS Code", 11.98, "11.98 s"],
+      ["Zed", 0.53, "0.53 s"],
     ],
   },
   {
     name: "Peak memory",
     rows: [
-      ["RSCode", 244, "244 MiB"],
-      ["VS Code", 1230, "1230 MiB"],
-      ["Zed", 187, "187 MiB"],
+      ["RSCode", 215, "215 MiB"],
+      ["VS Code", 1190, "1190 MiB"],
+      ["Zed", 181, "181 MiB"],
     ],
   },
 ] as const;
@@ -147,7 +147,7 @@ function Benchmark() {
       </div>
       <p className="flex justify-between border-t-[0.5px] border-panel-line px-[15px] py-2 text-panel-muted">
         <a
-          href="https://github.com/rokartur/rscode/releases/tag/v1.151.0.1"
+          href="https://github.com/rokartur/rscode/releases/tag/v1.151.0.3"
           className="transition-colors duration-150 hover:text-panel-fg"
         >
           How it was measured

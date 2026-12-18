@@ -1,6 +1,6 @@
 name: Windows
 
-# Builds the app on Windows x64 and arm64, runs the app and exthost tests there, the ones that need Windows included
+# Builds the app on Windows x64, runs the app and exthost tests there, the ones that need Windows included
 # (port/tools/build/windows-build only cross-compiles them), smoke-runs the build and its package, then packages the zip
 # (port/tools/windows/package-windows) and the user setup (port/tools/windows/user-setup), installs the setup silently,
 # updates an installed lower release in place from a local feed and uploads both. Release tags also run the signed build; publishing a release stays a manual step (port/notes.md "Update feed").
@@ -28,15 +28,7 @@ defaults:
 jobs:
   windows:
     if: ${{ !inputs.release || github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: windows-latest
-          - arch: arm64
-            runner: windows-11-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-latest
     timeout-minutes: 240
     steps:
       # The runners check out with CRLF, which port/patches/*.patch and the tests' fixtures do not expect, and upstream's
@@ -76,7 +68,7 @@ jobs:
           PRERELEASE: ${{ ((github.ref_type == 'tag' && endsWith(github.ref, '-insider')) || (github.ref_type != 'tag' && inputs.prerelease)) && '1' || '' }}
       - name: packaged smoke
         if: ${{ !cancelled() }}
-        run: APP=native/target/RSCode-win32-${{ matrix.arch }}/rscode.exe port/tools/linux/smoke
+        run: APP=native/target/RSCode-win32-x64/rscode.exe port/tools/linux/smoke
       - name: user setup
         if: ${{ !cancelled() }}
         run: |
@@ -91,7 +83,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          $setup = Get-Item native/target/RSCodeUserSetup-${{ matrix.arch }}-*.exe
+          $setup = Get-Item native/target/RSCodeUserSetup-x64-*.exe
           Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!runcode' -Wait
           $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
           $version = rscode --version
@@ -108,7 +100,7 @@ jobs:
         timeout-minutes: 25
         shell: pwsh
         run: |
-          $arch = '${{ matrix.arch }}'
+          $arch = 'x64'
           $release = (Get-Content port/product.json | ConvertFrom-Json).release
           $env:OUT = "$env:RUNNER_TEMP\update-base"; $env:RELEASE = $release - 1; $env:UPDATE_URL = 'http://127.0.0.1:47321'
           bun port/tools/windows/user-setup
@@ -153,21 +145,21 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success() && (inputs.release || github.ref_type == 'tag')
         with:
-          name: unsigned-win32-${{ matrix.arch }}
+          name: unsigned-win32-x64
           retention-days: 1
           compression-level: 0
           path: |
-            native/target/RSCode-*-win32-${{ matrix.arch }}.zip
+            native/target/RSCode-*-win32-x64.zip
             upstream/build/win32/i18n/messages.en.isl
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && !inputs.release && github.ref_type != 'tag' }}
         with:
-          name: win32-${{ matrix.arch }}
+          name: win32-x64
           path: |
-            native/target/RSCode-*-win32-${{ matrix.arch }}.zip
-            native/target/RSCodeUserSetup-${{ matrix.arch }}-*.exe
-            native/target/win32-${{ matrix.arch }}*.json
+            native/target/RSCode-*-win32-x64.zip
+            native/target/RSCodeUserSetup-x64-*.exe
+            native/target/win32-x64*.json
           if-no-files-found: error
 
   sign:
@@ -186,8 +178,8 @@ jobs:
           bun-version: 1.4.5
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: unsigned-win32-*
-          path: inputs
+          name: unsigned-win32-x64
+          path: inputs/unsigned-win32-x64
       - name: Prepare release packages and pinned signer
         shell: pwsh
         run: |
@@ -199,7 +191,7 @@ jobs:
           if (!(Test-Path "$inno\ISCC.exe")) { throw 'Inno Setup 6 missing' }
           $inno >> $env:GITHUB_PATH
           bun port/tools/windows/release.ts unpack
-      - name: Sign both application binaries
+      - name: Sign the application binary
         shell: pwsh
         run: ./port/tools/windows/sign.ps1 app
         env: &certum
@@ -207,7 +199,7 @@ jobs:
           CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
       - name: Build archives and installers with signed binaries
         run: bun port/tools/windows/release.ts package
-      - name: Sign both installers
+      - name: Sign the installer
         shell: pwsh
         run: ./port/tools/windows/sign.ps1 setup
         env: *certum
@@ -219,9 +211,47 @@ jobs:
           path: release/x64/
           compression-level: 0
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+
+  publish-installer:
+    needs: [windows, sign]
+    if: ${{ !cancelled() && needs.windows.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: windows-installer-branch
+    env:
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: win32-arm64
-          path: release/arm64/
-          compression-level: 0
-          if-no-files-found: error
+          name: win32-x64
+          path: ${{ runner.temp }}/windows-installer
+      - name: Push the installer to the windows-installer branch
+        run: |
+          shopt -s globstar nullglob
+          installers=("$RUNNER_TEMP"/windows-installer/**/RSCodeUserSetup-x64-*.exe)
+          if [[ ${#installers[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one x64 installer"
+            exit 1
+          fi
+
+          branch=windows-installer
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+            git fetch --depth=1 origin "refs/heads/$branch"
+            git switch -c "$branch" FETCH_HEAD
+          else
+            status=$?
+            if [[ $status -ne 2 ]]; then exit "$status"; fi
+            git switch --orphan "$branch"
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git lfs install --local
+          git lfs track 'RSCodeUserSetup-x64.exe'
+          cp "${installers[0]}" RSCodeUserSetup-x64.exe
+          git add .gitattributes RSCodeUserSetup-x64.exe
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Update Windows x64 installer from $GITHUB_SHA"
+          git push origin "HEAD:refs/heads/$branch"

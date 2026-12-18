@@ -118,7 +118,7 @@ fn open_process_explorer(workbench: WeakEntity<Workbench>, storage: Arc<Mutex<St
         titlebar: Some(TitlebarOptions { title: Some(localize_key(Some("vs/workbench/contrib/processExplorer/browser/processExplorerEditorInput#processExplorerInputName"), "Process Explorer").into()), appears_transparent: false, traffic_light_position: None }),
         // `alwaysOnTop`: an NSPanel at the floating window level.
         kind: WindowKind::Floating,
-        app_id: crate::product::linux_desktop_name(),
+        app_id: crate::app_icon::window_app_id(),
         icon: crate::app_icon::window_icon(),
         ..Default::default()
     };
@@ -379,7 +379,7 @@ impl ProcessExplorer {
         }
     }
 
-    /// The list's mouse controller: Cmd toggles a row in the selection, Shift selects from the anchor.
+    /// The list's mouse controller: Cmd (Ctrl off macOS) toggles a row in the selection, Shift selects from the anchor.
     fn click_row(&mut self, id: RowId, modifiers: Modifiers) {
         self.focused = Some(id);
         if modifiers.shift {
@@ -387,7 +387,7 @@ impl ProcessExplorer {
             return;
         }
         self.anchor = Some(id);
-        if !modifiers.platform {
+        if !super::explorer_actions::list_multi_select(modifiers) {
             self.selection = vec![id];
             return;
         }
@@ -423,7 +423,7 @@ impl ProcessExplorer {
         let plain = !keystroke.modifiers.modified();
         let only = |modifiers: Modifiers| keystroke.modifiers == modifiers;
         let shift = Modifiers { shift: true, ..Default::default() };
-        let command = Modifiers { platform: true, ..Default::default() };
+        let command = super::explorer_actions::list_multi_select_key();
         let rows = self.rows();
         let last = rows.len() - 1;
         let focused = self.focused.and_then(|id| rows.iter().position(|row| row.id == id));

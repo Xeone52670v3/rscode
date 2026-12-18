@@ -74,6 +74,15 @@ fn transient_changes_leave_the_notebook_clean() {
 }
 
 #[test]
+fn notebook_output_metadata_is_optional_in_the_dto() {
+    let output: Output = serde_json::from_value(json!({ "outputId": "o1", "items": [] })).unwrap();
+    assert!(output.dto().get("metadata").is_none());
+
+    let output: Output = serde_json::from_value(json!({ "outputId": "o1", "items": [], "metadata": { "custom": true } })).unwrap();
+    assert_eq!(output.dto()["metadata"], json!({ "custom": true }));
+}
+
+#[test]
 fn output_items_find_their_cell_by_output_id() {
     let mut model = notebook(&["a", "b"]);
     let output = json!({ "outputId": "o1", "items": [{ "mime": "text/plain", "valueBytes": [1] }] });

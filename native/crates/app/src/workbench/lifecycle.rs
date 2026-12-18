@@ -32,6 +32,7 @@ pub struct Lifecycle {
     /// The window passed its vetoes and closes now.
     pub(super) window_closed: bool,
     pub(super) backups: super::backup_tracker::BackupTracker,
+    pub(super) host_shutdown: Option<exthost::HostShutdown>,
     /// Answers once the window's extension host session let go of its storage (host.rs).
     pub(super) session_ended: Option<oneshot::Receiver<()>>,
     /// The title, document edited state and represented file last set on the window.

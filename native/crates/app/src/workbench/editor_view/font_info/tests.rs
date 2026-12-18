@@ -14,23 +14,69 @@ fn the_line_height_follows_the_font_size_like_upstream() {
     assert_eq!(zoomed.line_height, 19.);
 }
 
-/// A CSS `font-family` list: its families in order, quotes and blanks dropped, a case-insensitive `monospace`
-/// expanded to the platform's monospace families.
+/// A CSS font-family list keeps its order and drops quotes and blanks. A generic name resolves once.
 #[test]
 fn a_font_family_list_is_split_like_css() {
-    let families: Vec<_> = font_family_candidates(" 'JetBrains Mono', \"Fira Code\",, MonoSpace ", MONOSPACE_FAMILIES).collect();
-    assert_eq!(families[..2], ["JetBrains Mono", "Fira Code"]);
-    assert_eq!(families[2..], *MONOSPACE_FAMILIES);
+    let families: Vec<_> = installed_families(" 'JetBrains Mono', \"Fira Code\",, MonoSpace ", &["A", "B"], |name| Some(name.to_owned())).collect();
+    assert_eq!(families, ["JetBrains Mono", "Fira Code", "A"]);
 }
 
-/// rscode#269: Linux's default `'Droid Sans Mono', monospace` without Droid Sans Mono resolved to Menlo, which
-/// Linux lacks, so the editor drew in GPUI's proportional fallback. Runs the Linux families on every OS.
+/// rscode#269: a Linux installation without Droid Sans Mono should still use a monospace font.
 #[test]
 fn monospace_takes_the_first_installed_family_else_menlo() {
-    let liberation_only = |name: &str| name == "Liberation Mono";
-    assert_eq!(first_installed("'Droid Sans Mono', monospace", LINUX_MONOSPACE_FAMILIES, liberation_only), "Liberation Mono");
-    assert_eq!(first_installed("'No Such Font'", LINUX_MONOSPACE_FAMILIES, liberation_only), "Liberation Mono", "every list ends in monospace");
-    assert_eq!(first_installed("'No Such Font', monospace", LINUX_MONOSPACE_FAMILIES, |_| false), EDITOR_FONT);
+    let liberation_only = |name: &str| (name == "Liberation Mono").then(|| name.to_owned());
+    for list in ["'Droid Sans Mono', monospace", "'No Such Font'"] {
+        assert_eq!(installed_families(list, LINUX_MONOSPACE_FAMILIES, liberation_only).next().as_deref(), Some("Liberation Mono"));
+        assert_eq!(resolve_families(list, LINUX_MONOSPACE_FAMILIES, liberation_only, &[]), ("Liberation Mono", None));
+        assert_eq!(resolve_families(list, LINUX_MONOSPACE_FAMILIES, |_| None, &[]), (EDITOR_FONT, None));
+    }
+}
+
+#[test]
+fn fontconfig_probe_skips_relative_search_directories() {
+    use std::path::Path;
+    let bin = std::env::current_dir().unwrap().join("bin");
+    let path = std::env::join_paths([Path::new(""), Path::new("."), Path::new("tools"), &bin]).unwrap();
+    assert_eq!(fontconfig_candidates(&path).collect::<Vec<_>>(), [bin.join("fc-match")]);
+}
+
+#[test]
+fn parse_fc_match_family_reads_first_localized_name() {
+    assert_eq!(parse_fc_match_family("JetBrainsMono Nerd Font\n").as_deref(), Some("JetBrainsMono Nerd Font"));
+    assert_eq!(parse_fc_match_family("Noto Sans Mono,Noto Sans Mono CJK\n").as_deref(), Some("Noto Sans Mono"));
+    assert_eq!(parse_fc_match_family("  \n"), None);
+    assert_eq!(parse_fc_match_family(""), None);
+}
+
+/// rscode#1021: model CosmicTextSystem's exact lookup, including a miss before the canonical retry.
+#[test]
+fn resolve_families_keeps_explicit_fallbacks_in_order_and_deduplicates() {
+    let available = ["JetBrains Mono", "Symbols Nerd Font Mono", "MesloLGS NF", "DejaVu Sans Mono"];
+    // CosmicTextSystem::can_be_primary requires 'm'. An icon font can still supply fallback glyphs.
+    let exact = |name: &str| (name != "Symbols Nerd Font Mono" && available.contains(&name)).then(|| name.to_owned());
+    let names = available.map(str::to_owned);
+    let installed = |name: &str| linux_family(name, exact, &names);
+    assert_eq!(installed("JetBrains Mono").as_deref(), Some("JetBrains Mono"));
+    assert!(installed("Symbols Nerd Font Mono").is_none());
+    let monospace = ["MesloLGS NF", "DejaVu Sans Mono", "Liberation Mono"];
+    let list = "'jetbrains mono', 'symbols nerd font mono', missing, monospace, JetBrains Mono, Symbols Nerd Font Mono";
+    let (primary, fallbacks) = resolve_families(list, &monospace, installed, &names);
+    assert_eq!(primary, "JetBrains Mono");
+    assert_eq!(fallbacks.unwrap().fallback_list(), ["Symbols Nerd Font Mono", "MesloLGS NF"]);
+    let (primary, fallbacks) = resolve_families("Symbols Nerd Font Mono, JetBrains Mono", &monospace, installed, &names);
+    assert_eq!(primary, "JetBrains Mono");
+    assert_eq!(fallbacks.unwrap().fallback_list(), ["Symbols Nerd Font Mono", "MesloLGS NF"]);
+    assert_eq!(resolve_families("'No Such Font', monospace", &monospace, installed, &names), ("MesloLGS NF", None));
+    assert_eq!(linux_family("meslolgs nf", exact, &names).as_deref(), Some("MesloLGS NF"));
+}
+
+/// terminalConfigurationService.ts getFont appends monospace even to a list of installed names.
+#[test]
+fn terminal_appends_the_system_alias_after_explicit_fallbacks() {
+    let available = ["JetBrains Mono", "Symbols Nerd Font Mono", "MesloLGS NF"];
+    let installed = |name: &str| available.contains(&name).then(|| name.to_owned());
+    let (_, fallbacks) = resolve_families("JetBrains Mono, Symbols Nerd Font Mono", &["MesloLGS NF"], installed, &[]);
+    assert_eq!(fallbacks.unwrap().fallback_list(), ["Symbols Nerd Font Mono", "MesloLGS NF"]);
 }
 
 /// textEditor.ts `updateEditorConfiguration`: the code editor measures and draws with the user's `editor.fontSize`,

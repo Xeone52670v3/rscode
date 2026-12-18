@@ -103,8 +103,39 @@ fn task_and_test_output_show_in_a_detached_terminal(cx: &mut TestAppContext) {
         assert_eq!(shown(workbench, InspectSubject::Output { result: "r1".into(), task: 0, test: "c\0f\0b".into() }), "\n *  The test case did not report any output.");
         let id = workbench.testing_view.results_terminal.as_ref().expect("the results terminal").0;
         let (normal_weight, bold_weight) = (gpui::FontWeight::NORMAL, gpui::FontWeight::BOLD);
-        workbench.terminal_view.metrics = Some(super::super::terminal_view::grid::CellMetrics { family: "Menlo".into(), font_size: 12., bold_weight, normal_weight, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. });
+        workbench.terminal_view.metrics = Some(super::super::terminal_view::grid::CellMetrics { family: "Menlo".into(), fallbacks: None, font_size: 12., bold_weight, normal_weight, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. });
         assert_eq!(workbench.terminal_view.pane_metrics(id).map(|metrics| metrics.cell_width), Some(7.2), "`enableGpu: false` lays out on the DOM cell");
+    });
+}
+
+/// testResultsOutput.ts `TerminalMessagePeek` attaches a `DetachedTerminal`, which has no drag and drop controller: a
+/// file dropped on the output types nothing into it and leaves the terminal focus alone.
+#[gpui::test]
+fn a_file_dropped_on_the_output_terminal_types_nothing(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_tests("test-results-terminal-drop", TESTS, cx);
+    cx.update(|window, _| window.activate_window());
+    workbench.update_in(cx, |workbench, _, cx| {
+        add_results(workbench);
+        workbench.testing.results[0].append_output("t1", "run start\r\n", None, None);
+        workbench.open_panel_view(crate::workbench::testing_view::TEST_RESULTS_VIEW_ID, cx);
+        workbench.testing_view.results_subject = Some(InspectSubject::Task { result: "r1".into(), task: 0 });
+    });
+    cx.run_until_parked();
+    let center = workbench.update_in(cx, |workbench, _, _| {
+        let id = workbench.testing_view.results_terminal.as_ref().expect("the results terminal").0;
+        workbench.terminal_view.instance_mut(id).unwrap().recording = Some(crate::terminal::Recording { events: Vec::new(), last_event: std::time::Instant::now() });
+        workbench.terminal_view.pane_bounds.get(&id).expect("the output terminal is painted").center()
+    });
+    let paths = gpui::ExternalPaths(["/tmp/dropped.txt"].into_iter().map(std::path::PathBuf::from).collect());
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: center, paths });
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: center });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: center });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, _| {
+        assert!(!workbench.terminal_view.focus.is_focused(window), "the terminal focus stays where it was");
+        let id = workbench.testing_view.results_terminal.as_ref().unwrap().0;
+        let events = workbench.terminal_view.instance_mut(id).unwrap().recording.take().unwrap().events;
+        assert!(events.iter().all(|event| !matches!(event["type"].as_str(), Some("sendText" | "input"))), "dropping on test output sent terminal input: {events:?}");
     });
 }
 

@@ -14,6 +14,8 @@ use crate::languages::Languages;
 use crate::menus::MenuAction;
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
+#[cfg(not(target_os = "macos"))]
+use crate::workbench::input_box_view::InputId;
 use crate::workbench::layout::Part;
 use crate::workbench::search_view::{MessagePart, RowKey, SearchField, SideBarView, keep_before_ellipsis};
 
@@ -265,6 +267,35 @@ fn the_results_select_several_rows(cx: &mut TestAppContext) {
         assert!(workbench.search_selection_click(&rows[4].key, Modifiers::shift(), cx));
     });
     assert_eq!(state(cx), (Some(4), vec![0, 1, 2, 3, 4]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Off macOS an input moves and deletes by words with Ctrl, as Chromium's `<input>` does, with the default keybindings
+/// loaded: none of them takes the key first.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn ctrl_moves_and_deletes_by_words_in_an_input(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-ctrl-words", cx);
+    run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "one two three" })], cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        window.focus(&workbench.input_focus(InputId::Search(SearchField::Query)).clone(), cx);
+        workbench.edit_input_box(InputId::Search(SearchField::Query), window, cx, |input| input.selection = (13, 13));
+    });
+    let mut press = |keys: &str| {
+        cx.simulate_keystrokes(keys);
+        workbench.read_with(cx, |workbench, _| {
+            let input = &workbench.search.input(SearchField::Query).value;
+            (input.value.clone(), input.selection)
+        })
+    };
+    let at = |value: &str, anchor, caret| (value.to_string(), (anchor, caret));
+    assert_eq!(press("ctrl-left"), at("one two three", 8, 8));
+    assert_eq!(press("ctrl-shift-left"), at("one two three", 8, 4), "Shift extends the selection");
+    assert_eq!(press("ctrl-home"), at("one two three", 0, 0));
+    assert_eq!(press("ctrl-right"), at("one two three", 3, 3));
+    assert_eq!(press("ctrl-delete"), at("one three", 3, 3));
+    assert_eq!(press("ctrl-end"), at("one three", 9, 9));
+    assert_eq!(press("ctrl-backspace"), at("one ", 4, 4));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

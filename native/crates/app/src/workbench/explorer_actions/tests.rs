@@ -1147,6 +1147,26 @@ fn list_click_settings_change_what_clicks_do(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// listWidget.ts `isSelectionSingleChangeEvent`: by default a click adds the row to the selection with Cmd on macOS and
+/// with Ctrl elsewhere; Super off macOS, and Ctrl on macOS, make it a plain click.
+#[gpui::test]
+fn the_multi_select_modifier_follows_the_os(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("list-multi-select", cx);
+    let (sub_row, file_row) = (point(px(120.), px(107.)), point(px(120.), px(129.)));
+    let selected = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.folder.as_ref().unwrap().selected.len());
+    cx.simulate_click(sub_row, Modifiers::none());
+    cx.simulate_click(file_row, super::list_multi_select_key());
+    assert_eq!(selected(cx), 2, "the modifier adds the file");
+    cx.simulate_click(file_row, super::list_multi_select_key());
+    assert_eq!(selected(cx), 1, "and takes it out again");
+    if cfg!(not(target_os = "macos")) {
+        cx.simulate_click(sub_row, Modifiers::none());
+        cx.simulate_click(file_row, Modifiers::command());
+        assert_eq!(selected(cx), 1, "Super adds nothing");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Type navigation in the Explorer: a letter focuses the next row starting with it, without selecting it.
 #[gpui::test]
 fn typing_a_letter_focuses_the_matching_row(cx: &mut TestAppContext) {
@@ -1251,7 +1271,7 @@ fn the_context_menu_hands_a_root_its_uri(cx: &mut TestAppContext) {
     let roots = vec![vfs_folder, WorkspaceFolder::file(dir.join("local"), "local".into())];
     let (workbench, host, window_cx) = command_explorer(Workspace { file: Some(dir.join("w.code-workspace")), folders: roots, transient: false }, cx);
     let second_row = point(px(120.), px(129.));
-    for (row, modifiers) in [(first_row, Modifiers::none()), (second_row, Modifiers::command())] {
+    for (row, modifiers) in [(first_row, Modifiers::none()), (second_row, super::list_multi_select_key())] {
         window_cx.simulate_mouse_down(row, MouseButton::Left, modifiers);
         window_cx.simulate_mouse_up(row, MouseButton::Left, modifiers);
     }

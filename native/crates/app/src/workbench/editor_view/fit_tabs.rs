@@ -21,7 +21,7 @@ impl Render for Title {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.0.update(cx, |wb, cx| {
             let group = div().relative().size_full().flex().flex_col().text_size(px(13.));
-            wb.measure_group_height(group).child(wb.tab_strip(window, cx))
+            wb.measure_group_height(group).child(wb.tab_strip(&OnceCell::new(), window, cx))
         })
     }
 }

@@ -39,9 +39,9 @@ body:
       description: Pick the release shown in Help > About.
       options:
         # release-options:start
-        - "1.151.0.3 - latest"
+        - "1.151.0.4 - latest"
+        - "1.151.0.3"
         - "1.151.0.1"
-        - "1.150.0.1"
         # release-options:end
         - Other / not listed
     validations:
@@ -56,12 +56,42 @@ body:
     id: platform
     attributes:
       label: Platform
-      description: Pick every platform this affects.
+      description: Pick every platform this affects. Choose All/Cross-platform when it happens on every platform.
       multiple: true
       options:
         - macOS
-        - Windows
         - Linux
+        - Windows
+        - All/Cross-platform
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Pick the closest area. These match the area:* labels used for triage.
+      multiple: false
+      options:
+        - Editor
+        - Workbench
+        - Extensions
+        - Webviews
+        - Window and platform
+        - Performance
+        - Workspace and files
+        - Terminal
+        - Localization
+        - Install and updates
+        - Git and source control
+        - Settings and keybindings
+        - Debug and tasks
+        - Rendering
+        - AI
+        - Notebooks
+        - Languages
+        - Remote
+        - Search
+        - Unsure
     validations:
       required: true
   - type: input

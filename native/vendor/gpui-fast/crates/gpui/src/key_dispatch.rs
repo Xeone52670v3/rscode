@@ -2099,6 +2099,26 @@ mod tests {
         assert_eq!(secondary_action_count.get(), 0);
     }
 
+    /// A key that ended a composition reaches the application, except Enter, which only finished the composition
+    /// (a chat box would otherwise send the draft).
+    #[crate::test]
+    fn test_key_ending_composition_default(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        let mut platform_window = cx.test_window(cx.window_handle());
+        let mut input_handler = platform_window.take_input_handler().unwrap();
+        for (key, dispatched) in [("enter", false), ("cmd-enter", false), ("shift-enter", false), ("escape", true), ("left", true), ("backspace", true), ("tab", true)] {
+            let keystroke = Keystroke::parse(key).unwrap();
+            assert_eq!(input_handler.dispatches_key_ending_composition(&keystroke), dispatched, "{key}");
+        }
+        platform_window.set_input_handler(input_handler);
+    }
+
     #[crate::test]
     fn test_input_handler_pending(cx: &mut TestAppContext) {
         cx.update(|cx| {

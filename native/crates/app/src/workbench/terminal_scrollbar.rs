@@ -52,6 +52,7 @@ impl Workbench {
     /// the slider follows the pointer.
     pub(super) fn press_terminal_scrollbar(&mut self, id: u32, offset: f32, pointer: f32, cx: &mut Context<Self>) {
         let Some(bar) = self.terminal_scrollbar_state(id) else { return };
+        self.terminal_view.cancel_smooth_scroll(id);
         if !(bar.slider_position..bar.slider_position + bar.slider_size).contains(&offset) {
             self.scroll_terminal_to(id, bar.position_at(offset));
         }

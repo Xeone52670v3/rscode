@@ -106,6 +106,57 @@ fn the_focus_command_shows_the_hidden_view_and_focuses_it(cx: &mut TestAppContex
     });
 }
 
+/// openEditorsView.ts handles a row's events for the editor it drew: a row of an earlier frame finds its own editor
+/// after a neighbor closed, and nothing once its editor or its group closed (rscode#867).
+#[gpui::test]
+fn a_row_of_an_earlier_frame_finds_the_editor_it_drew(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = workbench_with("stale-row", &["a.txt", "b.txt"], cx);
+    workbench.update(cx, |workbench, _| {
+        let group = workbench.editors.id;
+        let ids: Vec<u32> = workbench.editors.editors.iter().map(|editor| editor.model_id).collect();
+        assert_eq!(workbench.open_editors_row_index(group, ids[1]), Some(1));
+        workbench.editors.close(0);
+        assert_eq!(workbench.open_editors_row_index(group, ids[0]), None, "a.txt closed");
+        assert_eq!(workbench.open_editors_row_index(group, ids[1]), Some(0), "b.txt moved");
+        assert_eq!(workbench.open_editors_row_index(group + 1, ids[1]), None, "no such group");
+    });
+}
+
+/// The same through the mouse: a double click acts on the editor the row drew, and a double, middle or right click on a
+/// row whose editor closed does nothing (rscode#867).
+#[gpui::test]
+fn a_click_on_a_row_of_an_earlier_frame_acts_on_the_editor_it_drew(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let (_dir, workbench, cx) = workbench_with("stale-row-click", &["a.txt", "b.txt", "c.txt"], cx);
+    let press = |position, button, click_count, cx: &mut VisualTestContext| {
+        cx.simulate_event(MouseDownEvent { position, modifiers: Modifiers::none(), button, click_count, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { position, modifiers: Modifiers::none(), button, click_count });
+    };
+    let active = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().name());
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.files.action.focusOpenEditorsView", vec![], window, cx)));
+    cx.run_until_parked();
+    let second = cx.debug_bounds("open-editors-row-1").expect("b.txt's row").center();
+    // Without a notify the window keeps the frame that drew the closed editor's row.
+    workbench.update(cx, |workbench, _| workbench.editors.close(0));
+    press(second, MouseButton::Left, 2, cx);
+    assert_eq!(active(cx), "b.txt");
+    for (button, click_count) in [(MouseButton::Left, 2), (MouseButton::Middle, 1), (MouseButton::Right, 1)] {
+        workbench.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let last = cx.debug_bounds("open-editors-row-1").expect("c.txt's row").center();
+        let closed = workbench.update(cx, |workbench, _| {
+            let closed = workbench.editors.editors[1].document().path.clone();
+            workbench.editors.close(1);
+            closed
+        });
+        press(last, button, click_count, cx);
+        assert_eq!((names(&workbench, cx), active(cx)), (vec!["b.txt".to_string()], "b.txt".to_string()), "{button:?}");
+        assert!(workbench.read_with(cx, |workbench, _| workbench.context_menu.is_none()), "{button:?}");
+        workbench.update_in(cx, |workbench, window, cx| workbench.open_file(closed, true, window, cx));
+        cx.run_until_parked();
+    }
+}
+
 fn menu_titles(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
     workbench.read_with(cx, |workbench, _| {
         let menu = workbench.context_menu.as_ref().expect("a context menu shows");

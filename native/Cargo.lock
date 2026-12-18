@@ -2095,6 +2095,7 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.4",
+ "libc",
  "md-5",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
@@ -3029,7 +3030,6 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/longbridge/gpui-fast?rev=c606fa619ddeed9fb6b2635a9a3ecba31b70f99e#c606fa619ddeed9fb6b2635a9a3ecba31b70f99e"
 dependencies = [
  "accesskit",
  "accesskit_macos",

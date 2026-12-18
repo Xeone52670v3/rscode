@@ -769,6 +769,12 @@ impl Workbench {
         self.scm.input_models.values().cloned().collect()
     }
 
+    /// The text model of the input box shown, whose indentation its snippets take.
+    pub(super) fn shown_scm_input_model(&self) -> Option<&crate::editor::OpenEditor> {
+        let (scheme, path) = self.scm.shown_input.and_then(|handle| self.scm.input_models.get(&handle))?;
+        self.editors.model(scheme, path)
+    }
+
     pub(super) fn sync_scm_input_model(&mut self, handle: u64, value: &str, cx: &mut Context<Self>) {
         let Some((scheme, path)) = self.scm.input_models.get(&handle).cloned() else { return };
         self.replace_model_text(&scheme, &path, value.to_string(), true, cx);

@@ -48,7 +48,7 @@ pub fn get(key: &str) -> &'static Value {
     &PRODUCT.get().unwrap_or(&OVERLAY)[key]
 }
 
-/// The windows' X11 WM_CLASS and Wayland app id, which the .desktop file's `StartupWMClass` names (package-linux).
+/// The desktop name used by package-linux for `StartupWMClass`. app_icon.rs `window_app_id` selects the compositor-facing id.
 pub fn linux_desktop_name() -> Option<String> {
     get("linuxDesktopName").as_str().map(Into::into)
 }

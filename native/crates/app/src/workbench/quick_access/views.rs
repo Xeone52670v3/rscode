@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use gpui::{Context, Window};
 
 use super::Accept;
+use crate::workbench::keyboard::ViewWhenContext;
 use crate::filters::{fuzzy_contains, matches_fuzzy_separate};
 use crate::quick_input::{Entry, Item};
 use crate::workbench::Workbench;
@@ -99,12 +100,13 @@ impl Workbench {
         }
 
         // Every view whose `when` holds, by container.
+        let when_context = self.view_when_context();
         for (_, container, title) in self.containers_by_location() {
             if container == DEBUG_CONTAINER && self.debug_views().iter().any(|(id, _)| *id == DEBUG_WELCOME_VIEW) {
                 picks.push(command(&crate::nls::localize_in(DEBUG_WELCOME_VIEW, "Run"), &title, format!("{DEBUG_WELCOME_VIEW}.focus")));
             }
             for view in self.views_in(container) {
-                if self.view_when_holds(&view) {
+                if self.view_when_holds(&view, &when_context) {
                     picks.push(command(view.name, &title, format!("{}.focus", view.id)));
                 }
             }
@@ -132,11 +134,11 @@ impl Workbench {
     }
 
     /// The view's `when`, which `allViewDescriptors` keeps whether or not the user hid the view.
-    pub(in crate::workbench) fn view_when_holds(&self, view: &MovableView) -> bool {
+    pub(in crate::workbench) fn view_when_holds(&self, view: &MovableView, when_context: &ViewWhenContext) -> bool {
         match self.tree_views.views.iter().find(|tree_view| tree_view.id == view.id) {
-            Some(tree_view) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(&self.context_keys)),
+            Some(tree_view) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(when_context)),
             None if view.id == SCM_REPOSITORIES_VIEW => !self.scm.model.providers.is_empty(),
-            None => matches!(view.id, OPEN_EDITORS_VIEW | OUTLINE_VIEW | TIMELINE_VIEW) || self.movable_view_shown(view),
+            None => matches!(view.id, OPEN_EDITORS_VIEW | OUTLINE_VIEW | TIMELINE_VIEW) || self.movable_view_shown(view, when_context),
         }
     }
 

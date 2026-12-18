@@ -15,12 +15,17 @@ async function provideCompletionItems(document, position) {
 	}
 	const sources = new Map();
 	for (const folder of foldersUp(document.uri)) {
-		for (const [entry, type] of await vscode.workspace.fs.readDirectory(folder)) {
+		const entries = await readIfPresent(() => vscode.workspace.fs.readDirectory(folder));
+		for (const [entry, type] of entries ?? []) {
 			if (type !== vscode.FileType.File || !isEnvFile(entry)) {
 				continue;
 			}
 			const file = vscode.Uri.joinPath(folder, entry);
-			const text = new TextDecoder().decode(await vscode.workspace.fs.readFile(file));
+			const bytes = await readIfPresent(() => vscode.workspace.fs.readFile(file));
+			if (bytes === undefined) {
+				continue;
+			}
+			const text = new TextDecoder().decode(bytes);
 			for (const variable of variableNames(text)) {
 				sources.set(variable, (sources.get(variable) ?? new Set()).add(vscode.workspace.asRelativePath(file)));
 			}
@@ -33,6 +38,18 @@ async function provideCompletionItems(document, position) {
 		item.detail = [...files].join(', ');
 		return item;
 	});
+}
+
+// A file or folder can disappear between opening the document and reading its environment.
+async function readIfPresent(read) {
+	try {
+		return await read();
+	} catch (error) {
+		if (error?.code !== 'FileNotFound') {
+			throw error;
+		}
+		return undefined;
+	}
 }
 
 // The document's folder and each parent up to its workspace folder; outside a workspace, its own folder.

@@ -1758,7 +1758,27 @@ fn non_file_resource_context(resource: &Resource, language: Option<&str>, has_pr
     context.insert("isFileSystemResource".into(), json!(has_provider));
 }
 
-/// How clicks act on list rows; the defaults are Cmd for multi-selection and single clicks to open and expand.
+/// listWidget.ts `isSelectionSingleChangeEvent`: the modifier that adds a row to a list's selection, Cmd on macOS and Ctrl
+/// elsewhere, where GPUI's `platform` is the Super or Windows key. Its `onKeyDown` selects every row with A and the same
+/// modifier.
+pub(super) fn list_multi_select(modifiers: gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control }
+}
+
+/// The modifier `list_multi_select` answers to, held alone.
+pub(super) fn list_multi_select_key() -> gpui::Modifiers {
+    if cfg!(target_os = "macos") { gpui::Modifiers::command() } else { gpui::Modifiers::control() }
+}
+
+impl ListClickMode {
+    /// listService.ts `MultipleSelectionController.isSelectionSingleChangeEvent`.
+    pub(super) fn multi_select(&self, modifiers: gpui::Modifiers) -> bool {
+        if self.alt_multi_select { modifiers.alt } else { list_multi_select(modifiers) }
+    }
+}
+
+/// How clicks act on list rows; the defaults are Cmd (Ctrl off macOS) for multi-selection and single clicks to open and
+/// expand.
 pub(super) struct ListClickMode {
     pub(super) alt_multi_select: bool,
     pub(super) open_on_double_click: bool,

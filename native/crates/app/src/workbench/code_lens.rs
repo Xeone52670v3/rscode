@@ -74,10 +74,19 @@ impl Workbench {
     /// `editorHasCodeLensProvider`.
     pub(super) fn code_lens_context(&self, context: &mut crate::contextkey::KeyContext) {
         let Some(editor) = self.editors.active() else { return };
+        context.insert("editorHasCodeLensProvider".into(), json!(!self.code_lens_providers(editor).is_empty()));
+    }
+
+    /// The handles of `editor`'s providers (`LanguageFeatureRegistry.ordered`). languageSelector.ts `score`: an
+    /// extension's provider scores 0 on a model the host was not given, such as a notebook editor's placeholder with
+    /// no cell focused; asking it would fail with "Unable to retrieve document".
+    fn code_lens_providers(&self, editor: &OpenEditor) -> Vec<u64> {
+        if !self.host.is_document(editor) {
+            return Vec::new();
+        }
         let uri = editor.document().uri();
-        let language = editor.document().language_id.clone();
-        let candidate = Candidate { uri: &uri, language: &language };
-        context.insert("editorHasCodeLensProvider".into(), json!(!self.language_features.ordered(REGISTER, &candidate).is_empty()));
+        let candidate = Candidate { uri: &uri, language: &editor.document().language_id };
+        self.language_features.ordered(REGISTER, &candidate).iter().map(|registration| registration.handle).collect()
     }
 
     /// `_onModelChange`: another model drops the lenses, shows its cached ones at once and asks its providers. With
@@ -94,7 +103,7 @@ impl Workbench {
             return;
         }
         let (uri, line_count) = (editor.document().uri_string(), editor.document().lines.len());
-        let has_provider = !self.language_features.ordered(REGISTER, &Candidate { uri: &editor.document().uri(), language: &editor.document().language_id }).is_empty();
+        let has_provider = !self.code_lens_providers(editor).is_empty();
         let cached = self.code_lens_cache().iter().find(|item| item.uri == uri && item.line_count == line_count).map(|item| (item.lenses.clone(), item.serial));
         if let Some((lenses, _)) = &cached {
             self.render_code_lenses(lenses.clone());
@@ -212,10 +221,7 @@ impl Workbench {
     /// no provider is left.
     pub(super) fn code_lens_registrations_changed(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editors.active() else { return };
-        let uri = editor.document().uri();
-        let language = editor.document().language_id.clone();
-        let candidate = Candidate { uri: &uri, language: &language };
-        match self.language_features.ordered(REGISTER, &candidate).is_empty() {
+        match self.code_lens_providers(editor).is_empty() {
             true => self.dispose_code_lenses(),
             false => self.schedule_code_lenses(cx),
         }
@@ -224,6 +230,9 @@ impl Workbench {
     /// `$emitCodeLensEvent`: a provider of the model changed its lenses.
     pub(crate) fn code_lens_provider_changed(&mut self, event_handle: u64, cx: &mut Context<Self>) {
         let Some(editor) = self.editors.active() else { return };
+        if !self.host.is_document(editor) {
+            return;
+        }
         let uri = editor.document().uri();
         let language = editor.document().language_id.clone();
         let candidate = Candidate { uri: &uri, language: &language };
@@ -267,9 +276,7 @@ impl Workbench {
     fn schedule_code_lenses(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editors.active().filter(|editor| Some(editor.model_id) == self.code_lenses.model_id) else { return };
         let uri = editor.document().uri();
-        let language = editor.document().language_id.clone();
-        let candidate = Candidate { uri: &uri, language: &language };
-        let handles: Vec<u64> = self.language_features.ordered(REGISTER, &candidate).iter().map(|registration| registration.handle).collect();
+        let handles = self.code_lens_providers(editor);
         if handles.is_empty() || self.suggest_setting(editor, "editor.codeLens") == json!(false) {
             return;
         }
@@ -583,14 +590,7 @@ impl Workbench {
             return Outcome::Ready(Err(crate::commands::error_value("Illegal argument")));
         };
         let uri = editor.document().uri();
-        let language = editor.document().language_id.clone();
-        let candidate = Candidate { uri: &uri, language: &language };
-        let calls: Vec<_> = self
-            .language_features
-            .ordered(REGISTER, &candidate)
-            .iter()
-            .map(|registration| (registration.handle, self.host.call_cancellable("ExtHostLanguageFeatures", "$provideCodeLenses", vec![json!(registration.handle), uri.clone()])))
-            .collect();
+        let calls: Vec<_> = self.code_lens_providers(editor).into_iter().map(|handle| (handle, self.host.call_cancellable("ExtHostLanguageFeatures", "$provideCodeLenses", vec![json!(handle), uri.clone()]))).collect();
         let mut resolve_count = args.get(1).and_then(Value::as_u64);
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {

@@ -328,11 +328,22 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// The row's editor in its group when the event arrives: a row drawn in an earlier frame may name an editor that
+    /// closed or moved since, or a group that closed (rscode#867).
+    fn open_editors_row_index(&self, group: u32, model_id: u32) -> Option<usize> {
+        // `group_tabs` answers with the active group for a group it does not find.
+        if group != self.editors.id && self.editors.group(group).is_none() {
+            return None;
+        }
+        self.editors.group_tabs(group).0.iter().position(|editor| editor.model_id == model_id)
+    }
+
     /// `OpenEditorRenderer`: the close action (shown on hover or focus, a filled circle while the editor is dirty), or
     /// on a sticky editor the always shown unpin action, then icon, name (italic while in preview) and folder. A click
     /// opens the editor in its group, a middle click closes it, a drop moves the dragged editor before it.
     fn open_editor_row(&self, position: usize, group: u32, index: usize, list_focused: bool, focused: bool, outlined: bool, cx: &mut Context<Self>) -> AnyElement {
         let editor = &self.editors.group_tabs(group).0[index];
+        let model_id = editor.model_id;
         let name = SharedString::from(format!("open-editors-row-{position}"));
         // The list's selection and focus follow the active editor of the active group.
         let selected = group == self.editor_group_id() && self.editors.group_tabs(group).1 == Some(index);
@@ -385,6 +396,7 @@ impl Workbench {
             .when(dirty, |action| action.relative().invisible().group_hover(name.clone(), |action| action.visible()))
             .on_click(cx.listener(move |workbench, _: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
+                let Some(index) = workbench.open_editors_row_index(group, model_id) else { return };
                 workbench.activate_group(group);
                 match sticky {
                     true => drop(workbench.execute_command("workbench.action.unpinEditor", vec![json!({ "groupId": group, "editorIndex": index })], window, cx)),
@@ -406,6 +418,7 @@ impl Workbench {
             .children(badge)
             .child(self.editor_title_hover(("open-editors-hover", position), editor))
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
+                let Some(index) = workbench.open_editors_row_index(group, model_id) else { return };
                 workbench.focus_group(group, window, cx);
                 workbench.editors.activate(index);
                 if event.click_count() == 2 {
@@ -414,9 +427,13 @@ impl Workbench {
                 workbench.editors_changed(cx);
                 window.focus(&workbench.open_editors_focus.clone(), cx);
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_open_editors_context_menu(position, Row::Editor(group, index), event.position, window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                let Some(index) = workbench.open_editors_row_index(group, model_id) else { return };
+                workbench.show_open_editors_context_menu(position, Row::Editor(group, index), event.position, window, cx);
+            }))
             // `onMouseMiddleClick`: closes the editor unless `workbench.editor.preventPinnedEditorClose` keeps it.
             .on_mouse_up(MouseButton::Middle, cx.listener(move |workbench, _: &gpui::MouseUpEvent, window, cx| {
+                let Some(index) = workbench.open_editors_row_index(group, model_id) else { return };
                 workbench.activate_group(group);
                 if !workbench.prevents_mouse_close(&workbench.editors.editors[index]) {
                     drop(workbench.close_editors(vec![index], window, cx));
@@ -443,6 +460,7 @@ impl Workbench {
         let drop = self.color("list.dropBackground");
         div()
             .id(("open-editors-row", position))
+            .debug_selector(|| format!("open-editors-row-{position}"))
             .group(name.clone())
             .relative()
             .flex_none()

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use gpui::{App, AppContext, Bounds, Context, Div, DragMoveEvent, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px};
+use gpui::{App, AppContext, Bounds, Context, Div, DragMoveEvent, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px};
 use serde_json::{Value, json};
 use storage::Storage;
 
@@ -461,13 +461,6 @@ impl Workbench {
         let item = item.role(gpui::Role::Button).aria_label(title).when(bar == "activity", |item| item.child(self.activity_item_focus_indicator(id, active, cx)));
         let item = self.with_composite_menu(item, bar, id, Part::SideBar, cx).on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()));
         self.with_composite_drop(item, bar, id, Part::SideBar, cx).group(super::ACTIVITY_ITEM_GROUP)
-    }
-
-    /// shortcut: the drag image draws the codicon, not a product icon theme's glyph; take `styled_icon`'s lookup when a
-    /// product icon theme's drag matters.
-    pub(super) fn codicon_svg(&self, name: &str) -> SharedString {
-        let codicon = crate::codicons::icon_ids(name).last().copied().expect("icon_ids starts with the id");
-        crate::codicons::svg_path(&self.app_root, crate::symbol_icons::svg_name(codicon)).to_string_lossy().into_owned().into()
     }
 
     /// compositeBarActions.ts `onDrop` on an item: the composite goes to the side where the insert line shows.

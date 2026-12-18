@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub(crate) const SCRIPTS_DIR: &str = "src/vs/workbench/contrib/terminal/common/scripts";
+
 /// What to change in the launch, as `IShellIntegrationConfigInjection`.
 #[derive(Debug, PartialEq)]
 pub struct Injection {

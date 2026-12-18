@@ -43,9 +43,6 @@ struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
     fast_frame_request: Arc<crate::fast::frame_schedule::FrameRequest>,
-    /// Whether the window was presentable at the last vsync. Only the vsync
-    /// thread uses it.
-    presentable: AtomicBool,
 }
 
 impl TrackedWindow {
@@ -504,8 +501,12 @@ impl WindowsPlatform {
                         break;
                     };
                     for hwnd in all_windows.read().iter() {
-                        let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+                        #[cfg(test)]
+                        crate::fast::native_tests::before_frame_request(hwnd.as_raw());
+                        let pass = hwnd
+                            .fast_frame_request
+                            .poll(|| is_window_presentable(hwnd.as_raw()));
+                        if pass.changed {
                             unsafe {
                                 PostMessageW(
                                     Some(hwnd.as_raw()),
@@ -516,7 +517,7 @@ impl WindowsPlatform {
                             }
                             .log_err();
                         }
-                        if !presentable {
+                        if !pass.presentable {
                             // A hidden, minimized or cloaked window gets no
                             // frames until it can be seen, as `WindowVisibility::Hidden`
                             // promises, so don't latch a signal or invalidate it.
@@ -524,10 +525,7 @@ impl WindowsPlatform {
                             hwnd.frame_signal.take();
                             continue;
                         }
-                        if !crate::fast::frame_schedule::take_request(
-                            hwnd.as_raw(),
-                            &hwnd.fast_frame_request,
-                        ) {
+                        if !pass.redraw || !crate::fast::frame_schedule::can_redraw(hwnd.as_raw()) {
                             continue;
                         }
                         if let Some(signal_at) = signal_at {
@@ -798,9 +796,8 @@ impl Platform for WindowsPlatform {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
             fast_frame_request: Arc::clone(&window.state.fast_frame_request),
-            presentable: AtomicBool::new(false),
         });
-        crate::fast::frame_schedule::FrameRequest::start(&window.state.fast_frame_request);
+        window.state.fast_frame_request.wake_for_frame();
 
         Ok(Box::new(window))
     }

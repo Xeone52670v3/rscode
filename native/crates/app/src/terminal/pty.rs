@@ -1,5 +1,5 @@
 //! node-pty's unix `spawn` (pty.cc `PtyFork`): the shell runs in a new session whose controlling terminal is a fresh
-//! PTY; its output is read on a thread and its exit is waited for on another.
+//! PTY; independent workers read output, write input and wait for exit.
 
 #[cfg(unix)]
 use std::collections::HashMap;
@@ -17,9 +17,13 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use futures::channel::mpsc::UnboundedSender;
+#[cfg(unix)]
+use crate::terminal::flow_control::FlowControl;
 
 #[cfg(windows)]
 mod conpty;
@@ -35,12 +39,14 @@ pub enum PtyEvent {
 #[cfg(unix)]
 pub struct Pty {
     master: File,
+    signalable: Arc<Mutex<bool>>,
+    pub(super) flow: Arc<FlowControl>,
     pub pid: i32,
 }
 
 #[cfg(unix)]
 impl Pty {
-    pub fn spawn(executable: &Path, args: &[String], cwd: &Path, env: &HashMap<String, String>, cols: u16, rows: u16, _conpty_inherit_cursor: bool, events: UnboundedSender<PtyEvent>) -> io::Result<Pty> {
+    pub fn spawn(executable: &Path, args: &[String], cwd: &Path, env: &HashMap<String, String>, cols: u16, rows: u16, _conpty_inherit_cursor: bool, events: UnboundedSender<PtyEvent>, flow_control: Arc<FlowControl>) -> io::Result<Pty> {
         let (master, slave) = open_pty(cols, rows)?;
         let master_fd = master.as_raw_fd();
         let mut command = Command::new(executable);
@@ -61,39 +67,66 @@ impl Pty {
                 Ok(())
             });
         }
-        let child = command.spawn()?;
-        let pid = child.id() as i32;
+        let stop = flow_control.cancellation_pipe()?;
         let master = File::from(master);
         let mut reader = master.try_clone()?;
         let data_events = events.clone();
-        let (read_done, read_finished) = std::sync::mpsc::channel::<()>();
-        std::thread::Builder::new().name("pty-read".into()).spawn(move || {
-            let _read_done = read_done;
-            let mut buffer = vec![0; 64 * 1024];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if data_events.unbounded_send(PtyEvent::Data(buffer[..read].to_vec())).is_err() {
-                            break;
-                        }
-                    }
+        let wait_flow = flow_control.clone();
+        let signalable = Arc::new(Mutex::new(true));
+        let mut pty = Pty { master, pid: 0, signalable: signalable.clone(), flow: flow_control.clone() };
+        let mut writer = pty.master.try_clone()?;
+        let write_stop = stop.try_clone()?;
+        flow_control.start_writer(move |mut bytes| {
+            while !bytes.is_empty() {
+                match writer.write(bytes) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait_ready(&writer, &write_stop, libc::POLLOUT)?,
+                    Err(error) => return Err(error),
                 }
             }
+            Ok(())
         })?;
+        std::thread::Builder::new().name("pty-read".into()).spawn(move || {
+            let mut buffer = vec![0; 64 * 1024];
+            while wait_ready(&reader, &stop, libc::POLLIN).is_ok() {
+                match reader.read(&mut buffer) {
+                    Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(read) if !flow_control.send(&data_events, &buffer[..read]) => break,
+                    Ok(_) => {}
+                }
+            }
+            flow_control.close();
+        })?;
+        // Start every worker before launching the child. On failure the PTY closes the
+        // cancellation pipe and dropping the sender releases the waiter with no child to reap.
+        let (started, launch) = std::sync::mpsc::channel::<std::process::Child>();
         std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
-            let mut child = child;
+            let Ok(mut child) = launch.recv() else { return };
+            let pid = child.id() as i32;
+            // Keep the pid reserved until every in-flight kill has finished. Never hold the lock
+            // during a blocking wait, since kill may be what makes the child exit.
+            let mut info = std::mem::MaybeUninit::uninit();
+            loop {
+                // SAFETY: pid names our unreaped child and info is writable for one siginfo_t.
+                let result = unsafe { libc::waitid(libc::P_PID, pid as _, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+                if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+            *signalable.lock().unwrap() = false;
             let code = child.wait().ok().and_then(|status| status.code());
-            // unixTerminal.ts emits exit once the pty socket closes, or after DESTROY_SOCKET_TIMEOUT_MS (200 ms).
-            let _ = read_finished.recv_timeout(std::time::Duration::from_millis(200));
+            // unixTerminal.ts DESTROY_SOCKET_TIMEOUT_MS. Closing the pipe releases an idle poll.
+            wait_flow.drain(std::time::Duration::from_millis(200));
             let _ = events.unbounded_send(PtyEvent::Exit(code));
         })?;
-        Ok(Pty { master, pid })
-    }
-
-    pub fn write(&mut self, data: &[u8]) {
-        // A write after the shell exited fails with EIO; node-pty drops it the same way.
-        let _ = self.master.write_all(data);
+        let child = command.spawn()?;
+        pty.pid = child.id() as i32;
+        // The waiter only receives once and cannot exit before this send.
+        started.send(child).unwrap();
+        Ok(pty)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -104,8 +137,11 @@ impl Pty {
 
     /// node-pty `kill(signal)`, SIGHUP by default.
     pub fn kill(&self, signal: i32) {
-        // SAFETY: kill takes a pid and a signal number; no pointers pass.
-        unsafe { libc::kill(self.pid, signal) };
+        let signalable = self.signalable.lock().unwrap();
+        if *signalable && self.pid > 0 {
+            // SAFETY: the positive pid cannot be reaped while this guard is held.
+            unsafe { libc::kill(self.pid, signal) };
+        }
     }
 
     /// childProcessMonitor.ts `hasChildProcesses` (`ignoreProcessNames` is empty): the shell has a child process,
@@ -133,8 +169,7 @@ impl Pty {
             return None;
         }
         let cmdline = std::fs::read(format!("/proc/{group}/cmdline")).ok()?;
-        let name = cmdline.split(|byte| *byte == 0).next()?;
-        Some(String::from_utf8_lossy(name).into_owned())
+        foreground_process_name(&cmdline)
     }
 
     /// node-pty `process` (pty.cc `pty_getproc`): the name of the terminal's foreground process group leader.
@@ -181,10 +216,37 @@ impl Pty {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn foreground_process_name(cmdline: &[u8]) -> Option<String> {
+    // node-pty pty.cc `pty_getproc` returns NULL for both EOF and a leading NUL.
+    let name = cmdline.split(|byte| *byte == 0).next().filter(|name| !name.is_empty())?;
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
 #[cfg(unix)]
 impl Drop for Pty {
     fn drop(&mut self) {
+        self.flow.close();
         self.kill(libc::SIGHUP);
+    }
+}
+
+/// An inherited slave can keep either direction blocked after the shell exits.
+#[cfg(unix)]
+fn wait_ready(master: &File, stop: &io::PipeReader, interest: libc::c_short) -> io::Result<()> {
+    let mut fds = [
+        libc::pollfd { fd: master.as_raw_fd(), events: interest, revents: 0 },
+        libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        // SAFETY: both descriptors stay open for the call and fds has two writable entries.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            return if fds[1].revents == 0 { Ok(()) } else { Err(io::ErrorKind::BrokenPipe.into()) };
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -210,6 +272,14 @@ fn open_pty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
         // SAFETY: both fds are open; F_SETFD takes an integer.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // Clones share file status flags. Neither worker may get stuck after a readiness race.
+    // SAFETY: master is open and both fcntl operations use integer flags.
+    unsafe {
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        if flags == -1 || libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == -1 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok((master, slave))
 }
@@ -259,6 +329,16 @@ fn args_to_command_line(file: &str, args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::args_to_command_line;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_argv_zero_is_not_a_new_process_title() {
+        use super::foreground_process_name;
+
+        assert_eq!(foreground_process_name(b""), None);
+        assert_eq!(foreground_process_name(b"\0-c\0true\0"), None);
+        assert_eq!(foreground_process_name(b"/bin/sh\0-c\0true\0").as_deref(), Some("/bin/sh"));
+    }
 
     fn line(file: &str, args: &[&str]) -> String {
         args_to_command_line(file, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())

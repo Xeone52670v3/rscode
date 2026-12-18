@@ -165,6 +165,28 @@ fn apply_cell_edits(workbench: &gpui::Entity<Workbench>, cell_edits: serde_json:
     });
 }
 
+/// mainThreadNotebookDocuments.ts sends metadata only for ChangeDocumentMetadata.
+#[gpui::test]
+fn notebook_change_events_distinguish_unchanged_and_updated_metadata(cx: &mut TestAppContext) {
+    use exthost::rpc::Arg;
+
+    let (workbench, cx, receiver) = workbench_with_cells(json!([{ "cellKind": 2, "language": "python", "source": "x", "outputs": [] }]), cx);
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+    cx.run_until_parked();
+
+    run(&workbench, "type", cx);
+    run(&workbench, "notebook.cell.insertCodeCellBelow", cx);
+    apply_cell_edits(&workbench, json!([{ "editType": 5, "metadata": { "custom": true } }]), cx);
+    apply_cell_edits(&workbench, json!([{ "editType": 5, "metadata": {} }]), cx);
+
+    let metadata: Vec<_> = receiver
+        .try_iter()
+        .filter(|message| message.proxy == "ExtHostNotebookDocuments" && message.method == "$acceptModelChanged")
+        .map(|message| Arg::from_value(message.args[3].clone()))
+        .collect();
+    assert_eq!(metadata, [Arg::Undefined, Arg::Undefined, Arg::Json(json!({ "custom": true })), Arg::Json(json!({}))]);
+}
+
 fn markup_workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
     let cells = json!([
         { "cellKind": 1, "language": "markdown", "source": "# header 1", "outputs": [], "metadata": {} },

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use ghostty_vt::{Cell, Color, ColorOverrides, Column, CursorShape, Flags, Line, Point, Side};
-use gpui::{BoxShadow, Corners, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Rgba, SharedString, StrikethroughStyle, TextRun, UnderlineStyle, Window, fill, font, outline, point, px, size};
+use gpui::{BoxShadow, Bounds, ContentMask, Corners, Font, FontFallbacks, FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Rgba, SharedString, StrikethroughStyle, TextRun, UnderlineStyle, Window, fill, font, outline, point, px, size};
 
 use crate::editor::Scrollbar;
 use crate::terminal::TerminalInstance;
@@ -23,6 +23,7 @@ pub const PADDING_BLOCK: f32 = 8.;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellMetrics {
     pub family: SharedString,
+    pub fallbacks: Option<FontFallbacks>,
     pub font_size: f32,
     pub bold_weight: FontWeight,
     pub normal_weight: FontWeight,
@@ -38,9 +39,9 @@ pub struct CellMetrics {
 }
 
 impl CellMetrics {
-    pub fn measure(window: &Window, family: SharedString, font_size: f32, line_height: f32, letter_spacing: f32, normal_weight: FontWeight, bold_weight: FontWeight) -> Self {
+    pub fn measure(window: &Window, family: SharedString, fallbacks: Option<FontFallbacks>, font_size: f32, line_height: f32, letter_spacing: f32, normal_weight: FontWeight, bold_weight: FontWeight) -> Self {
         let text_system = window.text_system();
-        let font_id = text_system.resolve_font(&font(family.clone()));
+        let font_id = text_system.resolve_font(&Font { fallbacks: fallbacks.clone(), ..font(family.clone()) });
         let char_width = f32::from(text_system.advance(font_id, px(font_size), 'W').map(|advance| advance.width).unwrap_or(px(font_size * 0.6)));
         let ascent = f32::from(text_system.ascent(font_id, px(font_size)));
         let descent = f32::from(text_system.descent(font_id, px(font_size))).abs();
@@ -52,6 +53,7 @@ impl CellMetrics {
         let device_cell_width = device_char_width + letter_spacing.round();
         CellMetrics {
             family,
+            fallbacks,
             font_size,
             bold_weight,
             normal_weight,
@@ -81,6 +83,7 @@ impl CellMetrics {
         Font {
             weight: if bold { self.bold_weight } else { self.normal_weight },
             style: if italic { FontStyle::Italic } else { FontStyle::Normal },
+            fallbacks: self.fallbacks.clone(),
             ..font(self.family.clone())
         }
     }
@@ -99,6 +102,7 @@ pub struct Look<'a> {
     pub cursor_inactive_style: &'a str,
     pub cursor_width: f32,
     pub minimum_contrast_ratio: f64,
+    pub custom_glyphs: bool,
     pub draw_bold_text_in_bright_colors: bool,
     pub scrollbar_width: f32,
     /// A fixed width xterm's horizontal scrollbar shows while the pointer is over the terminal.
@@ -161,7 +165,7 @@ pub fn paint(bounds: Bounds<Pixels>, instance: &TerminalInstance, look: &Look, w
     let cursor_shape = term.cursor_style().shape;
     let selection = term.selection_range();
     let cursor_row = cursor_point.line.0 + offset;
-    let cursor_shown = look.cursor_initialized && cursor_shape != CursorShape::Hidden && !(look.focused && look.cursor_blink_off);
+    let cursor_shown = look.cursor_initialized && cursor_shape != CursorShape::Hidden && !(look.focused && look.cursor_blink_off) && instance.preedit().is_none();
     let block_cursor = look.focused && cursor_shown && cursor_shape == CursorShape::Block;
     let mut contrast_cache: HashMap<([u32; 4], [u32; 4]), Option<Rgba>> = HashMap::new();
     let mut rows_text: Vec<RowText> = (0..rows).map(|_| RowText::default()).collect();
@@ -203,7 +207,7 @@ pub fn paint(bounds: Bounds<Pixels>, instance: &TerminalInstance, look: &Look, w
         if is_block {
             bg = Some(colors.cursor);
             fg = colors.cursor_accent;
-        } else if look.minimum_contrast_ratio > 1. {
+        } else if look.minimum_contrast_ratio > 1. && !skip_contrast_ratio(content.c) {
             let background = bg.unwrap_or(colors.background);
             let key = (key(background), key(fg));
             let adjusted = *contrast_cache.entry(key).or_insert_with(|| ensure_contrast_ratio(background, Rgba { a: 1., ..fg }, look.minimum_contrast_ratio));
@@ -222,7 +226,7 @@ pub fn paint(bounds: Bounds<Pixels>, instance: &TerminalInstance, look: &Look, w
             let selection = if look.focused { colors.selection } else { colors.inactive_selection };
             window.paint_quad(fill(cell_bounds, selection));
         }
-        push_cell_text(content, column, fg, cell_bounds, &mut rows_text[row], &resolve, metrics, window);
+        push_cell_text(content, column, fg, cell_bounds, &mut rows_text[row], &resolve, look, window);
     }
 
     let baseline = |row: usize| {
@@ -261,6 +265,51 @@ pub fn paint(bounds: Bounds<Pixels>, instance: &TerminalInstance, look: &Look, w
         let canvas = Bounds::new(point(bounds.right() - px(look.scrollbar_width), origin.y), size(px(look.scrollbar_width), px(rows as f32 * metrics.cell_height)));
         paint_overview_ruler(canvas, history + rows, ruler, window);
     }
+}
+
+/// xterm.css `.composition-view` (VS Code's media/xterm.css copy overrides nothing) as CompositionHelper.ts
+/// `updateCompositionElements` places it: #FFF on #000 at the cursor cell, one cell high with the text centered in that
+/// line height, in the terminal's font family and size, and no wider than the space from the cursor to the grid's
+/// right edge (`maxWidth`). `direction: rtl` with `overflow: hidden` keeps the end of a longer composition in view.
+pub fn paint_composition(bounds: Bounds<Pixels>, instance: &TerminalInstance, text: &str, look: &Look, window: &mut Window) {
+    let term = &instance.term;
+    let cursor = term.cursor().point;
+    let row = cursor.line.0 + term.display_offset() as i32;
+    if text.is_empty() || !(0..term.screen_lines() as i32).contains(&row) {
+        return;
+    }
+    let metrics = look.metrics;
+    let columns = term.columns();
+    let column = cursor.column.0.min(columns.saturating_sub(1));
+    let origin = grid_origin(bounds, instance) + point(px(column as f32 * metrics.cell_width), px(row as f32 * metrics.cell_height));
+    let font_size = px(metrics.font_size);
+    let runs = [TextRun { len: text.len(), font: metrics.font(false, false), color: Hsla::default(), background_color: None, underline: None, strikethrough: None }];
+    let shaped = window.text_system().layout_line(text, font_size, &runs, None);
+    let (width, hidden) = composition_extent(shaped.width, px((columns - column) as f32 * metrics.cell_width));
+    let area = Bounds::new(origin, size(width, px(metrics.cell_height)));
+    window.paint_quad(fill(area, gpui::black()));
+    let left = origin.x - hidden;
+    let (ascent, descent) = (f32::from(shaped.ascent), f32::from(shaped.descent).abs());
+    let baseline = f32::from(origin.y) + (metrics.cell_height - ascent - descent) / 2. + ascent;
+    let baseline = px((baseline * metrics.scale).round() / metrics.scale);
+    window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+        for run in &shaped.runs {
+            for glyph in &run.glyphs {
+                let at = point(left + glyph.position.x, baseline);
+                let result = if glyph.is_emoji { window.paint_emoji(at, run.font_id, glyph.id, font_size) } else { window.paint_glyph(at, run.font_id, glyph.id, font_size, gpui::white()) };
+                if let Err(error) = result {
+                    eprintln!("[terminal] painting the composition: {error}");
+                }
+            }
+        }
+    });
+}
+
+/// The composition view's width for text `text_width` wide under `maxWidth`, and how much of the text's start
+/// `direction: rtl` with `overflow: hidden` pushes out of it on the left.
+pub fn composition_extent(text_width: Pixels, max_width: Pixels) -> (Pixels, Pixels) {
+    let width = text_width.min(max_width);
+    (width, text_width - width)
 }
 
 /// terminalStickyScroll.css `.terminal-sticky-scroll`: its colors, the hover one while the pointer is over it.
@@ -323,7 +372,7 @@ pub fn paint_sticky_scroll(bounds: Bounds<Pixels>, instance: &TerminalInstance, 
             if cell.flags.contains(Flags::DIM) {
                 fg.a *= 0.5;
             }
-            if look.minimum_contrast_ratio > 1. {
+            if look.minimum_contrast_ratio > 1. && !skip_contrast_ratio(cell.c) {
                 let cell_background = bg.unwrap_or(background);
                 let adjusted = *contrast_cache.entry((key(cell_background), key(fg))).or_insert_with(|| ensure_contrast_ratio(cell_background, Rgba { a: 1., ..fg }, look.minimum_contrast_ratio));
                 if let Some(adjusted) = adjusted {
@@ -338,7 +387,7 @@ pub fn paint_sticky_scroll(bounds: Bounds<Pixels>, instance: &TerminalInstance, 
             if cell.c != ' ' && cell.c != '\0' {
                 last_column = Some(column);
             }
-            push_cell_text(cell, column, fg, cell_bounds, &mut text, &resolve, metrics, window);
+            push_cell_text(cell, column, fg, cell_bounds, &mut text, &resolve, look, window);
         }
         if sticky.truncated && row + 1 == sticky.count {
             let column = last_column.map_or(0, |column| column + 2);
@@ -353,18 +402,21 @@ pub fn paint_sticky_scroll(bounds: Bounds<Pixels>, instance: &TerminalInstance, 
     }
 }
 
-/// The cell's text joins its row's, shaped and painted later; underline and strikethrough paint now.
-fn push_cell_text(cell: &Cell, column: usize, fg: Rgba, cell_bounds: Bounds<Pixels>, line: &mut RowText, resolve: &dyn Fn(Color, bool) -> Rgba, metrics: &CellMetrics, window: &mut Window) {
+/// The cell's text joins its row's, shaped and painted later; Powerline custom glyphs, underline and strikethrough paint now.
+fn push_cell_text(cell: &Cell, column: usize, fg: Rgba, cell_bounds: Bounds<Pixels>, line: &mut RowText, resolve: &dyn Fn(Color, bool) -> Rgba, look: &Look, window: &mut Window) {
+    let metrics = look.metrics;
     let flags = cell.flags;
     if cell.c == ' ' || cell.c == '\0' || flags.contains(Flags::HIDDEN) {
         return;
     }
-    let start = line.text.len();
-    line.text.push(cell.c);
-    for &zero_width in cell.zerowidth().into_iter().flatten() {
-        line.text.push(zero_width);
+    if !(custom_powerline(cell, look.custom_glyphs) && paint_powerline_glyph(cell.c, cell_bounds, fg, window)) {
+        let start = line.text.len();
+        line.text.push(cell.c);
+        for &zero_width in cell.zerowidth().into_iter().flatten() {
+            line.text.push(zero_width);
+        }
+        line.cells.push(CellText { start, column, fg, bold: flags.contains(Flags::BOLD), italic: flags.contains(Flags::ITALIC) });
     }
-    line.cells.push(CellText { start, column, fg, bold: flags.contains(Flags::BOLD), italic: flags.contains(Flags::ITALIC) });
     let decoration_width = cell_bounds.size.width;
     if flags.intersects(Flags::ALL_UNDERLINES) {
         let underline_color = cell.underline_color().map_or(fg, |color| resolve(color, false));
@@ -374,6 +426,106 @@ fn push_cell_text(cell: &Cell, column: usize, fg: Rgba, cell_bounds: Bounds<Pixe
     if flags.contains(Flags::STRIKEOUT) {
         let style = StrikethroughStyle { thickness: px(1.), color: Some(Hsla::from(fg)) };
         window.paint_strikethrough(point(cell_bounds.origin.x, cell_bounds.origin.y + px((metrics.cell_height / 2.).round())), decoration_width, &style);
+    }
+}
+
+/// xterm.js `TextureAtlas.ts` / `RendererUtils.ts` `treatGlyphAsBackgroundColor`: Powerline separators and box-drawing/block
+/// characters keep their exact colors under `minimumContrastRatio` so segment transitions match adjacent backgrounds.
+fn skip_contrast_ratio(ch: char) -> bool {
+    matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0A4}'..='\u{E0D6}')
+}
+
+/// Only a single separator can replace a text run. Keep combining marks with their base.
+fn custom_powerline(cell: &Cell, enabled: bool) -> bool {
+    enabled && matches!(cell.c, '\u{E0B0}'..='\u{E0BF}' | '\u{E0C4}'..='\u{E0C7}' | '\u{E0D2}' | '\u{E0D4}') && cell.zerowidth.is_empty()
+}
+
+/// xterm.js `CustomGlyphDefinitions.ts` (`terminal.integrated.customGlyphs`): draws Powerline geometric separators
+/// cleanly across the full cell height so prompts (Oh My Posh, Starship, Powerlevel10k) have no font-scaling gaps.
+fn paint_powerline_glyph(ch: char, bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) -> bool {
+    let (l, t, r, b) = (bounds.left(), bounds.top(), bounds.right(), bounds.bottom());
+    let (w, h) = (bounds.size.width, bounds.size.height);
+    let my = t + h * 0.5;
+    let stroke_w = px((f32::from(w) / 10.).max(1.));
+    // GPUI's fast::path_cache shares outlines and binned tiles across frames and whole-pixel moves.
+    let lines = |points: &[gpui::Point<Pixels>], filled: bool| {
+        let mut path = if filled { PathBuilder::fill() } else { PathBuilder::stroke(stroke_w) };
+        path.move_to(points[0]);
+        for &p in &points[1..] {
+            path.line_to(p);
+        }
+        if filled {
+            path.close();
+        }
+        path.build()
+    };
+    let polygon = |points: &[_]| lines(points, true);
+    let polyline = |points: &[_]| lines(points, false);
+    let half_circle = |start: Pixels, width: Pixels, filled: bool| {
+        let mut path = if filled { PathBuilder::fill() } else { PathBuilder::stroke(stroke_w) };
+        let (edge, peak, ctrl, tangent, dy) = if filled { (0., 1., 0.552, 1., 0.276) } else { (0.2, 0.78, 0.422, 0.8, 0.326) };
+        let x = |ratio: f32| start + width * ratio;
+        path.move_to(point(x(edge), t));
+        path.cubic_bezier_to(point(x(peak), my), point(x(ctrl), t), point(x(tangent), my - h * dy));
+        path.cubic_bezier_to(point(x(edge), b), point(x(tangent), my + h * dy), point(x(ctrl), b));
+        if filled {
+            path.close();
+        }
+        path.build()
+    };
+    let path = match ch {
+        '\u{E0B0}' => polygon(&[point(l, t), point(r, my), point(l, b)]),
+        '\u{E0B1}' => polyline(&[point(l, t), point(r, my), point(l, b)]),
+        '\u{E0B2}' => polygon(&[point(r, t), point(l, my), point(r, b)]),
+        '\u{E0B3}' => polyline(&[point(r, t), point(l, my), point(r, b)]),
+        '\u{E0B4}' => half_circle(l, w, true),
+        '\u{E0B5}' => half_circle(l, w, false),
+        '\u{E0B6}' => half_circle(r, -w, true),
+        '\u{E0B7}' => half_circle(r, -w, false),
+        '\u{E0B8}' => polygon(&[point(l, t), point(r, b), point(l, b)]),
+        '\u{E0B9}' | '\u{E0BF}' => polyline(&[point(l, t), point(r, b)]),
+        '\u{E0BA}' => polygon(&[point(r, t), point(r, b), point(l, b)]),
+        '\u{E0BB}' | '\u{E0BD}' => polyline(&[point(r, t), point(l, b)]),
+        '\u{E0BC}' => polygon(&[point(l, t), point(r, t), point(l, b)]),
+        '\u{E0BE}' => polygon(&[point(l, t), point(r, t), point(r, b)]),
+        '\u{E0C4}' | '\u{E0C5}' => {
+            let rows: &[&[usize]] = &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 3, 4, 6, 7], &[0, 2, 4, 6], &[1, 5]];
+            paint_pixel_grid(bounds, 4, 8, rows, ch == '\u{E0C5}', color, window);
+            return true;
+        }
+        '\u{E0C6}' | '\u{E0C7}' => {
+            let rows: &[&[usize]] = &[&[0, 1, 2, 3, 4, 5], &[0, 2, 4], &[1, 3, 5]];
+            paint_pixel_grid(bounds, 3, 6, rows, ch == '\u{E0C7}', color, window);
+            return true;
+        }
+        '\u{E0D2}' | '\u{E0D4}' => {
+            let x = |ratio: f32| if ch == '\u{E0D2}' { l + w * ratio } else { r - w * ratio };
+            let mut path = PathBuilder::fill();
+            let top = t + h * 0.4552;
+            let bottom = t + h * 0.5448;
+            path.add_polygon(&[point(x(0.9764), t), point(x(0.3179), top), point(x(0.), top), point(x(0.), t)], true);
+            path.add_polygon(&[point(x(1.), b), point(x(0.), b), point(x(0.), bottom), point(x(0.3091), bottom)], true);
+            path.build()
+        }
+        _ => return false,
+    };
+    let Ok(path) = path else { return false };
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| window.paint_path(path, color));
+    true
+}
+
+fn paint_pixel_grid(bounds: Bounds<Pixels>, cols: usize, rows: usize, filled_rows_per_col: &[&[usize]], mirrored: bool, color: Rgba, window: &mut Window) {
+    let (l, t, w, h) = (f32::from(bounds.left()), f32::from(bounds.top()), f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let (cw, ch) = (w / cols as f32, h / rows as f32);
+    for (col_idx, filled) in filled_rows_per_col.iter().enumerate() {
+        let col = if mirrored { cols - 1 - col_idx } else { col_idx };
+        let x0 = l + col as f32 * cw;
+        let x1 = l + (col + 1) as f32 * cw;
+        for &row in *filled {
+            let y0 = t + row as f32 * ch;
+            let y1 = t + (row + 1) as f32 * ch;
+            window.paint_quad(fill(Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0))), color));
+        }
     }
 }
 
@@ -476,25 +628,42 @@ struct CellText {
     italic: bool,
 }
 
+fn row_runs(line: &RowText, metrics: &CellMetrics, runs: &mut Vec<TextRun>) {
+    runs.clear();
+    // xterm.js GlyphRenderer.ts asks the atlas for each cell independently. On Linux,
+    // CosmicTextSystem's pick_covering_slot prefers the last fallback over earlier faces
+    // until the primary covers a character again. Restart at distinct adjacent non-ASCII
+    // cells, keeping each cell's combining marks and ZWJ sequence together.
+    let reset_fallback = cfg!(target_os = "linux") && line.text.len() != line.cells.len() && metrics.fallbacks.is_some();
+    let bytes = line.text.as_bytes();
+    let mut run_style = None;
+    for (index, cell) in line.cells.iter().enumerate() {
+        let end = line.cells.get(index + 1).map_or(line.text.len(), |next| next.start);
+        let style = (cell.bold, cell.italic);
+        let restart = reset_fallback && index > 0 && !bytes[cell.start].is_ascii() && {
+            let previous = line.cells[index - 1].start;
+            !bytes[previous].is_ascii() && bytes[previous..cell.start] != bytes[cell.start..end]
+        };
+        match runs.last_mut() {
+            Some(run) if run_style == Some(style) && !restart => run.len += end - cell.start,
+            _ => {
+                // WindowTextSystem::font_runs merges identical fonts and decorations. Alternate
+                // layout colors to retain the boundary. paint_row_text uses the cell's actual fg.
+                let color = if reset_fallback && runs.len() % 2 == 1 { Hsla::black() } else { Hsla::default() };
+                runs.push(TextRun { len: end - cell.start, font: metrics.font(cell.bold, cell.italic), color, background_color: None, underline: None, strikethrough: None });
+                run_style = Some(style);
+            }
+        }
+    }
+}
+
 /// Shapes a row's text in one pass and paints each glyph at its cell, as xterm draws every cell on the grid
 /// whatever the font's advance.
 fn paint_row_text(line: RowText, left: Pixels, baseline: Pixels, metrics: &CellMetrics, runs: &mut Vec<TextRun>, window: &mut Window) {
     if line.cells.is_empty() {
         return;
     }
-    runs.clear();
-    let mut run_style = None;
-    for (index, cell) in line.cells.iter().enumerate() {
-        let end = line.cells.get(index + 1).map_or(line.text.len(), |next| next.start);
-        let style = (cell.bold, cell.italic);
-        match runs.last_mut() {
-            Some(run) if run_style == Some(style) => run.len += end - cell.start,
-            _ => {
-                runs.push(TextRun { len: end - cell.start, font: metrics.font(cell.bold, cell.italic), color: Hsla::default(), background_color: None, underline: None, strikethrough: None });
-                run_style = Some(style);
-            }
-        }
-    }
+    row_runs(&line, metrics, runs);
     let font_size = px(metrics.font_size);
     // We paint decorations ourselves. layout_line also avoids converting a cached row into a SharedString.
     let shaped = window.text_system().layout_line(line.text, font_size, runs, None);
@@ -542,4 +711,107 @@ pub fn cell_at(bounds: Bounds<Pixels>, position: gpui::Point<Pixels>, instance: 
     let side = if x - column as f32 * metrics.cell_width < metrics.cell_width / 2. { Side::Left } else { Side::Right };
     let row = (y / metrics.cell_height).floor() as i32;
     (row, column, side)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{custom_powerline, skip_contrast_ratio};
+    use ghostty_vt::Cell;
+
+    #[gpui::test]
+    fn styled_cells_keep_the_measured_fallback_chain(cx: &mut gpui::TestAppContext) {
+        use gpui::{FontFallbacks, FontWeight};
+        let fallbacks = FontFallbacks::from_fonts(vec!["Symbols Nerd Font Mono".into(), "MesloLGS NF".into()]);
+        cx.add_empty_window().update(|window, _| {
+            let metrics = super::CellMetrics::measure(window, "Menlo".into(), Some(fallbacks.clone()), 12., 1., 0., FontWeight::NORMAL, FontWeight::BOLD);
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(metrics.font(bold, italic).fallbacks.as_ref(), Some(&fallbacks));
+            }
+        });
+    }
+
+    fn row(cells: &[&str]) -> super::RowText {
+        let mut line = super::RowText::default();
+        for (column, text) in cells.iter().enumerate() {
+            line.cells.push(super::CellText { start: line.text.len(), column, fg: Default::default(), bold: false, italic: false });
+            line.text.push_str(text);
+        }
+        line
+    }
+
+    #[gpui::test]
+    fn fallback_boundaries_keep_ascii_and_whole_cells_together(cx: &mut gpui::TestAppContext) {
+        use gpui::{FontFallbacks, FontWeight};
+        let fallbacks = FontFallbacks::from_fonts(vec!["Symbols Nerd Font Mono".into(), "MesloLGS NF".into()]);
+        let mut metrics = cx.add_empty_window().update(|window, _| {
+            super::CellMetrics::measure(window, "Menlo".into(), Some(fallbacks), 12., 1., 0., FontWeight::NORMAL, FontWeight::BOLD)
+        });
+        let mut runs = Vec::new();
+        super::row_runs(&row(&["a", "b", "c"]), &metrics, &mut runs);
+        assert_eq!(runs.len(), 1);
+        let mut line = row(&["a", "👩‍💻", "⟳", "⟳", "é\u{301}", "b"]);
+        line.cells.last_mut().unwrap().bold = true;
+        super::row_runs(&line, &metrics, &mut runs);
+        let lengths: Vec<_> = runs.iter().map(|run| run.len).collect();
+        if cfg!(target_os = "linux") {
+            assert_eq!(lengths, ["a👩‍💻".len(), "⟳⟳".len(), "é\u{301}".len(), 1]);
+        } else {
+            assert_eq!(lengths, [line.text.len() - 1, 1]);
+        }
+        assert_eq!(runs.last().unwrap().font.weight, FontWeight::BOLD);
+        metrics.fallbacks = None;
+        super::row_runs(&line, &metrics, &mut runs);
+        assert_eq!(runs.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn adjacent_cells_choose_the_same_fallback_as_in_isolation(cx: &mut gpui::TestAppContext) {
+        use gpui::{FontFallbacks, FontWeight, TextSystem, WindowTextSystem, px};
+
+        let platform = gpui_platform::current_text_system();
+        let families = platform.all_font_names();
+        if !["DejaVu Sans Mono", "DejaVu Serif", "DejaVu Sans"].iter().all(|name| families.iter().any(|family| family == name)) {
+            return;
+        }
+        let text = WindowTextSystem::new(std::sync::Arc::new(TextSystem::new(platform)));
+        let fallbacks = FontFallbacks::from_fonts(vec!["DejaVu Serif".into(), "DejaVu Sans".into()]);
+        let metrics = cx.add_empty_window().update(|window, _| {
+            super::CellMetrics::measure(window, "DejaVu Sans Mono".into(), Some(fallbacks), 12., 1., 0., FontWeight::NORMAL, FontWeight::BOLD)
+        });
+        let glyph = |cells: &[&str]| {
+            let line = row(cells);
+            let mut runs = Vec::new();
+            super::row_runs(&line, &metrics, &mut runs);
+            let layout = text.layout_line(line.text, px(metrics.font_size), &runs, None);
+            let run = layout.runs.last().unwrap();
+            (run.font_id, run.glyphs.last().unwrap().id)
+        };
+        // Sans has the emoji. Both Serif and Sans have the arrow, so Serif should win.
+        assert_eq!(glyph(&["😀", "⟳"]), glyph(&["⟳"]));
+    }
+
+    #[test]
+    fn custom_glyphs_only_replace_single_powerline_separators() {
+        for c in ['\u{E0B0}', '\u{E0B5}', '\u{E0BF}', '\u{E0C4}', '\u{E0D2}', '\u{E0D4}'] {
+            let mut cell = Cell { c, ..Cell::default() };
+            assert!(custom_powerline(&cell, true));
+            assert!(!custom_powerline(&cell, false));
+            cell.zerowidth.push('\u{301}');
+            assert!(!custom_powerline(&cell, true));
+        }
+        for c in ['x', '\u{E0A0}', '\u{E0D6}', '\u{E0D7}', '\u{F303}'] {
+            assert!(!custom_powerline(&Cell { c, ..Cell::default() }, true));
+        }
+    }
+
+    #[test]
+    fn powerline_and_box_drawing_skip_minimum_contrast_ratio() {
+        for ch in ['\u{2500}', '\u{2588}', '\u{259F}', '\u{E0A4}', '\u{E0B0}', '\u{E0BA}', '\u{E0BC}', '\u{E0C5}', '\u{E0D6}'] {
+            assert!(skip_contrast_ratio(ch), "U+{:04X} should keep its exact color", ch as u32);
+        }
+        for ch in ['A', '0', ' ', '\u{E0A0}', '\u{E0D7}', '\u{F303}'] {
+            assert!(!skip_contrast_ratio(ch), "U+{:04X} should still honor minimumContrastRatio", ch as u32);
+        }
+    }
 }

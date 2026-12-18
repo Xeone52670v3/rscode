@@ -277,7 +277,11 @@ fn bytes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D
 impl Output {
     /// `NotebookDto.toNotebookOutputDto`, its bytes as buffers.
     pub fn dto(&self) -> Value {
-        json!({ "outputId": self.id, "metadata": self.metadata, "items": self.items.iter().map(OutputItem::dto).collect::<Vec<_>>() })
+        let mut dto = json!({ "outputId": self.id, "items": self.items.iter().map(OutputItem::dto).collect::<Vec<_>>() });
+        if !self.metadata.is_null() {
+            dto["metadata"] = self.metadata.clone();
+        }
+        dto
     }
 }
 

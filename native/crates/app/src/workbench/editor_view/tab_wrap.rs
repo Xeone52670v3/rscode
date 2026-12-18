@@ -3,7 +3,7 @@
 //! above the last show their tabs as the pinned tabs' own bar does (`connected-tab-upper-row`), the last row keeps the
 //! connected tabs and the editor actions at its end.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -14,6 +14,7 @@ use super::super::Workbench;
 use super::super::add_tab::AddTabPlace;
 use super::{TabRow, WRAPPED_TAB_ROW_HEIGHT};
 use super::tab_scroll::{FIT_TAB_MAX_WIDTH, TabWidth};
+use crate::contextkey::KeyContext;
 use crate::workbench::part_view::redraw_after_frame;
 
 #[cfg(test)]
@@ -248,7 +249,7 @@ impl Workbench {
 
     /// The wrapped strip: the rows above the last as the pinned tabs' bar, then the last row with the add tab button and
     /// the editor actions at its end (`.wrapping .editor-toolbars`, absolute at the bottom).
-    pub(super) fn wrapped_tab_strip(&self, (rows, slots): (Vec<Range<usize>>, Vec<TabWidth>), actions: Option<Div>, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn wrapped_tab_strip(&self, (rows, slots): (Vec<Range<usize>>, Vec<TabWidth>), actions: Option<Div>, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
         let connected = self.connected_editor_tabs();
         let active = self.editors.active_index().expect("tab bars are drawn only with an editor open");
         let last = rows.len() - 1;
@@ -282,7 +283,7 @@ impl Workbench {
                     .h(px(row_height))
                     .flex()
                     .children(range.map(|index| self.measured_tab(index, index == active, row(index), slots[index], window, cx)))
-                    .when(at == last, |row| row.children(self.add_tab_button(self.editors.id, add_tab_place, window, cx)))
+                    .when(at == last, |row| row.children(self.add_tab_button(self.editors.id, add_tab_place, context, window, cx)))
                     .into_any_element()
             })
             .collect();

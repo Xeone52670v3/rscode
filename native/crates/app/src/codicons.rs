@@ -41,13 +41,19 @@ pub fn svg_path(app_root: &Path, name: &str) -> PathBuf {
     icons.join(format!("{}.svg", aliases.get(name).map_or(name, String::as_str)))
 }
 
+// A null default denotes a built-in font glyph. Borrow the names from the embedded registry.
+static REGISTRY: LazyLock<HashMap<&str, Option<&str>>> = LazyLock::new(|| serde_json::from_str(include_str!("icon_registry.json")).expect("icon_registry.json is a map of ids"));
+
+pub fn is_registered(id: &str) -> bool {
+    REGISTRY.contains_key(id)
+}
+
 /// iconRegistry.ts `_resolveIconDefinition`'s walk: `id`, then each registered default after it, ending at a codicon
 /// with a font character. The defaults come from port/tools/generate/gen-icon-registry.ts. A ThemeIcon id's `~modifier`
 /// (`sync~spin`) is a CSS class of its own upstream, not part of the glyph's id.
 pub fn icon_ids(id: &str) -> Vec<&str> {
-    static DEFAULTS: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("icon_registry.json")).expect("icon_registry.json is a map of ids"));
     let mut ids = vec![id.split_once('~').map_or(id, |(id, _)| id)];
-    while let Some(default) = DEFAULTS.get(*ids.last().expect("starts with id")) {
+    while let Some(&Some(default)) = REGISTRY.get(*ids.last().expect("starts with id")) {
         ids.push(default);
     }
     ids
@@ -107,11 +113,11 @@ mod tests {
                 code_points.insert(captures[1].to_owned(), code_point);
             }
         }
-        let registry: std::collections::HashMap<String, String> = serde_json::from_str(include_str!("icon_registry.json")).unwrap();
+        assert!(code_points.keys().all(|id| super::is_registered(id)));
         let mapping: std::collections::HashMap<u32, Vec<String>> =
             serde_json::from_str(&std::fs::read_to_string(app_root.join("node_modules/@vscode/codicons/src/template/mapping.json")).unwrap()).unwrap();
         let mut wrong = Vec::new();
-        for id in code_points.keys().chain(registry.keys()) {
+        for &id in super::REGISTRY.keys() {
             let codicon = *super::icon_ids(id).last().unwrap();
             let path = super::svg_path(&app_root, crate::symbol_icons::svg_name(codicon));
             let file = path.file_stem().unwrap().to_string_lossy().into_owned();

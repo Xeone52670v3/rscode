@@ -57,6 +57,7 @@ pub const WINDOW_ICON_SIZE: u32 = 256;
 /// of its own wherever no desktop file is found for its WM_CLASS: an unpacked archive installs none, and WSLg's
 /// compositor (weston-mirror rdprail-shell) only reads `/usr/share/applications` and friends, keyed by the desktop
 /// file name's last dot component (`rscode`), which `com.rokartur.rscode` never matches, so it shows WSL's Tux.
+/// A Wayland window carries no such icon: there `window_app_id` names the desktop file WSLg finds.
 #[cfg(target_os = "linux")]
 pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     static ICON: std::sync::OnceLock<std::sync::Arc<image::RgbaImage>> = std::sync::OnceLock::new();
@@ -67,6 +68,34 @@ pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 #[cfg(not(target_os = "linux"))]
 pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     None
+}
+
+/// Where WSL mounts WSLg's files (its compositor's sockets, `weston.log`) in every distro.
+#[cfg(target_os = "linux")]
+const WSLG_DIR: &str = "/mnt/wslg";
+
+/// The windows' app id (gpui `WindowOptions::app_id`: the X11 WM_CLASS, the Wayland `xdg_toplevel` app id): the
+/// desktop file's name, `linuxDesktopName`. On Wayland under WSLg the icon has no other way to the Windows taskbar:
+/// WSLg's weston takes no icon from a Wayland window (only XWayland's `_NET_WM_ICON`) and looks the app id up in its
+/// table of desktop files, whose key is the file name's last dot component (`rscode` for `com.rokartur.rscode.desktop`,
+/// rdprail-shell `app_list_key_from_file`), compared with the whole app id. So there the app id is that last component.
+/// macOS and Windows ignore the app id.
+pub fn window_app_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let wslg_wayland = crate::guess_compositor() == "Wayland" && std::path::Path::new(WSLG_DIR).is_dir();
+    #[cfg(not(target_os = "linux"))]
+    let wslg_wayland = false;
+    app_id(crate::product::linux_desktop_name(), wslg_wayland)
+}
+
+/// `desktop_name`, or on WSLg's Wayland the key WSLg gives its desktop file: the part after the last dot, unless the
+/// dot is the first or the last character (weston keeps the whole name then).
+fn app_id(desktop_name: Option<String>, wslg_wayland: bool) -> Option<String> {
+    let name = desktop_name?;
+    match name.rsplit_once('.') {
+        Some((head, last)) if wslg_wayland && !head.is_empty() && !last.is_empty() => Some(last.to_owned()),
+        _ => Some(name),
+    }
 }
 
 /// `png` as 8-bit RGBA scaled to `WINDOW_ICON_SIZE` square.

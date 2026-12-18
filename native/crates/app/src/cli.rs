@@ -57,6 +57,22 @@ pub fn main(process_args: Vec<String>, user_data: &Path, working_dir: &Path, app
         println!("{}", version_message());
         return 0;
     }
+    if let Some(shell) = parsed.string("locate-shell-integration-path").filter(|shell| !shell.is_empty()) {
+        let file = match shell {
+            "bash" => "shellIntegration-bash.sh",
+            "pwsh" => "shellIntegration.ps1",
+            "zsh" => "shellIntegration-rc.zsh",
+            "fish" => "shellIntegration.fish",
+            _ => {
+                eprintln!("Error using --locate-shell-integration-path: Invalid shell type");
+                return 1;
+            }
+        };
+        return match std::path::absolute(app_root.join(crate::terminal::injection::SCRIPTS_DIR).join(file)) {
+            Ok(path) => { println!("{}", path.display()); 0 }
+            Err(error) => { eprintln!("{error}"); 1 }
+        };
+    }
     if crate::cli_process::handles(&parsed) {
         let run = crate::scan_system_extensions(app_root).and_then(|system| crate::cli_process::run(&parsed, user_data, working_dir, &system, &mut std::io::stdout()));
         return match run {

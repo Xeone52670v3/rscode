@@ -94,8 +94,10 @@ fn check(vsix: &[u8], signature_archive: &[u8], public_key_pem: &str) -> Result<
     for (encoded_name, expected) in entries {
         let name = STANDARD.decode(encoded_name).ok().and_then(|name| String::from_utf8(name).ok()).ok_or(SignatureManifestIsInvalid)?;
         let entry = package.entry(&name).ok_or(EntryIsMissing)?;
-        let contents = package.read(entry).map_err(|_| EntryIsTampered)?;
-        if expected["size"].as_u64() != Some(contents.len() as u64) || expected["digests"]["sha256"].as_str() != Some(&sha256_base64(&contents)) {
+        // Hashed as it is inflated: an entry can be larger than `Archive::read` keeps in memory.
+        let mut digest = Sha256Writer(Sha256::new());
+        let size = package.copy(entry, &mut digest).map_err(|_| EntryIsTampered)?;
+        if expected["size"].as_u64() != Some(size) || expected["digests"]["sha256"].as_str() != Some(&STANDARD.encode(digest.0.finalize())) {
             return Err(EntryIsTampered);
         }
     }
@@ -113,6 +115,20 @@ fn public_key(pem: &str) -> Option<VerifyingKey> {
 
 fn sha256_base64(bytes: &[u8]) -> String {
     STANDARD.encode(Sha256::digest(bytes))
+}
+
+/// SHA-256 as an `io::Write`, which sha2 does not implement.
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +173,13 @@ mod tests {
     #[test]
     fn a_signed_package_verifies() {
         let signed = sign(FILES);
+        assert_eq!(verify(&signed.vsix, &signed.archive, &signed.pem), VerificationCode::Success);
+    }
+
+    #[test]
+    fn an_entry_over_the_read_limit_verifies() {
+        let large = vec![0; crate::zip::MAX_READ_SIZE + 1];
+        let signed = sign(&[("extension/package.json", b"{}"), ("extension/large.bin", &large)]);
         assert_eq!(verify(&signed.vsix, &signed.archive, &signed.pem), VerificationCode::Success);
     }
 

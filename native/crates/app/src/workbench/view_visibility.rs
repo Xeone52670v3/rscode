@@ -102,9 +102,10 @@ impl Workbench {
     fn container_view_entries(&self, container: &str) -> Vec<ViewEntry> {
         let container_id = self.container_id(container);
         let mut entries = Vec::new();
+        let when_context = self.view_when_context();
         for view in self.views_in(container_id) {
             // A view lists while its `when` holds, hidden or not.
-            if self.view_when_holds(&view) {
+            if self.view_when_holds(&view, &when_context) {
                 // explorerViewlet.ts and search.contribution.ts: Folders and Search set `canToggleVisibility: false`.
                 entries.push(ViewEntry { id: view.id, name: view.name.into(), can_toggle: view.id != FILE_VIEW && view.id != super::view_locations::SEARCH_VIEW });
             }

@@ -1,5 +1,5 @@
 name: Setup
-description: Toolchains, VS Code 1.151.0 in upstream/ (full tree or compile-only source) and optionally the extension host bundle.
+description: Toolchains, VS Code 1.151.0 in upstream/ (full tree, test fixtures or compile-only source) and optionally the extension host bundle.
 inputs:
   macos-reference:
     description: Build the reference Info.plist before trimming the upstream dependencies.
@@ -11,7 +11,7 @@ inputs:
     description: Restore the Rust cache of this job instead of the caller's own.
     default: ''
   upstream-mode:
-    description: "'full' installs and compiles VS Code 1.151.0 (for tests and smoke); 'source' fetches only upstream/src/vs and package.json (for clippy)."
+    description: "'full' installs and compiles VS Code 1.151.0 (for smoke and packages); 'tests' loads Rust test fixtures and their pinned packages; 'source' fetches only upstream/src/vs and package.json (for clippy)."
     default: 'full'
   build-exthost:
     description: Fetch built-in extensions and bundle out-exthost/ (needed by smoke and packaging, not by cargo test or clippy).
@@ -34,8 +34,11 @@ runs:
           echo "::warning::apt sources changed layout, still on the image's mirror"
         fi
         pkgs=(pkg-config clang libasound2-dev libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev libssl-dev libzstd-dev libdbus-1-dev libwebkit2gtk-4.1-dev libsecret-1-dev)
+        if [[ $UPSTREAM_MODE != source ]]; then
+          pkgs+=(libvulkan1 mesa-vulkan-drivers xvfb xauth file)
+        fi
         if [[ $UPSTREAM_MODE == full ]]; then
-          pkgs+=(libvulkan1 mesa-vulkan-drivers libkrb5-dev libxkbfile-dev xvfb xauth file)
+          pkgs+=(libkrb5-dev libxkbfile-dev)
         fi
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
@@ -43,7 +46,7 @@ runs:
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: 24
-    - if: inputs.upstream-mode == 'full'
+    - if: inputs.upstream-mode != 'source'
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       with:
         bun-version: 1.4.5
@@ -104,21 +107,29 @@ runs:
         shared-key: ${{ inputs.rust-cache-job }}
         cache-on-failure: true
         save-if: ${{ github.ref == 'refs/heads/main' && inputs.save-rust-cache == 'true' }}
-    # Compile-only source tree for clippy: only upstream/src/vs and package.json (~25 MB, OS-independent).
+    # Clippy reads src/vs. Tests also read extension manifests, grammars and standalone npm assets.
+    # The test tarballs include every platform, so Linux and macOS can restore the same tree.
     - id: upstream-source
-      if: inputs.upstream-mode == 'source'
+      if: inputs.upstream-mode != 'full'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: upstream
-        key: upstream-1.151.0-source
-    - name: VS Code 1.151.0 (source only)
-      if: inputs.upstream-mode == 'source' && steps.upstream-source.outputs.cache-hit != 'true'
+        key: upstream-1.151.0-${{ inputs.upstream-mode == 'source' && 'source' || format('tests-{0}', hashFiles('.github/actions/setup/action.yml', '.github/actions/setup/test-packages.ts')) }}
+    - name: VS Code 1.151.0 sources and fixtures
+      if: inputs.upstream-mode != 'full' && steps.upstream-source.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        UPSTREAM_MODE: ${{ inputs.upstream-mode }}
       run: |
         git clone --branch 1.151.0 --depth 1 --filter=blob:none --sparse https://github.com/microsoft/vscode upstream
-        git -C upstream sparse-checkout set src/vs
+        if [[ $UPSTREAM_MODE == tests ]]; then
+          git -C upstream sparse-checkout set src/vs extensions
+          bun .github/actions/setup/test-packages.ts upstream
+        else
+          git -C upstream sparse-checkout set src/vs
+        fi
         rm -rf upstream/.git
-    - if: inputs.upstream-mode == 'source' && steps.upstream-source.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+    - if: inputs.upstream-mode != 'full' && steps.upstream-source.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: upstream

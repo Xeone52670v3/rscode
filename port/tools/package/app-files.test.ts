@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { copyHoisted } from './app-files.ts';
+import { copyHoisted, rebuildNativeModule, writeDistEntry } from './app-files.ts';
 
 // A pnpm store: each package in .pnpm/<name>@<version>/node_modules/<name>, its dependencies linked beside it.
 function pnpmPackage(store: string, name: string, version: string, dependencies: Record<string, string>) {
@@ -57,5 +57,49 @@ test('copyHoisted keeps the root version when a different version is visited fir
 		expect(fromA('b/package.json').version).toBe('2');
 	} finally {
 		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test('rebuildNativeModule reports a prebuilt addon without binding.gyp instead of hanging', () => {
+	const tmp = mkdtempSync(join(tmpdir(), 'rebuild-'));
+	try {
+		const source = join(tmp, 'source');
+		pnpmPackage(source, 'addon', '1', {});
+		const addon = 'node_modules/addon/addon.node';
+		const file = join(tmp, 'app/node_modules/.pnpm/addon@1', addon);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(join(source, 'addon@1', addon), 'prebuilt');
+		writeFileSync(file, 'prebuilt');
+		// An unbounded synchronous search would hang the test runner too.
+		const run = Bun.spawnSync([process.execPath, '-e', `
+			import { rebuildNativeModule } from './app-files.ts';
+			const [file, app, entry] = process.argv.slice(1);
+			await rebuildNativeModule(file, app, new Map([['addon@1', entry]]), []);
+		`, file, join(tmp, 'app'), join(source, 'addon@1')], { cwd: import.meta.dir, env: { ...process.env, TMPDIR: tmp }, timeout: 3000 });
+		expect(run.exitCode).toBe(1);
+		expect(run.stderr.toString()).toContain('addon.node: no binding.gyp');
+		expect(readFileSync(file, 'utf8')).toBe('prebuilt');
+		expect(readdirSync(tmp).filter(name => name.startsWith('rscode-native-'))).toEqual([]);
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test('rebuildNativeModule identifies an addon outside the copied pnpm entries', async () => {
+	const file = join('app', 'extensions', 'example', 'addon.node');
+	await expect(rebuildNativeModule(file, 'app', new Map(), [])).rejects.toThrow('addon.node: not in a copied pnpm entry');
+});
+
+test('writeDistEntry gives typescript-language-features the dist/extension.js vue.volar resolves, loading out (rscode#422)', () => {
+	const extension = mkdtempSync(join(tmpdir(), 'dist-entry-'));
+	try {
+		mkdirSync(join(extension, 'out'));
+		writeFileSync(join(extension, 'out/extension.js'), 'exports.from = "out";');
+		writeDistEntry(extension);
+		// vue.volar 3.4.1 extensions/vscode/src/extension.ts `patchTypeScriptExtension` resolves this path.
+		const entry = require.resolve('./dist/extension.js', { paths: [extension] });
+		expect(require(entry).from).toBe('out');
+	} finally {
+		rmSync(extension, { recursive: true, force: true });
 	}
 });

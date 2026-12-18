@@ -250,14 +250,13 @@ impl Workbench {
                 true => language == "markdown",
                 false => language == cell.language,
             };
-            if !self.languages.is_registered(&language) {
-                continue;
-            }
+            // editActions.ts: a language without a name (unregistered, or hidden as `scminput`) is not offered.
+            let Some(name) = self.languages.language_name(&language) else { continue };
             let description = match current {
                 true => crate::nls::localize_args("vs/workbench/contrib/notebook/browser/controller/editActions#languageDescription", "({0}) - Current Language", &[&language]),
                 false => crate::nls::localize_args("vs/workbench/contrib/notebook/browser/controller/editActions#languageDescriptionConfigured", "({0})", &[&language]),
             };
-            let item = Item { description: Some(description), language_icon: Some(language.clone()), ..label_item(self.languages.name(&language)) };
+            let item = Item { description: Some(description), language_icon: Some(language.clone()), ..label_item(name) };
             let pick = StatusPick::CellLanguage { notebook: key.to_owned(), handle, language: Some(language.clone()) };
             match language == "markdown" || language == cell.language {
                 true => top.push((Entry::Item(item), pick)),

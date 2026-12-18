@@ -1,12 +1,15 @@
 //! The add tab (`+`) button at the end of the editor tab bar (editorAddTabControl.ts, newTabButton.ts) and the
 //! entries of its menu, `MenuId.EditorTabsBarAddTab` (newTabButtonActions.ts).
 
+use std::cell::OnceCell;
+
 use gpui::{Bounds, ClickEvent, Context, Div, MouseButton, MouseDownEvent, Pixels, Stateful, Window, canvas, prelude::*, px};
 use serde_json::{Value, json};
 
 use super::Workbench;
 use super::hover::{HoverContent, HoverOptions};
 use crate::commands::Outcome;
+use crate::contextkey::KeyContext;
 use crate::menus::{MenuAction, MenuId, menu_actions};
 
 #[cfg(test)]
@@ -60,9 +63,9 @@ impl Workbench {
     }
 
     /// The `+` after the last tab, while `MenuId.EditorTabsBarAddTab` has entries (`workbench.editor.newTabButton`).
-    pub(super) fn add_tab_button(&self, group: u32, place: AddTabPlace, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let context = self.key_context(window);
-        if menu_actions(&self.menus, MenuId::EditorTabsBarAddTab, &context).is_empty() {
+    /// `context`: the drawn group's key context, built once for its title (`text_editor_part`).
+    pub(super) fn add_tab_button(&self, group: u32, place: AddTabPlace, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if menu_actions(&self.menus, MenuId::EditorTabsBarAddTab, context.get_or_init(|| self.key_context(window))).is_empty() {
             return None;
         }
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));

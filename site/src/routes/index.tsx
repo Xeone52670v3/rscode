@@ -164,7 +164,7 @@ function Page() {
           </p>
           <p>
             Same look, keyboard, mouse, settings and extension API, checked part by part against the
-            upstream source: 412 of 442 covered parts match VS Code 1:1. AI features, Microsoft
+            upstream source: 414 of 442 covered parts match VS Code 1:1. AI features, Microsoft
             services, telemetry and remote are left out on purpose.
           </p>
           <p>

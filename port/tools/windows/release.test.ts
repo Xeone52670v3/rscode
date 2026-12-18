@@ -13,14 +13,13 @@ for (const suffix of ['', '-insider']) {
 			const ref = `refs/tags/v${version}`;
 			const product = { version: `1.151.0${suffix}`, release: 2, quality: suffix ? 'insider' : 'stable', commit: 'abc', date: new Date().toISOString(), updateUrl: 'https://example.org' };
 			const packages = [];
-			for (const arch of ['x64', 'arm64']) {
-				await Bun.write(join(root, 'native/target', `RSCode-win32-${arch}/resources/app/product.json`), JSON.stringify(product));
-				const out = join(root, 'release', arch);
-				for (const user of [false, true]) {
-					const file = user ? `RSCodeUserSetup-${arch}-${version}.exe` : `RSCode-${version}-win32-${arch}.zip`;
-					await Bun.write(join(out, file), `signed ${file}`);
-					packages.push({ file, feed: join(out, `win32-${arch}${user ? '-user' : ''}`) });
-				}
+			const arch = 'x64';
+			await Bun.write(join(root, 'native/target', `RSCode-win32-${arch}/resources/app/product.json`), JSON.stringify(product));
+			const out = join(root, 'release', arch);
+			for (const user of [false, true]) {
+				const file = user ? `RSCodeUserSetup-${arch}-${version}.exe` : `RSCode-${version}-win32-${arch}.zip`;
+				await Bun.write(join(out, file), `signed ${file}`);
+				packages.push({ file, feed: join(out, `win32-${arch}${user ? '-user' : ''}`) });
 			}
 			await expect(release('feeds', root, 'other', ref)).rejects.toThrow('Unexpected');
 			await expect(release('feeds', root, 'abc', ref + '-wrong')).rejects.toThrow('Unexpected');

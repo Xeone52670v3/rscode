@@ -32,7 +32,11 @@ for binary in [app, tls, *helpers.glob('WebKit*Process'), *helpers.glob('injecte
     for name, path in re.findall(r'^\s*(\S+) => (/\S+)', deps, re.M):
         # Also leave libstdc++, libEGL, and core Wayland client/server to the host so newer Mesa/Vulkan
         # drivers (e.g. libvulkan_intel, libEGL_mesa, libSPIRV-Tools) do not fail against older Jammy copies.
-        if re.fullmatch(r'lib(c|m|dl|rt|pthread|resolv|util|mvec|anl|GL|GLX|EGL|GLdispatch|drm|vulkan|wayland-client|wayland-server|gcc_s|stdc\+\+)\.so\.\d+', name):
+        # libgbm too: it loads the host's Mesa driver, and Jammy's copy cannot bind a newer one (Mesa 26:
+        # "did not find extension DRI_Mesa version 1"), which leaves WebKit's web process without a GPU.
+        # libxkbcommon parses the host's Compose file, whose keysyms Jammy's copy may not know. Mixing a host
+        # libxkbcommon with a bundled libxkbcommon-x11 crashes, so leave both to the host (rscode#1077).
+        if re.fullmatch(r'lib(c|m|dl|rt|pthread|resolv|util|mvec|anl|GL|GLX|EGL|GLdispatch|drm|gbm|vulkan|wayland-client|wayland-server|xkbcommon|xkbcommon-x11|gcc_s|stdc\+\+)\.so\.\d+', name):
             continue
         libraries[name] = Path(path)
 

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::Workbench;
 use super::terminal_editor::EditorTarget;
-use super::terminal_view::{EXIT_REASON_EXTENSION, EXIT_REASON_PROCESS, TerminalLocation};
+use super::terminal_view::{EXIT_REASON_EXTENSION, EXIT_REASON_PROCESS, TERMINAL_VIEW_ID, TerminalLocation};
 use crate::commands::Outcome;
 use crate::host_sync::HostSync;
 use crate::terminal::environment_collection::{EnvironmentCollections, STORAGE_KEY};
@@ -238,9 +238,24 @@ impl Workbench {
         }
     }
 
-    /// `$show`: the terminal becomes active (a hidden one joins the view as its own group) and the view shows it.
+    /// `$show`: the terminal becomes active. One of the editor area shows in its editor (`revealActiveEditor`);
+    /// another shows in the view, which a hidden one joins as its own group.
     fn show_extension_terminal(&mut self, id: u32, preserve_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_view.editor_instances.contains(&id) {
+            self.reveal_terminal_editor(id, preserve_focus, window, cx);
+            return;
+        }
         self.terminal_view.show_background(id);
+        // The panel and editor share a focus handle. Restoring that handle after set_active
+        // would discard the editor's preedit and route subsequent keys to the panel.
+        if preserve_focus && self.terminal_view.active_editor.is_some() && self.terminal_has_focus(window, cx) {
+            self.terminal_view.select_panel_instance(id);
+            self.terminal_view.last_active_editor = None;
+            self.open_panel_view(TERMINAL_VIEW_ID, cx);
+            self.sync_terminals_to_host();
+            cx.notify();
+            return;
+        }
         self.terminal_view.set_active(id);
         let had_focus = window.focused(cx);
         self.show_terminal_tab(window, cx);
@@ -248,6 +263,14 @@ impl Workbench {
             window.focus(&focus, cx);
         }
         cx.notify();
+    }
+
+    /// The host processes requests in the main window even when the editor is in another window.
+    pub(super) fn terminal_has_focus(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        match self.group_window(self.editors.id) {
+            Some(active) if active != window.window_handle() => active.update(cx, |_, active, _| self.terminal_view.focus.is_focused(active)).unwrap_or(false),
+            _ => self.terminal_view.focus.is_focused(window),
+        }
     }
 
     /// The parts of terminalProcessManager.ts's launch that need the workbench: a nonce, the extensions'
@@ -265,7 +288,7 @@ impl Workbench {
         if !enabled || launch.is_feature_terminal {
             return;
         }
-        let scripts = self.app_root.join("src/vs/workbench/contrib/terminal/common/scripts");
+        let scripts = self.app_root.join(injection::SCRIPTS_DIR);
         let home = std::env::var("HOME").unwrap_or_default();
         let user_zdotdir = launch.env.get("ZDOTDIR").cloned().unwrap_or(home);
         let user = std::env::var("USER").unwrap_or_default();

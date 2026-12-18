@@ -376,7 +376,8 @@ impl Workbench {
         self.limit_open_editors_pane();
         if let Some(container) = self.side_bar_container().filter(|container| matches!(super::view_locations::pane_container(container), PaneContainer::Generated(_))) {
             // A panel container moved to the side bar draws its own views as the views moved into it.
-            let own = self.views_in(container).into_iter().filter(|view| view.default_container == container && self.movable_view_shown(view)).map(|view| (view.id, false)).collect();
+            let when_context = self.view_when_context();
+            let own = self.views_in(container).into_iter().filter(|view| view.default_container == container && self.movable_view_shown(view, &when_context)).map(|view| (view.id, false)).collect();
             self.layout_container(PaneContainer::Generated(container), height, own, cx);
         }
         let mut scm = Vec::new();
@@ -438,7 +439,8 @@ impl Workbench {
     /// The shown views moved into the container from their own, each with its descriptor's `collapsed`
     /// (viewContainerModel.ts `add` without a stored state: a workspace that has not seen the move).
     pub(super) fn moved_views_in(&self, container: &str) -> Vec<(&'static str, bool)> {
-        let views = self.views_in(container).into_iter().filter(|view| view.default_container != container && self.movable_view_shown(view));
+        let when_context = self.view_when_context();
+        let views = self.views_in(container).into_iter().filter(|view| view.default_container != container && self.movable_view_shown(view, &when_context));
         views.map(|view| (view.id, self.view_collapsed_by_default(view.id))).collect()
     }
 
@@ -569,12 +571,13 @@ impl Workbench {
             return;
         }
         let views = self.views_in(dragged);
+        let when_context = self.view_when_context();
         let active = |view: &super::view_locations::MovableView| match view.id {
             SCM_REPOSITORIES_VIEW => !self.scm.model.providers.is_empty(),
             OPEN_EDITORS_VIEW | OUTLINE_VIEW | TIMELINE_VIEW => true,
-            _ => self.movable_view_shown(view),
+            _ => self.movable_view_shown(view, &when_context),
         };
-        let anchor = views.iter().find(|view| active(view)).filter(|view| self.movable_view_shown(view)).map(|view| view.id);
+        let anchor = views.iter().find(|view| active(view)).filter(|view| self.movable_view_shown(view, &when_context)).map(|view| view.id);
         for view in &views {
             match target {
                 Some((target, below)) if Some(view.id) == anchor => self.drop_pane_from_container(view.id, container, target, below, cx),

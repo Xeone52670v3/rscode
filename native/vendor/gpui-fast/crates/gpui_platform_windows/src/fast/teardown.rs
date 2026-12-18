@@ -24,16 +24,20 @@ use std::{cell::Cell, future::Future, rc::Rc};
 use gpui::{Scene, Task};
 use gpui_util::ResultExt;
 use windows::Win32::{
-    Foundation::{HWND, POINT},
-    Graphics::Gdi::ScreenToClient,
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    },
     System::Ole::RevokeDragDrop,
     UI::{
         Input::Ime::{HIMC, ImmAssociateContextEx},
-        WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT},
+        WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowPlacement, WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+        },
     },
 };
 
-use crate::{WindowsWindow, WindowsWindowInner};
+use crate::{WindowsWindow, WindowsWindowInner, get_window_long};
 
 /// How far a window's teardown has gone.
 #[derive(Default)]
@@ -59,7 +63,7 @@ pub(crate) fn on_destroy(teardown: &Teardown, hwnd: HWND) {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
-    if unsafe { GetWindowPlacement(hwnd, &mut placement) }
+    if unsafe { screen_placement(hwnd, &mut placement) }
         .log_err()
         .is_some()
     {
@@ -138,7 +142,84 @@ pub(crate) unsafe fn window_placement(
         *placement = teardown.placement.get();
         return Ok(());
     }
-    unsafe { GetWindowPlacement(hwnd, placement) }
+    unsafe { screen_placement(hwnd, placement) }
+}
+
+/// `GetWindowPlacement` with `rcNormalPosition` in screen coordinates.
+///
+/// For a top-level window without `WS_EX_TOOLWINDOW`, Windows gives
+/// `rcNormalPosition` in workspace coordinates, relative to the work area of
+/// the window's monitor, while GPUI creates windows at screen coordinates. A
+/// work area with a top inset (a taskbar or a dock at the top) then moved the
+/// saved window up by that inset on every close (rscode#877). Chromium's
+/// `HWNDMessageHandler::GetWindowPlacement` converts the same way.
+///
+/// # Safety
+///
+/// As `GetWindowPlacement`'s.
+unsafe fn screen_placement(hwnd: HWND, placement: &mut WINDOWPLACEMENT) -> windows::core::Result<()> {
+    unsafe { GetWindowPlacement(hwnd, placement) }?;
+    let ex_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
+    if ex_style.contains(WS_EX_TOOLWINDOW) {
+        return Ok(());
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        placement.rcNormalPosition =
+            workspace_to_screen(placement.rcNormalPosition, info.rcWork, info.rcMonitor);
+    }
+    Ok(())
+}
+
+/// Moves a rect from the workspace coordinates of a monitor, whose origin is
+/// its work area's top left, to screen coordinates.
+fn workspace_to_screen(rect: RECT, work: RECT, monitor: RECT) -> RECT {
+    let dx = work.left - monitor.left;
+    let dy = work.top - monitor.top;
+    RECT {
+        left: rect.left + dx,
+        top: rect.top + dy,
+        right: rect.right + dx,
+        bottom: rect.bottom + dy,
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use windows::Win32::Foundation::RECT;
+
+    use super::workspace_to_screen;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn test_workspace_rect_moves_by_the_work_area_inset() {
+        // rscode#877: a 38 px dock at the top of a 1920x1080 primary display. A window
+        // whose top is at screen y=155 has a workspace top of 117.
+        let monitor = rect(0, 0, 1920, 1080);
+        let work = rect(0, 38, 1760, 1080);
+        assert_eq!(workspace_to_screen(rect(368, 117, 1392, 885), work, monitor), rect(368, 155, 1392, 923));
+        // A taskbar on the left moves x the same way.
+        let work = rect(48, 0, 1920, 1080);
+        assert_eq!(workspace_to_screen(rect(100, 100, 500, 400), work, monitor), rect(148, 100, 548, 400));
+    }
+
+    #[test]
+    fn test_workspace_rect_on_a_secondary_monitor_keeps_its_origin() {
+        // A secondary display left of and above the primary, with no inset: the rect is
+        // already in screen coordinates.
+        let monitor = rect(-1280, -511, 0, 289);
+        assert_eq!(workspace_to_screen(rect(-1000, -400, -200, 200), monitor, monitor), rect(-1000, -400, -200, 200));
+        // The same display with a 40 px taskbar at its top.
+        let work = rect(-1280, -471, 0, 289);
+        assert_eq!(workspace_to_screen(rect(-1000, -400, -200, 200), work, monitor), rect(-1000, -360, -200, 240));
+    }
 }
 
 /// Spawns a fullscreen task that starts only if `WM_DESTROY` has yet to run.

@@ -15,12 +15,17 @@ pub enum KeyResult {
     None,
 }
 
+/// CoreBrowserTerminal.ts `_isThirdLevelShift`: Option on a key past keyCode 47 can type
+/// text or start a dead-key sequence when Option is not the terminal's Meta key.
+pub(crate) fn is_third_level_shift(keystroke: &Keystroke, mac_option_is_meta: bool) -> bool {
+    let m = &keystroke.modifiers;
+    let below_key_code_48 = matches!(keystroke.key.as_str(), "backspace" | "tab" | "enter" | "escape" | "space" | "pageup" | "pagedown" | "end" | "home" | "left" | "up" | "right" | "down" | "insert" | "delete");
+    !mac_option_is_meta && m.alt && !m.control && !m.platform && !below_key_code_48
+}
+
 pub fn evaluate(keystroke: &Keystroke, application_cursor: bool, mac_option_is_meta: bool) -> KeyResult {
     let m = &keystroke.modifiers;
-    // CoreBrowserTerminal.ts `_isThirdLevelShift`: Option without Ctrl or Cmd on a key past keyCode 47 is left to
-    // keypress, which types the key's character; a key without one (F1 to F12) sends nothing and reaches the workbench.
-    let below_key_code_48 = matches!(keystroke.key.as_str(), "backspace" | "tab" | "enter" | "escape" | "space" | "pageup" | "pagedown" | "end" | "home" | "left" | "up" | "right" | "down" | "insert" | "delete");
-    if !mac_option_is_meta && m.alt && !m.control && !m.platform && !below_key_code_48 {
+    if is_third_level_shift(keystroke, mac_option_is_meta) {
         return match keystroke.key_char.as_deref() {
             Some(text) if !text.is_empty() => KeyResult::Send(text.into()),
             _ => KeyResult::None,

@@ -260,7 +260,7 @@ impl Workbench {
                 self.terminal_view.history.saved_scroll = None;
                 self.hide_quick_input_by_id(quick_input, window, cx);
                 if let Some(terminal) = self.terminal_view.instance_mut(instance) {
-                    terminal.term.scroll_display(Scroll::Bottom);
+                    terminal.scroll(Scroll::Bottom);
                 }
                 self.run_terminal_command(instance, text, !edit, window, cx);
                 self.open_panel_view(super::terminal_view::TERMINAL_VIEW_ID, cx);
@@ -346,7 +346,7 @@ impl Workbench {
         let history_size = terminal.term.history_size() as i64;
         let offset = (history_size - line).clamp(0, history_size);
         let delta = offset - terminal.term.display_offset() as i64;
-        terminal.term.scroll_display(Scroll::Delta(delta as i32));
+        terminal.scroll(Scroll::Delta(delta as i32));
         cx.notify();
     }
 
@@ -354,7 +354,7 @@ impl Workbench {
         let Some((instance, offset)) = self.terminal_view.history.saved_scroll.take() else { return };
         if let Some(terminal) = self.terminal_view.instance_mut(instance) {
             let delta = offset as i64 - terminal.term.display_offset() as i64;
-            terminal.term.scroll_display(Scroll::Delta(delta as i32));
+            terminal.scroll(Scroll::Delta(delta as i32));
         }
         cx.notify();
     }

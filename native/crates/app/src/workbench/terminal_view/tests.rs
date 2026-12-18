@@ -24,6 +24,15 @@ fn terminal_grid_skips_only_blanks_without_overlays_or_styling() {
 }
 
 #[test]
+fn terminal_composition_view_shows_the_end_of_a_composition_wider_than_the_grid() {
+    use super::grid::composition_extent;
+
+    assert_eq!(composition_extent(px(14.), px(70.)), (px(14.), px(0.)), "as wide as its text");
+    assert_eq!(composition_extent(px(70.), px(70.)), (px(70.), px(0.)));
+    assert_eq!(composition_extent(px(100.), px(70.)), (px(70.), px(30.)), "maxWidth, the start pushed out");
+}
+
+#[test]
 fn terminal_grid_tracks_original_match_indices_across_wrapped_rows() {
     use super::grid::match_at;
     use ghostty_vt::{Column, Line, Point};
@@ -75,7 +84,7 @@ fn a_tab_row_is_inset_and_its_label_is_one_line_of_text(cx: &mut gpui::TestAppCo
 /// The quiet-fail ui-pair: a 710px panel fits 97 columns in the reference, Menlo 12 at 2x taking 14 device pixels.
 #[test]
 fn columns_divide_by_the_rendered_cell_not_the_advance() {
-    let metrics = super::grid::CellMetrics { family: "Menlo".into(), font_size: 12., bold_weight: FontWeight::BOLD, normal_weight: FontWeight::NORMAL, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. };
+    let metrics = super::grid::CellMetrics { family: "Menlo".into(), fallbacks: None, font_size: 12., bold_weight: FontWeight::BOLD, normal_weight: FontWeight::NORMAL, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. };
     assert_eq!(metrics.grid_size(710. - super::grid::GUTTER - super::grid::SCROLLBAR_WIDTH_MODERN, 196.), (97, 12));
 }
 
@@ -117,6 +126,84 @@ fn workbench_with_terminals(terminals: usize, cx: &mut gpui::TestAppContext) -> 
     });
     cx.run_until_parked();
     (workbench, cx)
+}
+
+/// terminalNotificationHandler.ts _sendOsc99Response: a child can query even when it never reads.
+#[cfg(unix)]
+#[gpui::test]
+fn osc99_queries_share_the_reply_budget_and_leave_room_for_ctrl_c(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let launch = crate::terminal::ShellLaunchConfig {
+            executable: "/bin/sleep".into(), args: vec!["30".into()], cwd: std::env::temp_dir(), ..Default::default()
+        };
+        // The GPUI test pump drops its receiver immediately. Keep it alive here so that
+        // cancellation cannot race the blocked-writer fixture.
+        let id = workbench.terminal_view.reserve_id();
+        let (mut instance, receiver) = crate::terminal::TerminalInstance::new(id, launch, 80, 24, workbench.terminal_config());
+        let _receiver = receiver.expect("the process launched");
+        let writer = instance.stall_pty_writer();
+        let interactions = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = interactions.clone();
+        instance.on_input = Some(Box::new(move || counter.set(counter.get() + 1)));
+        instance.recording = Some(crate::terminal::Recording { events: Vec::new(), last_event: std::time::Instant::now() });
+        instance.osc99_sequences.push("i=q:p=alive;".into());
+        for _ in 0..64 {
+            instance.osc99_sequences.extend(["i=q:p=?;".into(), "i=q:p=alive;".into()]);
+        }
+        workbench.terminal_view.instances.push(instance);
+        workbench.terminal_osc99(id, window, cx);
+        workbench.terminal_view.instance_mut(id).unwrap().input("\x03");
+        let (first, cost) = writer.try_recv().unwrap();
+        assert_eq!(first, b"\x1b]99;i=q:p=alive;\x1b\\");
+        assert!(cost > 0);
+        assert_eq!(writer.try_recv().unwrap(), (vec![3], 0));
+        assert!(writer.try_recv().is_err());
+        assert_eq!(interactions.get(), 2, "only the accepted reply and Ctrl+C reached the process");
+        let recording = workbench.terminal_view.instance_mut(id).unwrap().recording.take().unwrap();
+        assert_eq!(recording.events.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn osc99_answers_reach_extension_ptys_as_sent_text(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.terminal_view.create_detached(80, 24, Default::default());
+        let instance = workbench.terminal_view.instance_mut(id).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        instance.process_input = Some(Box::new(move |data| sent.send(data.to_owned()).unwrap()));
+        instance.recording = Some(crate::terminal::Recording { events: Vec::new(), last_event: std::time::Instant::now() });
+        instance.osc99_sequences.push("i=q:p=alive;".into());
+        workbench.terminal_osc99(id, window, cx);
+        let reply = received.try_recv().unwrap();
+        assert_eq!(reply, "\x1b]99;i=q:p=alive;\x1b\\");
+        let recording = workbench.terminal_view.instance_mut(id).unwrap().recording.take().unwrap();
+        assert_eq!(recording.events, [serde_json::json!({ "type": "sendText", "data": reply })]);
+    });
+}
+
+#[gpui::test]
+fn osc99_pending_notifications_do_not_follow_a_reused_terminal(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    let launch = || crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    let (id, current) = workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.add_terminal(launch(), None, window, cx);
+        workbench.terminal_data(id, b"\x1b]99;i=old:w=100:c=1;First\x07", window, cx);
+        let old = workbench.terminal_view.osc99_notifications[0].2;
+        workbench.reuse_terminal(id, launch(), "", window, cx);
+        assert!(workbench.notifications.model.item(old).is_none());
+        assert!(workbench.terminal_view.osc99_notifications.is_empty());
+        workbench.terminal_data(id, b"\x1b]99;i=new;Second\x07", window, cx);
+        (id, workbench.terminal_view.osc99_notifications[0].2)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.terminal_view.osc99_notifications[0].0, id);
+        assert_eq!(workbench.notifications.model.item(current).unwrap().message.raw, "Second");
+    });
 }
 
 /// Presses at `from`, drags to the middle of the editor area above the panel and releases there. gpui starts a drag
@@ -163,6 +250,60 @@ fn dragging_the_single_terminal_tab_over_an_editor_group_moves_it_into_the_group
         assert!(workbench.terminal_view.group_instances().is_empty(), "the dragged terminal left the panel");
         assert_eq!(workbench.active_terminal_editor(), Some(id), "and opened in the group the drop was over");
     });
+}
+
+/// terminalInstance.ts `TerminalInstanceDragAndDropController.onDrop`: files dropped from the file manager focus the
+/// terminal under the pointer and type the first one's path, quoted for its shell (`sendPath(path, false)`), unexecuted.
+#[gpui::test]
+fn a_file_dropped_from_finder_types_its_quoted_path_at_the_prompt(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.update(|window, _| window.activate_window());
+    let (id, center) = workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.terminal_view.group_instances()[0][0];
+        workbench.terminal_view.instance_mut(id).unwrap().recording = Some(crate::terminal::Recording { events: Vec::new(), last_event: std::time::Instant::now() });
+        window.blur(cx);
+        (id, workbench.terminal_view.pane_bounds[&id].center())
+    });
+    cx.run_until_parked();
+    let paths = gpui::ExternalPaths(["/tmp/a folder/it's.txt", "/tmp/second.txt"].into_iter().map(std::path::PathBuf::from).collect());
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: center, paths });
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: center });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: center });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, _| {
+        assert!(workbench.terminal_view.focus.is_focused(window), "the drop focuses the terminal");
+        let instance = workbench.terminal_view.instance_mut(id).unwrap();
+        let quoted = instance.prepare_path_for_shell("/tmp/a folder/it's.txt");
+        assert_ne!(quoted, "/tmp/a folder/it's.txt", "the shell reads the path back quoted");
+        let events = instance.recording.take().unwrap().events;
+        assert_eq!(events, vec![serde_json::json!({ "type": "sendText", "data": quoted })], "only the first path, without a carriage return");
+    });
+}
+
+/// editorDropTarget.ts: a terminal editor registers no drop target, so the group's overlay covers it and takes a file
+/// from the file manager, opening it, rather than the terminal typing its path.
+#[gpui::test]
+fn a_file_dropped_on_a_terminal_editor_opens_in_its_group(cx: &mut gpui::TestAppContext) {
+    let file = std::env::temp_dir().join(format!("code-gpui-terminal-editor-drop-{}.txt", std::process::id()));
+    std::fs::write(&file, "dropped\n").unwrap();
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    cx.update(|window, _| window.activate_window());
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.createTerminalEditor", Vec::new(), window, cx));
+    cx.run_until_parked();
+    let (id, center) = workbench.update_in(cx, |workbench, _, _| {
+        let id = workbench.active_terminal_editor().expect("a terminal editor");
+        workbench.terminal_view.instance_mut(id).unwrap().recording = Some(crate::terminal::Recording { events: Vec::new(), last_event: std::time::Instant::now() });
+        (id, workbench.terminal_view.pane_bounds[&id].center())
+    });
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: center, paths: gpui::ExternalPaths([file.clone()].into_iter().collect()) });
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: center });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: center });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, _, _| {
+        assert_eq!(workbench.terminal_view.instance_mut(id).unwrap().recording.take().unwrap().events, Vec::<serde_json::Value>::new(), "the terminal types nothing");
+        assert_eq!(workbench.editors.active().map(|editor| editor.document().path.clone()), Some(file.clone()), "the file opens in the group");
+    });
+    std::fs::remove_file(&file).unwrap();
 }
 
 /// terminalResizeDimensionsOverlay.ts hides `cols x rows` on a 500ms timeout, not on the next frame that happens to paint.
@@ -281,6 +422,287 @@ fn a_row_hovered_when_the_tabs_list_goes_shows_no_actions_when_it_comes_back(cx:
     workbench.update_in(cx, |workbench, window, cx| workbench.open_terminal_view(window, cx));
     cx.run_until_parked();
     assert_eq!(actions_shown(cx), [false, false], "after the panel closed");
+}
+
+fn tabs_width(cx: &mut gpui::VisualTestContext) -> f32 {
+    f32::from(cx.debug_bounds("terminal-tabs").expect("two terminals show the tabs").size.width)
+}
+
+fn drag_tabs_sash(by: f32, cx: &mut gpui::VisualTestContext) {
+    let from = cx.debug_bounds("terminal-tabs-sash").unwrap().center();
+    let to = from + gpui::point(px(by), px(0.));
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// terminalMenus.ts `ViewTitle`: narrowing the list exposes Split and Kill next to the active panel terminal.
+fn click_panel_title_action_with_editor_active(action: &'static str, workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> (u32, u32, u32) {
+    drag_tabs_sash(100., cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.createTerminalEditor", Vec::new(), window, cx));
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 46.);
+    assert!(cx.debug_bounds("terminal-single-tab").is_some());
+    let ids = workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        let groups = view.group_instances();
+        let editor = workbench.active_terminal_editor().unwrap();
+        assert_eq!(view.active_instance_id(), Some(editor));
+        assert_eq!(view.group_active_instance_id(), Some(groups[1][0]));
+        (groups[0][0], groups[1][0], editor)
+    });
+    let button = cx.debug_bounds(action).unwrap().center();
+    cx.simulate_click(button, gpui::Modifiers::none());
+    cx.run_until_parked();
+    ids
+}
+
+/// terminalView.ts `panelOnlySplitAction` splits the panel's active pane even when an editor has focus.
+#[gpui::test]
+fn panel_title_split_adds_a_pane_to_the_active_panel_group(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    let (first, second, editor) = click_panel_title_action_with_editor_active("terminal-split", &workbench, cx);
+    workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        let new = view.active_instance_id().unwrap();
+        assert_eq!(view.group_instances(), vec![vec![first], vec![second, new]]);
+        assert_eq!(view.editor_instances, [editor]);
+    });
+}
+
+/// terminalActions.ts `Kill` uses the group service, while `KillViewOrEditor` follows the active terminal.
+#[gpui::test]
+fn panel_title_kill_removes_only_the_active_panel_terminal(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    let (first, second, editor) = click_panel_title_action_with_editor_active("terminal-kill", &workbench, cx);
+    workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        assert_eq!(view.group_instances(), vec![vec![first]]);
+        assert!(view.instance(second).is_none());
+        assert_eq!(view.editor_instances, [editor]);
+        assert!(view.instance(editor).is_some());
+    });
+}
+
+fn stored_tabs_width(key: &str, workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> Option<String> {
+    workbench.read_with(cx, |workbench, _| workbench.profile_storage.lock().unwrap().get(key).map(str::to_owned))
+}
+
+/// terminalTabbedView.ts `_handleOnDidSashChange`: the sash sizes the list within 46..500, the terminals take the rest,
+/// and the width snaps to icons only or to one that fits text.
+#[gpui::test]
+fn dragging_the_tabs_sash_resizes_the_list_and_stores_its_width(cx: &mut gpui::TestAppContext) {
+    use super::tabs_sash::WIDTH_HORIZONTAL_KEY;
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    cx.run_until_parked();
+    let id = workbench.update(cx, |workbench, _| workbench.terminal_view.active_instance_id().unwrap());
+    let pane_width = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| f32::from(workbench.terminal_view.pane_bounds[&id].size.width));
+    let pane = pane_width(cx);
+    assert_eq!(tabs_width(cx), 120.);
+
+    let editor_renders = |cx: &mut gpui::VisualTestContext| {
+        use crate::workbench::{layout::Part, part_view::CachedPart};
+        workbench.read_with(cx, |workbench, cx| workbench.part_view_entity(CachedPart::Grid(Part::Editor)).unwrap().read(cx).renders)
+    };
+    let from = cx.debug_bounds("terminal-tabs-sash").unwrap().center();
+    let to = from - gpui::point(px(100.), px(0.));
+    cx.simulate_mouse_move(from, None, gpui::Modifiers::none());
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let before = editor_renders(cx);
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 220.);
+    assert_eq!(editor_renders(cx), before, "dragging the sash reuses the editor");
+    assert_eq!(stored_tabs_width(WIDTH_HORIZONTAL_KEY, &workbench, cx), None, "only release writes to storage");
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 220.);
+    assert_eq!(pane_width(cx), pane - 100., "the terminal gives the list its width");
+    assert_eq!(stored_tabs_width(WIDTH_HORIZONTAL_KEY, &workbench, cx).as_deref(), Some("220"));
+
+    drag_tabs_sash(-900., cx);
+    assert_eq!(tabs_width(cx), 500.);
+    // SplitView resizes continuously, then onDidSashChange snaps and saves on release.
+    let from = cx.debug_bounds("terminal-tabs-sash").unwrap().center();
+    let to = from + gpui::point(px(430.), px(0.));
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 70., "the sash follows the pointer until release");
+    assert_eq!(stored_tabs_width(WIDTH_HORIZONTAL_KEY, &workbench, cx).as_deref(), Some("500"));
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 80., "70px is too narrow for text");
+    assert!(cx.debug_bounds(format!("terminal-tab-title-{id}").leak()).is_some());
+    drag_tabs_sash(30., cx);
+    assert_eq!(tabs_width(cx), 46.);
+    assert!(cx.debug_bounds(format!("terminal-tab-title-{id}").leak()).is_none(), "a narrow list shows icons only");
+    assert!(cx.debug_bounds("terminal-single-tab").is_some(), "the view title names the active terminal (`singleTerminalOrNarrow`)");
+    assert_eq!(stored_tabs_width(WIDTH_HORIZONTAL_KEY, &workbench, cx).as_deref(), Some("46"));
+}
+
+#[gpui::test]
+fn a_quick_tabs_sash_click_does_not_capture_later_pointer_moves(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    let position = cx.debug_bounds("terminal-tabs-sash").unwrap().center();
+    let button = MouseButton::Left;
+    let modifiers = Modifiers::none();
+    cx.simulate_mouse_move(position, None, modifiers);
+    // No new frame and hence no new mouse listeners between the press and release.
+    cx.update(|window, cx| {
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }), cx);
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(position - gpui::point(px(100.), px(0.)), None, modifiers);
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 120.);
+    assert_eq!(stored_tabs_width(super::tabs_sash::WIDTH_HORIZONTAL_KEY, &workbench, cx), None);
+}
+
+#[gpui::test]
+fn a_tabs_sash_release_over_a_mouse_reporting_terminal_is_not_terminal_input(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    let received = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let sink = received.clone();
+    let id = workbench.update_in(cx, |workbench, window, cx| {
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        let id = workbench.add_terminal(launch, None, window, cx);
+        let instance = workbench.terminal_view.instance_mut(id).unwrap();
+        instance.term.advance(b"\x1b[?1000h\x1b[?1006h");
+        instance.process_input = Some(Box::new(move |text| sink.borrow_mut().push_str(text)));
+        workbench.show_terminal_tab(window, cx);
+        id
+    });
+    cx.run_until_parked();
+    let from = cx.debug_bounds("terminal-tabs-sash").unwrap().center();
+    let to = from - gpui::point(px(600.), px(0.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 500.);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_bounds[&id].contains(&to)));
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(received.borrow().is_empty(), "the sash owns the release");
+
+    // A redraw between the second press and release must not expose the pane to that release.
+    let position = cx.debug_bounds("terminal-tabs-sash").unwrap().center();
+    let button = MouseButton::Left;
+    let modifiers = Modifiers::none();
+    cx.simulate_event(gpui::MouseDownEvent { button, position, modifiers, click_count: 2, first_mouse: false });
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 500., "double click resets on release");
+    cx.simulate_event(gpui::MouseUpEvent { button, position, modifiers, click_count: 2 });
+    cx.run_until_parked();
+    assert!(tabs_width(cx) < 500.);
+    assert!(received.borrow().is_empty(), "the sash owns both clicks");
+
+    cx.simulate_mouse_down(to, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    assert!(received.borrow().ends_with('m'), "a normal terminal click reports the release");
+}
+
+#[gpui::test]
+fn the_tabs_sash_is_at_the_right_of_a_list_at_the_left(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    workbench.update(cx, |workbench, cx| {
+        let mut user = config::model::ConfigurationModel::default();
+        user.set_value("terminal.integrated.tabs.location", serde_json::json!("left"));
+        workbench.settings.lock().unwrap().configuration.compare_and_update_local_user(user);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (list, sash) = (cx.debug_bounds("terminal-tabs").unwrap(), cx.debug_bounds("terminal-tabs-sash").unwrap());
+    assert_eq!(sash.center().x, list.right());
+    drag_tabs_sash(40., cx);
+    assert_eq!(tabs_width(cx), 160.);
+    drag_tabs_sash(-97., cx);
+    assert_eq!(tabs_width(cx), 80., "63px snaps up");
+    drag_tabs_sash(-18., cx);
+    assert_eq!(tabs_width(cx), 46., "62px snaps down");
+}
+
+/// terminalTabbedView.ts `_handleOnDidSashReset`.
+#[gpui::test]
+fn a_double_click_on_the_tabs_sash_fits_the_labels_then_collapses_the_list(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    workbench.update(cx, |workbench, cx| {
+        let mut user = config::model::ConfigurationModel::default();
+        user.set_value("terminal.integrated.tabs.description", serde_json::json!(""));
+        workbench.settings.lock().unwrap().configuration.compare_and_update_local_user(user);
+        for instance in &mut workbench.terminal_view.instances {
+            instance.user_title = Some("a name longer than the list".into());
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let double_click = |cx: &mut gpui::VisualTestContext| {
+        let position = cx.debug_bounds("terminal-tabs-sash").unwrap().center();
+        cx.simulate_event(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, modifiers: gpui::Modifiers::none(), click_count: 2, first_mouse: false });
+        cx.simulate_event(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, modifiers: gpui::Modifiers::none(), click_count: 2 });
+        cx.run_until_parked();
+        tabs_width(cx)
+    };
+    let ideal = double_click(cx);
+    assert!(ideal > 120., "{ideal}px fits the labels");
+    assert_eq!(double_click(cx), 46.);
+    assert_eq!(double_click(cx), ideal);
+}
+
+/// terminalTabbedView.ts `_getLastListWidth`: a panel beside the editors starts with a narrow list and keeps its own width.
+#[gpui::test]
+fn each_panel_orientation_keeps_its_own_tabs_width(cx: &mut gpui::TestAppContext) {
+    use super::tabs_sash::{WIDTH_HORIZONTAL_KEY, WIDTH_VERTICAL_KEY};
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    cx.simulate_resize(size(px(1800.), px(768.)));
+    let run = |command: &str, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command(command, Vec::new(), window, cx));
+        cx.run_until_parked();
+    };
+    run("workbench.action.positionPanelRight", cx);
+    assert_eq!(tabs_width(cx), 46.);
+    drag_tabs_sash(-100., cx);
+    assert_eq!(tabs_width(cx), 146.);
+    assert_eq!(stored_tabs_width(WIDTH_VERTICAL_KEY, &workbench, cx).as_deref(), Some("146"));
+    assert_eq!(stored_tabs_width(WIDTH_HORIZONTAL_KEY, &workbench, cx), None);
+    run("workbench.action.positionPanelBottom", cx);
+    assert_eq!(tabs_width(cx), 120.);
+    drag_tabs_sash(-80., cx);
+    run("workbench.action.positionPanelRight", cx);
+    assert_eq!(tabs_width(cx), 146.);
+    run("workbench.action.positionPanelBottom", cx);
+    assert_eq!(tabs_width(cx), 200.);
+
+    workbench.update(cx, |workbench, cx| workbench.drop_view_on_location(super::TERMINAL_VIEW_ID, crate::workbench::layout::Part::SideBar, None, cx));
+    cx.run_until_parked();
+    assert_eq!(tabs_width(cx), 146., "the moved view uses the vertical width even with the panel below");
+}
+
+/// terminalTabbedView.ts `layout` restores the profile width subject to the terminal's 120px minimum.
+#[gpui::test]
+fn a_narrow_panel_clamps_the_saved_tabs_width_without_overwriting_it(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(2, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.profile_storage.lock().unwrap().set("tabs-list-width-vertical", "500".into());
+        workbench.execute_command("workbench.action.positionPanelRight", Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        assert_eq!(view.pane_bounds[&view.active_instance_id().unwrap()].size.width, px(120.));
+        assert_eq!(workbench.profile_storage.lock().unwrap().get("tabs-list-width-vertical"), Some("500"));
+    });
 }
 
 fn cwd_pair(folder: &str, cwd: Option<&str>) -> super::WorkspaceFolderCwdPair {
@@ -479,5 +901,275 @@ fn localized_terminal_actions_keep_the_terminal_title(cx: &mut gpui::TestAppCont
         let input = workbench.quick_inputs.get(id).unwrap();
         assert_eq!(input.prompt.as_deref(), Some("Podaj nazwę terminala"));
         assert_eq!(input.input_box.value, title);
+    });
+}
+
+/// macOS: the input method gets every key that only types text (Vietnamese Telex, OpenKey, Korean), as xterm.js's
+/// textarea does; an unbound Option dead key can start an accent when Option is not Meta.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn macos_printable_keys_are_left_to_the_ime(cx: &mut gpui::TestAppContext) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, PlatformInput};
+
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.update(|window, _| window.activate_window());
+    let key_down = |cx: &mut gpui::VisualTestContext, key: &str, text: Option<&str>, modifiers: Modifiers| {
+        let keystroke = Keystroke { key: key.into(), key_char: text.map(Into::into), modifiers };
+        let event = KeyDownEvent { keystroke, is_held: false, prefer_character_input: false };
+        cx.update(|window, cx| window.dispatch_event(PlatformInput::KeyDown(event), cx).propagate)
+    };
+    for (key, text, modifiers) in [("a", Some("a"), Modifiers::none()), ("a", Some("A"), Modifiers::shift()), ("space", Some(" "), Modifiers::none()), ("aacute", Some("á"), Modifiers::none()), ("e", Some("´"), Modifiers::alt())] {
+        assert!(key_down(cx, key, text, modifiers), "{key} goes on to the input method");
+    }
+    for (key, text, modifiers) in [("c", Some("c"), Modifiers::control()), ("enter", None, Modifiers::none()), ("backspace", None, Modifiers::none()), ("up", None, Modifiers::none()), ("escape", None, Modifiers::none()), ("space", Some(" "), Modifiers::alt())] {
+        assert!(!key_down(cx, key, text, modifiers), "the terminal keeps {key}");
+    }
+    let option_e = Keystroke { key: "e".into(), key_char: Some("´".into()), modifiers: Modifiers::alt() };
+    assert!(!super::ime::leaves_to_ime(&option_e, true));
+    assert_eq!(crate::terminal::keys::evaluate(&option_e, false, true), crate::terminal::keys::KeyResult::Send("\x1be".into()));
+    // A plain key bound to a command the shell does not skip is typed, as before, not left to the input method.
+    let received = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let sink = received.clone();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let bound = crate::keybindings::Item::new(crate::keybindings::parse_keybinding("shift+a"), "x", None, None, false);
+        workbench.set_user_keybindings(vec![bound]);
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        let id = workbench.add_terminal(launch, None, window, cx);
+        workbench.terminal_view.instance_mut(id).unwrap().process_input = Some(Box::new(move |text| sink.borrow_mut().push_str(text)));
+        workbench.show_terminal_tab(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!key_down(cx, "a", Some("A"), Modifiers::shift()));
+    assert_eq!(*received.borrow(), "A", "the terminal types a bound plain key");
+    cx.simulate_keystrokes("x");
+    assert_eq!(*received.borrow(), "Ax", "an unbound plain key reaches the input handler once");
+    workbench.update(cx, |workbench, _| workbench.terminal_view.active_instance_mut().unwrap().waiting_on_exit = true);
+    assert!(!key_down(cx, "a", Some("a"), Modifiers::none()), "any key closes a task terminal that waits on exit");
+}
+
+/// Each test has its own in-memory user settings layer.
+fn enable_smooth_scrolling(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) {
+    workbench.read_with(cx, |workbench, _| {
+        let mut user = config::model::ConfigurationModel::default();
+        user.set_value("terminal.integrated.smoothScrolling", true.into());
+        workbench.settings.lock().unwrap().configuration.compare_and_update_local_user(user);
+    });
+}
+
+fn terminal_with_smooth_scrolling(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, u32, &mut gpui::VisualTestContext) {
+    let (workbench, id, cx) = terminal_with_output_at_the_right_edge(cx);
+    enable_smooth_scrolling(&workbench, cx);
+    (workbench, id, cx)
+}
+
+fn wheel(workbench: &gpui::Entity<Workbench>, id: u32, lines: f32, cx: &mut gpui::VisualTestContext) {
+    let position = workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_bounds[&id].center());
+    cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Lines(gpui::point(0., lines)), ..Default::default() });
+    cx.run_until_parked();
+}
+
+fn advance_scroll(ms: u64, cx: &mut gpui::VisualTestContext) {
+    cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+/// rscode#99, xtermTerminal.ts `_updateSmoothScrolling` and `RenderConstants.SmoothScrollDuration`.
+#[gpui::test]
+fn a_physical_mouse_wheel_scrolls_the_terminal_smoothly_with_smooth_scrolling(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    let start = viewport_y(&workbench, id, cx);
+    wheel(&workbench, id, -3., cx);
+    advance_scroll(40, cx);
+    let middle = viewport_y(&workbench, id, cx);
+    advance_scroll(88, cx);
+    let end = viewport_y(&workbench, id, cx);
+    assert!(start < middle && middle < end, "viewport_y {middle} strictly between {start} and {end} at 40 ms");
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.smooth_scrolling.is_empty()));
+    advance_scroll(300, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), end);
+}
+
+#[gpui::test]
+fn a_physical_mouse_wheel_scrolls_the_terminal_at_once_without_smooth_scrolling(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_output_at_the_right_edge(cx);
+    wheel(&workbench, id, -3., cx);
+    let landed = viewport_y(&workbench, id, cx);
+    assert!(landed > 0);
+    advance_scroll(300, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), landed);
+}
+
+#[gpui::test]
+fn a_trackpad_scroll_scrolls_the_terminal_at_once_with_smooth_scrolling(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    wheel(&workbench, id, -3., cx);
+    let position = workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_bounds[&id].center());
+    cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-800.))), ..Default::default() });
+    cx.run_until_parked();
+    let landed = viewport_y(&workbench, id, cx);
+    assert!(landed > 0);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.smooth_scrolling.is_empty()));
+    advance_scroll(300, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), landed);
+}
+
+/// scrollable.ts `combine` restarts from the displayed row even when the target is the original starting row.
+#[gpui::test]
+fn a_second_physical_notch_mid_animation_restarts_from_the_current_position(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    wheel(&workbench, id, -3., cx);
+    advance_scroll(40, cx);
+    let middle = viewport_y(&workbench, id, cx);
+    assert!(middle > 0);
+    wheel(&workbench, id, 3., cx);
+    assert_eq!(viewport_y(&workbench, id, cx), middle);
+    advance_scroll(128, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), 0);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.smooth_scrolling.is_empty()));
+}
+
+#[gpui::test]
+fn a_late_notch_extends_the_terminal_scroll_past_the_first_deadline(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    wheel(&workbench, id, -3., cx);
+    advance_scroll(112, cx);
+    let first = viewport_y(&workbench, id, cx);
+    wheel(&workbench, id, -3., cx);
+    advance_scroll(16, cx);
+    let middle = viewport_y(&workbench, id, cx);
+    advance_scroll(112, cx);
+    let end = viewport_y(&workbench, id, cx);
+    assert!(first < middle && middle < end, "the second notch jumped at the first deadline: {first}, {middle}, {end}");
+}
+
+#[gpui::test]
+fn smooth_scrolling_preserves_alternate_screen_arrows_and_mouse_reports(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    enable_smooth_scrolling(&workbench, cx);
+    let input = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let id = workbench.update_in(cx, |workbench, window, cx| {
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        let id = workbench.add_terminal(launch, None, window, cx);
+        workbench.show_terminal_tab(window, cx);
+        let sink = input.clone();
+        workbench.terminal_view.instance_mut(id).unwrap().process_input = Some(Box::new(move |data| sink.borrow_mut().push_str(data)));
+        workbench.terminal_data(id, b"\x1b[?1049h\x1b[?1007h", window, cx);
+        id
+    });
+    cx.run_until_parked();
+    wheel(&workbench, id, -3., cx);
+    assert!(input.take().starts_with("\x1b[B"));
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.terminal_data(id, b"\x1b[?1000h\x1b[?1006h", window, cx);
+    });
+    wheel(&workbench, id, 3., cx);
+    assert!(input.take().starts_with("\x1b[<64;"));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.smooth_scrolling.is_empty()));
+}
+
+#[gpui::test]
+fn a_trackpad_delta_is_added_to_the_pending_wheel_destination(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    let (position, cell) = workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        (view.pane_bounds[&id].center(), view.metrics.as_ref().unwrap().cell_height)
+    });
+    // Start exactly 10 rows of motion. At a 20 px cell this is Lines(-4) followed by Pixels(-47).
+    wheel(&workbench, id, -10. * cell / super::SCROLL_WHEEL_SENSITIVITY, cx);
+    let delta = -2.9375 * cell * 40. / super::SCROLL_WHEEL_SENSITIVITY;
+    cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))), ..Default::default() });
+    cx.run_until_parked();
+    assert_eq!(viewport_y(&workbench, id, cx), 13);
+    advance_scroll(128, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), 13);
+}
+
+#[gpui::test]
+fn an_outward_trackpad_delta_keeps_the_pending_wheel_animation_at_the_boundary(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    wheel(&workbench, id, -1000., cx);
+    let (position, bottom) = workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        (view.pane_bounds[&id].center(), view.instance(id).unwrap().term.history_size())
+    });
+    cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-81.))), ..Default::default() });
+    cx.run_until_parked();
+    assert_eq!(viewport_y(&workbench, id, cx), 0);
+    advance_scroll(40, cx);
+    let middle = viewport_y(&workbench, id, cx);
+    assert!(0 < middle && middle < bottom);
+    advance_scroll(88, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), bottom);
+}
+
+#[gpui::test]
+fn disabling_smooth_scrolling_keeps_the_current_wheel_animation(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    wheel(&workbench, id, -3., cx);
+    let target = workbench.read_with(cx, |workbench, _| {
+        let mut user = config::model::ConfigurationModel::default();
+        user.set_value("terminal.integrated.smoothScrolling", false.into());
+        workbench.settings.lock().unwrap().configuration.compare_and_update_local_user(user);
+        workbench.terminal_view.smooth_scrolling[&id].animation.to.0 as usize
+    });
+    advance_scroll(40, cx);
+    let middle = viewport_y(&workbench, id, cx);
+    assert!(0 < middle && middle < target);
+    advance_scroll(88, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), target);
+    wheel(&workbench, id, -3., cx);
+    assert!(viewport_y(&workbench, id, cx) > target);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.smooth_scrolling.is_empty()));
+}
+
+/// scrollable.ts setScrollPositionNow cancels a pending animation even at the same row.
+#[gpui::test]
+fn pressing_the_terminal_slider_before_the_first_frame_stops_smooth_scrolling(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    let (_, slider) = scrollbar_bounds(&workbench, id, cx);
+    let press = slider.center();
+    cx.simulate_mouse_move(press, None, Modifiers::none());
+    wheel(&workbench, id, -3., cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.smooth_scrolling.contains_key(&id)));
+    cx.simulate_mouse_move(press, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let above = press - gpui::point(px(0.), px(20.));
+    cx.simulate_mouse_move(above, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::none());
+    advance_scroll(128, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), 0);
+}
+
+#[gpui::test]
+fn immediate_scroll_and_input_supersede_the_first_smooth_scrolling_frame(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    let run = |command: &str, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| workbench.execute_command(command, Vec::new(), window, cx));
+        cx.run_until_parked();
+    };
+    wheel(&workbench, id, -3., cx);
+    run("workbench.action.terminal.scrollToTop", cx);
+    advance_scroll(128, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), 0);
+    run("workbench.action.terminal.scrollToBottom", cx);
+    let bottom = viewport_y(&workbench, id, cx);
+    wheel(&workbench, id, 3., cx);
+    workbench.update(cx, |workbench, _| workbench.terminal_view.instance_mut(id).unwrap().input("x"));
+    advance_scroll(128, cx);
+    assert_eq!(viewport_y(&workbench, id, cx), bottom);
+}
+
+#[gpui::test]
+fn reusing_a_terminal_retires_its_smooth_scrolling_task(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_smooth_scrolling(cx);
+    wheel(&workbench, id, -3., cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert!(workbench.terminal_view.smooth_scrolling.contains_key(&id));
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        workbench.reuse_terminal(id, launch, "", window, cx);
+        assert!(workbench.terminal_view.smooth_scrolling.is_empty());
     });
 }

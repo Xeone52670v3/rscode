@@ -16,7 +16,7 @@ Three types in `app/src/editor.rs` carry the state:
 
 **Invariant:** the caller of an edit hands the returned `ContentChanged` to `app/src/workbench/model_events.rs::model_content_changed`, and a cursor move without an edit goes to `app/src/workbench/model_events.rs::cursor_position_changed`. The host hears the change first, then the listeners of the model and of the active code editor run. An edit the host does not see breaks every language feature of the document.
 
-An editor that shares its model with another editor follows the other's edits from the model's edit log: `app/src/editor/edit.rs::sync_with_model` moves its cursors and folds to the new version. It runs at the top of the Workbench's `render` (`app/src/workbench/folding_providers.rs::sync_editors`), before any step reads a cursor: a cursor left past the end of a shortened line panics the first word lookup (rscode#909).
+An editor that shares its model with another editor follows the other's edits from the model's edit log: `app/src/editor/edit.rs::sync_with_model` moves its cursors and folds to the new version. It runs at the top of the Workbench's `render` (`app/src/workbench/folding_providers.rs::sync_editors`), before any step reads a cursor: a cursor left past the end of a shortened line panics the first word lookup (rscode#909). It visits every code editor `app/src/editor.rs::EditorGroup::active` can return: the tabs of every group, the models without a tab, the diff and multi diff side editors, the merge input editors and the peek editors, which share the model of the file they preview.
 
 ## Positions and units
 

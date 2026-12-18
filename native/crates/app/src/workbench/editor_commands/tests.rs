@@ -66,3 +66,23 @@ fn an_extension_that_overrides_type_types_through_default_type(cx: &mut TestAppC
     assert_eq!(lines(cx), ["h"]);
     assert!(forwarded().is_empty(), "the extension's `type` does not run again");
 }
+
+/// sidebarActions.ts `FocusSideBarAction` (ctrl+0): a hidden primary side bar is shown, preserving the active Search view.
+#[gpui::test]
+fn focus_side_bar_shows_the_hidden_side_bar(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let extensions = exthost::scan::scan_builtin_extensions(&app_root.join("extensions")).unwrap();
+    let theme = load_theme(&extensions, "Dark Modern").unwrap();
+    let (sender, _messages) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&extensions), crate::default_settings(), HostSync::new(sender), cx));
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("workbench.view.search", Vec::new(), window, cx));
+        window.focus(&workbench.editor_focus, cx);
+    });
+    workbench.update(cx, |workbench, cx| workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, true, cx));
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.is_part_visible(crate::workbench::layout::Part::SideBar)));
+    drop(workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.focusSideBar", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.is_part_visible(crate::workbench::layout::Part::SideBar)));
+    assert!(workbench.update_in(cx, |workbench, window, _| workbench.search.input(crate::workbench::search_view::SearchField::Query).focus.is_focused(window)));
+}
