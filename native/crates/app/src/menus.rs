@@ -202,6 +202,10 @@ pub enum MenuId {
     TerminalEditorInstanceContext,
     TerminalInstanceContext,
     TerminalTabContext,
+    /// `MenuId.TerminalNewDropdownContext`: the static items after the profiles in the New Terminal dropdown.
+    TerminalNewDropdownContext,
+    /// `MenuId.TerminalTabEmptyAreaContext`: the context menu of the terminal tabs list below its rows.
+    TerminalTabEmptyAreaContext,
     CommentThreadTitle,
     CommentThreadActions,
     /// `MenuId.CommentThreadAdditionalActions`: secondary buttons below a thread widget's body.
@@ -708,6 +712,14 @@ const WORKBENCH_MENUS: &[Row] = &[
     (MenuId::TerminalTabContext, None, "workbench.action.terminal.changeColorActiveTab", "Change Color...", "3_edit", 0., None, None),
     (MenuId::TerminalTabContext, None, "workbench.action.terminal.sizeToContentWidth", "Toggle Size to Content Width", "3_edit", 0., None, None),
     (MenuId::TerminalTabContext, None, "workbench.action.terminal.killActiveTab", "Kill Terminal", "7_kill", 0., None, None),
+    // terminalMenus.ts: the TerminalNewDropdownContext items.
+    (MenuId::TerminalNewDropdownContext, None, "workbench.action.terminal.selectDefaultShell", "Select Default Profile", "3_configure", 0., None, None),
+    (MenuId::TerminalNewDropdownContext, None, "workbench.action.terminal.openSettings", "Configure Terminal Settings", "3_configure", 0., None, None),
+    (MenuId::TerminalNewDropdownContext, None, "workbench.action.tasks.runTask", "Run Task...", "4_tasks", 1., Some(TASK_EXECUTION_SUPPORTED), None),
+    (MenuId::TerminalNewDropdownContext, None, "workbench.action.tasks.configureTaskRunner", "Configure Tasks...", "4_tasks", 2., Some(TASK_EXECUTION_SUPPORTED), None),
+    // terminalMenus.ts `TerminalTabEmptyAreaContext`
+    (MenuId::TerminalTabEmptyAreaContext, None, "workbench.action.terminal.newWithProfile", "New Terminal With Profile...", "1_create", 0., None, None),
+    (MenuId::TerminalTabEmptyAreaContext, None, "workbench.action.terminal.new", "New Terminal", "1_create", 0., None, None),
     // editor.contribution.ts: the EditorTitleContext items of the commands the port has.
     (MenuId::EditorTitleContext, None, "workbench.action.closeActiveEditor", "Close", "1_close", 10., Some("!activeEditorCannotClose"), None),
     (MenuId::EditorTitleContext, None, "workbench.action.closeOtherEditors", "Close Others", "1_close", 20., None, Some("groupEditorsCount != '1'")),
@@ -1206,7 +1218,7 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
         let scope = format!("{:?}", item.menu);
         let translate = |title: &mut String| {
             // Short titles and stable-only entries absent from the OSS reference's menu dump, and the menus it has
-            // no scope for (NamedLayoutsMenu, CommentGlyphContext).
+            // no scope for.
             let value = match (item.menu, title.as_str()) {
                 (MenuId::MenubarAppearanceMenu, "&&Primary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#primary sidebar mnemonic"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Secondary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#miCloseSecondarySideBar"), title),
@@ -1218,6 +1230,10 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
                 (MenuId::GlobalActivity, "Show Update Release Notes") => crate::nls::localize_key(Some("vs/workbench/contrib/update/browser/update#showUpdateReleaseNotes"), title),
                 (MenuId::MenubarHelpMenu, "Show &&Release Notes") => crate::nls::localize_key(Some("vs/workbench/contrib/update/browser/update.contribution#mshowReleaseNotes"), title),
                 (MenuId::ExtensionContext, "Auto Update (Publisher)") => crate::nls::localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#toggleAutoUpdatesForPublisherLabel"), title),
+                (MenuId::TerminalNewDropdownContext, "Select Default Profile") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/browser/terminalMenus#workbench.action.terminal.selectDefaultProfile"), title),
+                (MenuId::TerminalNewDropdownContext, "Configure Terminal Settings") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/browser/terminalMenus#workbench.action.terminal.openSettings"), title),
+                (MenuId::TerminalNewDropdownContext, "Run Task...") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/browser/terminalMenus#workbench.action.tasks.runTask"), title),
+                (MenuId::TerminalNewDropdownContext, "Configure Tasks...") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/browser/terminalMenus#workbench.action.tasks.configureTaskRunner"), title),
                 (MenuId::NamedLayoutsMenu, "Primary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#primary sidebar"), title),
                 (MenuId::NamedLayoutsMenu, "Secondary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#secondarySideBar"), title),
                 (MenuId::NamedLayoutsMenu, "Panel") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#panel"), title),
@@ -1229,6 +1245,8 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
                 (MenuId::CommentGlyphContext, "Collapse All Comments") => crate::nls::localize_key(Some("vs/workbench/contrib/comments/browser/commentsEditorContribution#comments.collapseAll"), title),
                 (MenuId::CommentGlyphContext, "Expand All Comments") => crate::nls::localize_key(Some("vs/workbench/contrib/comments/browser/commentsEditorContribution#comments.expandAll"), title),
                 (MenuId::CommentGlyphContext, "Toggle Editor Commenting") => crate::nls::localize_key(Some("vs/workbench/contrib/comments/browser/commentsEditorContribution#comments.toggleCommenting"), title),
+                (MenuId::TerminalTabEmptyAreaContext, "New Terminal") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/common/terminalStrings#terminal.new"), title),
+                (MenuId::TerminalTabEmptyAreaContext, "New Terminal With Profile...") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/browser/terminalMenus#workbench.action.terminal.newWithProfile.short"), title),
                 _ => crate::nls::localize_in(&scope, title),
             };
             if value != title.as_str() {

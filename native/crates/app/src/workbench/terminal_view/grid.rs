@@ -161,7 +161,7 @@ pub fn paint(bounds: Bounds<Pixels>, instance: &TerminalInstance, look: &Look, w
     let colors = look.colors;
     let overrides = term.color_overrides();
     let resolve = |color: Color, bold: bool| resolve_color(color, bold, &overrides, look);
-    let cursor_point = term.cursor().point;
+    let cursor_point = term.render_cursor().point;
     let cursor_shape = term.cursor_style().shape;
     let selection = term.selection_range();
     let cursor_row = cursor_point.line.0 + offset;

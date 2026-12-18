@@ -16,7 +16,10 @@
 #   quit: the quit Apple event to the launched process until every process of the tree is gone
 # Prints one TSV row per app and metric: the median and the samples.
 #
-#   APPS="name1=command1;name2=command2" FOLDER=<dir> port/tools/perf/bench
+#   FOLDER=<dir> port/tools/perf/bench
+#   The release comparison runs RSCode, VS Code, Zed, Winc and Wu from /Applications.
+#   RSCODE, VSCODE, ZED, WINC and WU can point to the respective GUI executables.
+#   APPS="name1=command1;name2=command2" selects custom commands instead.
 #   A command runs with BENCH_DATA (its app's own folder, kept for all its runs) and FOLDER in the environment, and
 #   must exec the app's binary (the process that owns its windows). A command that names $FOLDER passes its own
 #   arguments (Zed: port/tools/perf/bench-zed "$BENCH_DATA" "$FOLDER"); any other gets VS Code's appended:
@@ -31,7 +34,26 @@ RUNS=${RUNS:-5}
 IDLE_FROM=${IDLE_FROM:-60}
 IDLE_SECONDS=${IDLE_SECONDS:-30}
 FOLDER=${FOLDER:?set FOLDER=<folder to open>}
-IFS=';' read -r -a apps <<< "${APPS:?set APPS=\"name=command;...\"}"
+if [[ ${APPS+x} ]]; then
+  IFS=';' read -r -a apps <<< "${APPS:?set APPS=\"name=command;...\"}"
+else
+  export RSCODE=${RSCODE:-/Applications/RSCode.app/Contents/MacOS/rscode}
+  export VSCODE=${VSCODE:-/Applications/Visual Studio Code.app/Contents/MacOS/Code}
+  export ZED=${ZED:-/Applications/Zed.app/Contents/MacOS/zed}
+  export WINC=${WINC:-/Applications/Winc.app/Contents/MacOS/winc}
+  export WU=${WU:-/Applications/Wu.app/Contents/MacOS/wu}
+  for binary in "$RSCODE" "$VSCODE" "$ZED" "$WINC" "$WU"; do
+    [[ -x $binary ]] || { echo "bench: missing editor executable: $binary" >&2; exit 1; }
+  done
+  BENCH_TOOLS_DIR=$(cd "$(dirname "$0")" && pwd)
+  export BENCH_TOOLS_DIR
+  [[ -n ${SETTINGS:-} ]] || SETTINGS='{"chat.disableAIFeatures":true}'
+  apps=('rscode="$RSCODE"'
+    'vscode="$VSCODE" --disable-extension GitHub.copilot-chat'
+    'zed="$BENCH_TOOLS_DIR/bench-zed" "$BENCH_DATA" "$FOLDER"'
+    'winc="$BENCH_TOOLS_DIR/bench-winc" "$BENCH_DATA" "$FOLDER"'
+    'wu="$BENCH_TOOLS_DIR/bench-wu" "$BENCH_DATA" "$FOLDER"')
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"; [[ -n ${PORT_GUI_LOCK_HELD:-} ]] || rm -rf /tmp/port-gui.lock' EXIT
 swiftc -O "$(dirname "$0")/bench-window.swift" -o "$scratch/bench-window"
@@ -72,7 +94,7 @@ measure_once() {
   [[ -z ${COLD:-} ]] || sudo -n purge
   start=$(now)
   [[ $command == *'$FOLDER'* ]] ||
-    command+=" --disable-workspace-trust --user-data-dir '$dir/user-data' --extensions-dir '$dir/extensions' '$FOLDER'"
+    command+=' --disable-workspace-trust --user-data-dir "$BENCH_DATA/user-data" --extensions-dir "$BENCH_DATA/extensions" "$FOLDER"'
   BENCH_DATA=$dir FOLDER=$FOLDER bash -c "exec $command" >/dev/null 2>&1 &
   pid=$!
   "$scratch/bench-memory" watch "$pid" > "$dir/memory" &

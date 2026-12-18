@@ -13,7 +13,7 @@ Run commands from the checkout root. Open a script for its arguments and environ
 | Check system integration | [Shell](checks/shell-check), [relaunch and GUI](checks/shell-gui-check), [settings](checks/settings-check), [user data](checks/user-data-fs-check) |
 | Check extensions | [Upstream API suites](extensions/api-tests), [built-in suites](extensions/extension-tests), [VSIX install and removal](extensions/extensions-check), [webviews](extensions/webview-check), [EditContext](extensions/edit-context-check) |
 | Audit privacy | [Runtime behavior](privacy/privacy-check), [network capture](privacy/network-capture), [telemetry in shipped code](privacy/telemetry-source-check) |
-| Measure performance | [Benchmark](perf/bench), [check budgets](perf/bench-check.ts), [Zed launcher](perf/bench-zed), [memory soak](perf/memory-soak) |
+| Measure performance | [Benchmark](perf/bench), [check budgets](perf/bench-check.ts), [Zed](perf/bench-zed), [Winc](perf/bench-winc) and [Wu](perf/bench-wu) launchers, [memory soak](perf/memory-soak) |
 
 ## Compare with VS Code
 

@@ -63,17 +63,17 @@
 
 Median of {{runs}} runs after warm-up with `port/tools/perf/bench` on {{machine}}, {{date}}. Build `{{commit}}` opened {{workspace}} with {{cache}} cache. One-minute load {{load}}, memory pressure {{pressure}}.
 
-| Metric | RSCode {{version}} | VS Code {{upstream}} | Zed {{zed}} |
-|---|---:|---:|---:|
-| First window (s) | | | |
-| Ready (s) | | | |
-| CPU until ready (s) | | | |
-| Idle CPU (% of a core) | | | |
-| Quit (s) | | | |
-| Peak footprint (MiB) | | | |
-| Peak RSS (MiB) | | | |
-| Footprint at 90 s (MiB) | | | |
-| RSS at 90 s (MiB) | | | |
-| Extension host footprint (MiB) | | | - |
+| Metric | RSCode {{version}} | VS Code {{upstream}} | Zed {{zed}} | Winc {{winc}} | Wu {{wu}} |
+|---|---:|---:|---:|---:|---:|
+| First window (s) | | | | | |
+| Ready (s) | | | | | |
+| CPU until ready (s) | | | | | |
+| Idle CPU (% of a core) | | | | | |
+| Quit (s) | | | | | |
+| Peak footprint (MiB) | | | | | |
+| Peak RSS (MiB) | | | | | |
+| Footprint at 90 s (MiB) | | | | | |
+| RSS at 90 s (MiB) | | | | | |
+| Extension host footprint (MiB) | | | - | - | - |
 
 </details>

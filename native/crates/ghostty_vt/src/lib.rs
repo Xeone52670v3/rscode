@@ -6,6 +6,7 @@
 
 mod selection;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::{Add, AddAssign, Index, Sub, SubAssign};
 
@@ -213,7 +214,7 @@ impl Cell {
 }
 
 /// A line's cells, read from the terminal at one moment.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Row(Vec<Cell>);
 
 impl Row {
@@ -272,6 +273,8 @@ impl TermMode {
     pub const FOCUS_IN_OUT: TermMode = TermMode(1 << 9);
     /// DECTCEM (`?25`)
     pub const SHOW_CURSOR: TermMode = TermMode(1 << 10);
+    /// Synchronized output (`?2026`)
+    pub const SYNCHRONIZED_OUTPUT: TermMode = TermMode(1 << 11);
 
     pub fn contains(self, other: TermMode) -> bool {
         self.0 & other.0 == other.0
@@ -305,6 +308,7 @@ pub struct CursorStyle {
     pub blinking: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Cursor {
     pub point: Point,
     /// The cursor sits past the last column, so the next character wraps first.
@@ -337,7 +341,33 @@ impl Default for Config {
 
 /// The colors a program set with OSC 4, 10, 11 and 12 over the defaults the terminal was given; index 256 is the
 /// foreground, 257 the background, 258 the cursor.
+#[derive(Clone)]
 pub struct ColorOverrides(Vec<Option<Rgb>>);
+
+impl ColorOverrides {
+    fn read(terminal: &Terminal<'_>) -> Option<Self> {
+        let mut overrides = vec![None; 259];
+        let (palette, defaults) = (terminal.color_palette().ok()?, terminal.default_color_palette().ok()?);
+        for index in 0..256 {
+            if palette.0[index] != defaults.0[index] {
+                overrides[index] = Some(palette.0[index]);
+            }
+        }
+        let pairs = [
+            (terminal.fg_color(), terminal.default_fg_color()),
+            (terminal.bg_color(), terminal.default_bg_color()),
+            (terminal.cursor_color(), terminal.default_cursor_color()),
+        ];
+        for (offset, (current, default)) in pairs.into_iter().enumerate() {
+            if let Some(value) = current.ok()?
+                && default.ok()? != Some(value)
+            {
+                overrides[256 + offset] = Some(value);
+            }
+        }
+        Some(Self(overrides))
+    }
+}
 
 impl Index<usize> for ColorOverrides {
     type Output = Option<Rgb>;
@@ -363,12 +393,26 @@ pub struct Effects {
     pub bell: bool,
     /// The title changed: `Some(title)`, `Some("")` after a reset.
     pub title: Option<String>,
+    /// A DEC 2026 synchronized output hold ended during the parsed bytes.
+    pub render_hold_released: bool,
+}
+
+/// The viewport and cursor frozen when the program entered DEC 2026 synchronized output.
+struct HeldFrame {
+    colors: ColorOverrides,
+    rows: Vec<Row>,
+    cursor_style: CursorStyle,
+    cursor: Cursor,
+    display_offset: usize,
 }
 
 /// The effect callbacks' state, the userdata the terminal hands them.
 struct Handler {
     effects: Effects,
     size: SizeReportSize,
+    render: RefCell<Render>,
+    render_hold: bool,
+    held_frame: Option<HeldFrame>,
 }
 
 impl effect::OnPtyWrite for Handler {
@@ -415,6 +459,20 @@ impl effect::OnXtversion for Handler {
     }
 }
 
+impl effect::OnRenderHold for Handler {
+    fn on_render_hold(&mut self, terminal: &Terminal<'_>, held: bool) {
+        // A panic here would unwind into Zig, so frame capture uses fallible reads only.
+        if held {
+            self.held_frame = capture_frame(terminal, self.render.get_mut());
+            self.render_hold = true;
+        } else {
+            self.render_hold = false;
+            self.held_frame = None;
+            self.effects.render_hold_released = true;
+        }
+    }
+}
+
 /// xterm.js 6.1's replies (`CSI c`, `CSI > c`, `CSI > q`), the ones VS Code's terminal gives.
 const XTVERSION: &str = "xterm.js(6.1.0-beta.337)";
 
@@ -427,7 +485,6 @@ struct Render {
 
 pub struct Term {
     selection: Option<selection::Selection>,
-    render: RefCell<Render>,
     raw: Terminal<'static>,
     config: Config,
     default_colors: Option<DefaultColors>,
@@ -437,17 +494,18 @@ impl Term {
     pub fn new(cols: u16, rows: u16, config: Config) -> Term {
         let mut raw = Terminal::new(cols.max(1), rows.max(1)).unwrap();
         let size = SizeReportSize { rows, columns: cols, cell_width: 0, cell_height: 0 };
-        raw.register_effects(Handler { effects: Effects::default(), size })
+        let render = Render { state: RenderState::new().unwrap(), rows: RowIterator::new().unwrap(), cells: CellIterator::new().unwrap() };
+        raw.register_effects(Handler { effects: Effects::default(), size, render: RefCell::new(render), render_hold: false, held_frame: None })
             .and_then(|effects| effects.with_on_pty_write())
             .and_then(|effects| effects.with_on_bell())
             .and_then(|effects| effects.with_on_title_changed())
             .and_then(|effects| effects.with_on_size())
             .and_then(|effects| effects.with_on_device_attributes())
             .and_then(|effects| effects.with_on_xtversion())
+            .and_then(|effects| effects.with_on_render_hold())
             .unwrap();
         raw.set_scrollback_max_bytes(Some(usize::MAX)).unwrap();
-        let render = Render { state: RenderState::new().unwrap(), rows: RowIterator::new().unwrap(), cells: CellIterator::new().unwrap() };
-        let mut term = Term { selection: None, render: RefCell::new(render), raw, config: Config::default(), default_colors: None };
+        let mut term = Term { selection: None, raw, config: Config::default(), default_colors: None };
         term.apply_config(&config);
         term.config = config;
         term
@@ -455,6 +513,43 @@ impl Term {
 
     fn handler(&mut self) -> &mut Handler {
         self.raw.effect_handler_mut::<Handler>().unwrap()
+    }
+
+    fn handler_ref(&self) -> &Handler {
+        self.raw.effect_handler::<Handler>().unwrap()
+    }
+
+    /// Whether the program currently holds screen updates via DEC mode 2026.
+    pub fn is_render_held(&self) -> bool {
+        self.handler_ref().render_hold
+    }
+
+    /// Ends an active DEC 2026 render hold (for example, on the safety timeout) and resets mode 2026
+    /// so a future `?2026h` can start a new hold. Returns whether a hold was active.
+    pub fn release_render_hold(&mut self) -> bool {
+        let was_held = {
+            let handler = self.handler();
+            let was_held = handler.render_hold;
+            handler.render_hold = false;
+            handler.held_frame = None;
+            was_held
+        };
+        if was_held {
+            let _ = self.raw.set_mode(Mode::SYNC_OUTPUT, false);
+        }
+        was_held
+    }
+
+    fn held_frame_for_viewport(&self) -> Option<&HeldFrame> {
+        let handler = self.handler_ref();
+        if !handler.render_hold {
+            return None;
+        }
+        let held = handler.held_frame.as_ref()?;
+        let matches_viewport = held.display_offset == self.display_offset()
+            && held.rows.len() == self.screen_lines()
+            && held.rows.first().is_none_or(|row| row.len() == self.columns());
+        matches_viewport.then_some(held)
     }
 
     /// Applies changed options: the scrollback limit, the word separators and the default cursor.
@@ -494,28 +589,12 @@ impl Term {
         self.default_colors = Some(colors);
     }
 
-    /// The colors OSC 4, 10, 11 and 12 changed from the defaults `set_default_colors` gave.
-    pub fn color_overrides(&self) -> ColorOverrides {
-        let mut overrides = vec![None; 259];
-        let (palette, defaults) = (self.raw.color_palette().unwrap(), self.raw.default_color_palette().unwrap());
-        for index in 0..256 {
-            if palette.0[index] != defaults.0[index] {
-                overrides[index] = Some(palette.0[index]);
-            }
+    /// The OSC 4, 10, 11 and 12 overrides for the painted frame. The parser answers queries from its live palette.
+    pub fn color_overrides(&self) -> Cow<'_, ColorOverrides> {
+        match self.held_frame_for_viewport() {
+            Some(frame) => Cow::Borrowed(&frame.colors),
+            None => Cow::Owned(ColorOverrides::read(&self.raw).unwrap()),
         }
-        let pairs = [
-            (self.raw.fg_color(), self.raw.default_fg_color()),
-            (self.raw.bg_color(), self.raw.default_bg_color()),
-            (self.raw.cursor_color(), self.raw.default_cursor_color()),
-        ];
-        for (offset, (current, default)) in pairs.into_iter().enumerate() {
-            if let Some(value) = current.unwrap()
-                && default.unwrap() != Some(value)
-            {
-                overrides[256 + offset] = Some(value);
-            }
-        }
-        ColorOverrides(overrides)
     }
 
     /// Parses the program's output.
@@ -603,6 +682,7 @@ impl Term {
             (1005, TermMode::UTF8_MOUSE),
             (1004, TermMode::FOCUS_IN_OUT),
             (25, TermMode::SHOW_CURSOR),
+            (2026, TermMode::SYNCHRONIZED_OUTPUT),
         ];
         let mut mode = TermMode::default();
         for (number, flag) in modes {
@@ -621,6 +701,14 @@ impl Term {
         Cursor { point: Point::new(Line(y as i32), Column(x as usize)), input_needs_wrap: self.raw.is_cursor_pending_wrap().unwrap() }
     }
 
+    /// The cursor position to draw: frozen to the latched frame during a DEC 2026 render hold, live otherwise.
+    pub fn render_cursor(&self) -> Cursor {
+        if let Some(held) = self.held_frame_for_viewport() {
+            return held.cursor;
+        }
+        self.cursor()
+    }
+
     /// The pen the next printed character takes (SGR state), as a blank cell.
     pub fn cursor_template(&self) -> Cell {
         let mut cell = Cell::default();
@@ -630,17 +718,12 @@ impl Term {
 
     /// The cursor's shape and blinking as DECSCUSR and the defaults set it; `Hidden` while DECTCEM hides it.
     pub fn cursor_style(&self) -> CursorStyle {
-        let mut render = self.render.borrow_mut();
+        if let Some(held) = self.held_frame_for_viewport() {
+            return held.cursor_style;
+        }
+        let mut render = self.handler_ref().render.borrow_mut();
         let snapshot = render.state.update(&self.raw).unwrap();
-        let blinking = snapshot.cursor_blinking().unwrap();
-        let shape = match snapshot.cursor_visual_style().unwrap() {
-            _ if !snapshot.cursor_visible().unwrap() => CursorShape::Hidden,
-            GhosttyCursorStyle::Bar => CursorShape::Beam,
-            GhosttyCursorStyle::Underline => CursorShape::Underline,
-            GhosttyCursorStyle::BlockHollow => CursorShape::HollowBlock,
-            _ => CursorShape::Block,
-        };
-        CursorStyle { shape, blinking }
+        read_cursor_style(&snapshot).unwrap()
     }
 
     /// The viewport's distance from the bottom, in lines.
@@ -715,49 +798,16 @@ impl Term {
     }
 
     /// The viewport's rows, top to bottom, from the render state: one call reads a row's raw cells, where `row`
-    /// resolves a grid reference per cell.
-    pub fn viewport_rows(&self) -> Vec<Row> {
-        let mut render = self.render.borrow_mut();
+    /// resolves a grid reference per cell. While DEC 2026 synchronized output holds updates at the same scroll
+    /// position, returns the frame latched when the hold started.
+    pub fn viewport_rows(&self) -> Cow<'_, [Row]> {
+        if let Some(held) = self.held_frame_for_viewport() {
+            return Cow::Borrowed(&held.rows);
+        }
+        let mut render = self.handler_ref().render.borrow_mut();
         let Render { state, rows, cells } = &mut *render;
         let snapshot = state.update(&self.raw).unwrap();
-        let mut iteration = rows.update(&snapshot).unwrap();
-        let mut viewport = Vec::with_capacity(self.screen_lines());
-        while let Some(row) = iteration.next() {
-            let mut cell_iteration = cells.update(row).unwrap();
-            // Style ids index the row's page, so they are cached per row.
-            let mut styles: Vec<(libghostty_vt::style::Id, Style)> = Vec::new();
-            let mut line = Vec::with_capacity(self.columns());
-            for (x, raw) in row.cells_raw().unwrap().enumerate() {
-                let fields = cell_fields(raw);
-                let style = match fields.style {
-                    Some(id) => match styles.iter().find(|(cached, _)| *cached == id) {
-                        Some((_, style)) => *style,
-                        None => {
-                            cell_iteration.select(x as u16).unwrap();
-                            let style = cell_iteration.style().unwrap();
-                            styles.push((id, style));
-                            style
-                        }
-                    },
-                    None => Style::default(),
-                };
-                let graphemes = match fields.tag {
-                    CellContentTag::CodepointGrapheme => {
-                        cell_iteration.select(x as u16).unwrap();
-                        cell_iteration.graphemes().unwrap()
-                    }
-                    _ => Vec::new(),
-                };
-                line.push(make_cell(raw, &fields, &style, graphemes));
-            }
-            if row.raw_row().unwrap().is_wrapped().unwrap()
-                && let Some(last) = line.last_mut()
-            {
-                last.flags.insert(Flags::WRAPLINE);
-            }
-            viewport.push(Row(line));
-        }
-        viewport
+        Cow::Owned(read_viewport_rows(&snapshot, rows, cells, self.columns(), self.screen_lines()).unwrap())
     }
 
     /// A ref that follows `point`'s cell as output scrolls it up; `None` once the scrollback drops the cell.
@@ -790,9 +840,82 @@ struct CellFields {
     style: Option<libghostty_vt::style::Id>,
 }
 
+fn capture_frame(terminal: &Terminal<'_>, render: &mut Render) -> Option<HeldFrame> {
+    let cols = terminal.cols().ok()? as usize;
+    let screen_lines = terminal.rows().ok()? as usize;
+    let x = terminal.cursor_x().ok()?;
+    let y = terminal.cursor_y().ok()?;
+    let input_needs_wrap = terminal.is_cursor_pending_wrap().ok()?;
+    let cursor = Cursor { point: Point::new(Line(y as i32), Column(x as usize)), input_needs_wrap };
+    let scrollbar = terminal.scrollbar().ok()?;
+    let display_offset = scrollbar.total.saturating_sub(scrollbar.offset).saturating_sub(scrollbar.len) as usize;
+    let Render { state, rows, cells } = render;
+    let snapshot = state.update(terminal).ok()?;
+    let cursor_style = read_cursor_style(&snapshot)?;
+    let rows = read_viewport_rows(&snapshot, rows, cells, cols, screen_lines)?;
+    Some(HeldFrame { colors: ColorOverrides::read(terminal)?, rows, cursor_style, cursor, display_offset })
+}
+
+fn read_cursor_style(snapshot: &libghostty_vt::render::Snapshot<'_, '_>) -> Option<CursorStyle> {
+    let blinking = snapshot.cursor_blinking().ok()?;
+    let shape = match snapshot.cursor_visual_style().ok()? {
+        _ if !snapshot.cursor_visible().ok()? => CursorShape::Hidden,
+        GhosttyCursorStyle::Bar => CursorShape::Beam,
+        GhosttyCursorStyle::Underline => CursorShape::Underline,
+        GhosttyCursorStyle::BlockHollow => CursorShape::HollowBlock,
+        _ => CursorShape::Block,
+    };
+    Some(CursorStyle { shape, blinking })
+}
+
+fn read_viewport_rows(snapshot: &libghostty_vt::render::Snapshot<'static, '_>, rows: &mut RowIterator<'static>, cells: &mut CellIterator<'static>, cols: usize, screen_lines: usize) -> Option<Vec<Row>> {
+    let mut iteration = rows.update(snapshot).ok()?;
+    let mut viewport = Vec::with_capacity(screen_lines);
+    while let Some(row) = iteration.next() {
+        let mut cell_iteration = cells.update(row).ok()?;
+        // Style ids index the row's page, so they are cached per row.
+        let mut styles: Vec<(libghostty_vt::style::Id, Style)> = Vec::new();
+        let mut line = Vec::with_capacity(cols);
+        for (x, raw) in row.cells_raw().ok()?.enumerate() {
+            let fields = try_cell_fields(raw)?;
+            let style = match fields.style {
+                Some(id) => match styles.iter().find(|(cached, _)| *cached == id) {
+                    Some((_, style)) => *style,
+                    None => {
+                        cell_iteration.select(u16::try_from(x).ok()?).ok()?;
+                        let style = cell_iteration.style().ok()?;
+                        styles.push((id, style));
+                        style
+                    }
+                },
+                None => Style::default(),
+            };
+            let graphemes = match fields.tag {
+                CellContentTag::CodepointGrapheme => {
+                    cell_iteration.select(u16::try_from(x).ok()?).ok()?;
+                    cell_iteration.graphemes().ok()?
+                }
+                _ => Vec::new(),
+            };
+            line.push(try_make_cell(raw, &fields, &style, graphemes)?);
+        }
+        if row.raw_row().ok()?.is_wrapped().ok()?
+            && let Some(last) = line.last_mut()
+        {
+            last.flags.insert(Flags::WRAPLINE);
+        }
+        viewport.push(Row(line));
+    }
+    Some(viewport)
+}
+
+fn try_cell_fields(raw: screen::Cell) -> Option<CellFields> {
+    let (codepoint, tag, wide, styled, style) = raw.get_multi((cell::Codepoint, cell::ContentTag, cell::Wide, cell::HasStyling, cell::StyleId)).ok()?;
+    Some(CellFields { codepoint, tag, wide, style: styled.then_some(style) })
+}
+
 fn cell_fields(raw: screen::Cell) -> CellFields {
-    let (codepoint, tag, wide, styled, style) = raw.get_multi((cell::Codepoint, cell::ContentTag, cell::Wide, cell::HasStyling, cell::StyleId)).unwrap();
-    CellFields { codepoint, tag, wide, style: styled.then_some(style) }
+    try_cell_fields(raw).unwrap()
 }
 
 fn read_cell(grid_ref: &GridRef<'_>) -> Cell {
@@ -803,7 +926,7 @@ fn read_cell(grid_ref: &GridRef<'_>) -> Cell {
         CellContentTag::CodepointGrapheme => grid_ref_graphemes(grid_ref),
         _ => Vec::new(),
     };
-    make_cell(raw, &fields, &style, graphemes)
+    try_make_cell(raw, &fields, &style, graphemes).unwrap()
 }
 
 /// The cell's grapheme cluster, its base codepoint first.
@@ -820,13 +943,13 @@ fn grid_ref_graphemes(grid_ref: &GridRef<'_>) -> Vec<char> {
     buffer
 }
 
-fn make_cell(raw: screen::Cell, fields: &CellFields, style: &Style, graphemes: Vec<char>) -> Cell {
+fn try_make_cell(raw: screen::Cell, fields: &CellFields, style: &Style, graphemes: Vec<char>) -> Option<Cell> {
     let mut cell = Cell { c: if fields.codepoint == '\0' { ' ' } else { fields.codepoint }, ..Cell::default() };
     apply_style(&mut cell, style);
     match fields.tag {
         CellContentTag::CodepointGrapheme => cell.zerowidth = graphemes.into_iter().skip(1).collect(),
-        CellContentTag::BgColorPalette => cell.bg = Color::Indexed(raw.bg_color_palette().unwrap().0),
-        CellContentTag::BgColorRgb => cell.bg = Color::Spec(raw.bg_color_rgb().unwrap()),
+        CellContentTag::BgColorPalette => cell.bg = Color::Indexed(raw.bg_color_palette().ok()?.0),
+        CellContentTag::BgColorRgb => cell.bg = Color::Spec(raw.bg_color_rgb().ok()?),
         CellContentTag::Codepoint => {}
     }
     match fields.wide {
@@ -835,7 +958,7 @@ fn make_cell(raw: screen::Cell, fields: &CellFields, style: &Style, graphemes: V
         CellWide::SpacerHead => cell.flags.insert(Flags::LEADING_WIDE_CHAR_SPACER),
         CellWide::Narrow => {}
     }
-    cell
+    Some(cell)
 }
 
 fn style_color(color: StyleColor) -> Option<Color> {

@@ -206,6 +206,139 @@ fn osc99_pending_notifications_do_not_follow_a_reused_terminal(cx: &mut gpui::Te
     });
 }
 
+/// xterm.js SelectionService: in mouse mode Shift starts a fresh local selection on Windows and Linux.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn shift_drag_selects_instead_of_reporting_to_the_terminal(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point};
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    let reports: [_; 3] = std::array::from_fn(|_| std::rc::Rc::new(std::cell::Cell::new(0)));
+    let ids: [_; 3] = workbench.update_in(cx, |w, window, cx| {
+        w.output.register_channel(crate::output::OutputChannel::new("fixture".into(), "Fixture".into(), Default::default(), false));
+        {
+            let mut settings = w.settings.lock().unwrap();
+            settings.configuration.local_user.set_value("terminal.integrated.copyOnSelection", true.into());
+            settings.configuration.layers_changed();
+        }
+        let mut split_from = None;
+        let ids = std::array::from_fn(|pane| {
+            let id = w.add_terminal(crate::terminal::ShellLaunchConfig { extension_pty: true, ..Default::default() }, split_from.filter(|_| pane == 1), window, cx);
+            split_from = Some(id);
+            let reports = reports[pane].clone();
+            w.terminal_view.instance_mut(id).unwrap().process_input = Some(Box::new(move |_| reports.set(reports.get() + 1)));
+            w.terminal_data(id, b"abcdef\r\n123456\x1b[?1002h\x1b[?1006h", window, cx);
+            id
+        });
+        w.terminal_view.set_active(ids[0]);
+        w.show_terminal_tab(window, cx);
+        ids
+    });
+    cx.run_until_parked();
+    let grids = workbench.read_with(cx, |w, _| [ids[0], ids[1]].map(|id| (super::grid::grid_origin(w.terminal_view.pane_bounds[&id], w.terminal_view.instance(id).unwrap()), w.terminal_view.pane_metrics(id).unwrap())));
+    let cell = |pane: usize, col: f32, row: f32| {
+        let (origin, metrics) = &grids[pane];
+        *origin + point(px((col + 0.25) * metrics.cell_width), px(row * metrics.cell_height + 1.))
+    };
+    let plain = Modifiers::none();
+    let shift = Modifiers::shift();
+    for (pane, modifiers, col, row, release_in_other_pane, text, counts) in [
+        (0, plain, 0., 0., false, None, [3, 0, 0]),
+        (0, shift, 0., 0., true, Some("ab"), [0; 3]),
+        (0, plain, 0., 0., false, None, [3, 0, 0]),
+        (0, shift, 2., 0., false, Some("cd"), [0; 3]),
+        (0, Modifiers { alt: true, ..shift }, 1., 1., false, Some("bc\n23"), [0; 3]),
+        (1, plain, 0., 0., false, None, [0, 3, 0]),
+    ] {
+        let end = cell(pane, col + 2., row);
+        cx.simulate_mouse_down(cell(pane, col, 0.), MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        let release = if release_in_other_pane { cell(1, 2., 0.) } else { end };
+        if release_in_other_pane {
+            cx.simulate_mouse_move(release, MouseButton::Left, modifiers);
+        }
+        cx.simulate_mouse_up(release, MouseButton::Left, modifiers);
+        assert_eq!(workbench.read_with(cx, |w, _| w.terminal_view.instance(ids[pane]).unwrap().selection_text()).as_deref(), text);
+        assert_eq!(reports.each_ref().map(|count| count.replace(0)), counts);
+        if text.is_some() {
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), text);
+        }
+    }
+
+    let run = |command, cx: &mut gpui::VisualTestContext| {
+        let outcome = workbench.update_in(cx, |w, window, cx| w.execute_command(command, Vec::new(), window, cx));
+        assert!(matches!(outcome, crate::commands::Outcome::Ready(Ok(_))), "fixture command {command} must execute synchronously");
+        cx.run_until_parked();
+    };
+    let outside = point(px(512.), px(48.));
+    let (from, to) = (cell(0, 0., 0.), cell(0, 2., 0.));
+    for (hide, reopen) in [
+        ("workbench.action.terminal.focusNext", "workbench.action.terminal.focusPrevious"),
+        ("workbench.action.togglePanel", "workbench.action.terminal.focus"),
+        ("workbench.action.output.toggleOutput", "workbench.action.terminal.focus"),
+    ] {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("unchanged".into()));
+        cx.simulate_mouse_down(from, MouseButton::Left, shift);
+        cx.simulate_mouse_move(to, MouseButton::Left, shift);
+        run(hide, cx);
+        let release = workbench.read_with(cx, |w, _| {
+            let switch = hide.ends_with("focusNext");
+            assert_eq!((w.terminal_view_visible(), w.output_view_visible()), (switch, hide.ends_with("toggleOutput")), "visible views after {hide}");
+            if !switch { return outside; }
+            assert_eq!(w.terminal_view.group_active_instance_id(), Some(ids[2]));
+            w.terminal_view.pane_bounds[&ids[2]].center()
+        });
+        cx.simulate_mouse_move(release, MouseButton::Left, shift);
+        cx.simulate_mouse_up(release, MouseButton::Left, shift);
+        assert!(workbench.read_with(cx, |w, _| w.terminal_view.selecting == super::SelectionDrag::Canceled), "{hide} ends the hidden owner's gesture");
+        run(reopen, cx);
+        cx.simulate_mouse_up(outside, MouseButton::Left, plain);
+        assert_eq!(reports.each_ref().map(|count| count.get()), [0; 3], "no orphans after {hide}");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("unchanged"), "no delayed copy after {hide}");
+        cx.simulate_mouse_down(from, MouseButton::Left, plain);
+        cx.simulate_mouse_move(to, MouseButton::Left, plain);
+        cx.simulate_mouse_up(to, MouseButton::Left, plain);
+        assert_eq!(reports.each_ref().map(|count| count.replace(0)), [3, 0, 0], "the first new real gesture after {hide} reaches the PTY");
+    }
+
+    run("workbench.action.focusFirstEditorGroup", cx);
+    run("workbench.action.files.newUntitledFile", cx);
+    let group = workbench.read_with(cx, |w, _| w.editors.id);
+    assert_ne!(group, crate::editor::PANEL_GROUP);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("unchanged".into()));
+    cx.simulate_mouse_down(from, MouseButton::Left, shift);
+    cx.simulate_mouse_move(to, MouseButton::Left, shift);
+    run("workbench.action.terminal.moveToEditor", cx);
+    assert!(workbench.read_with(cx, |w, _| w.terminal_view.selecting == super::SelectionDrag::Canceled), "the original pane lost the gesture");
+    let (from, to) = workbench.read_with(cx, |w, _| {
+        let id = ids[0];
+        assert_eq!((w.editors.id, w.active_terminal_editor()), (group, Some(id)));
+        assert!(w.editors.editors.len() == 2 && w.editors.editors.iter().all(|editor| !editor.preview));
+        let width = w.terminal_view.pane_metrics(id).unwrap().cell_width;
+        let from = super::grid::grid_origin(w.terminal_view.pane_bounds[&id], w.terminal_view.instance(id).unwrap()) + point(px(width / 4.), px(1.));
+        (from, from + point(px(width * 2.), px(0.)))
+    });
+    cx.simulate_mouse_up(to, MouseButton::Left, shift);
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("unchanged"), "moving the instance does not move the gesture");
+
+    cx.simulate_mouse_down(from, MouseButton::Left, shift);
+    cx.simulate_mouse_move(to, MouseButton::Left, shift);
+    assert!(workbench.read_with(cx, |w, _| w.terminal_view.selecting == super::SelectionDrag::Active(ids[0])));
+    run("workbench.action.openPreviousRecentlyUsedEditorInGroup", cx);
+    assert!(workbench.read_with(cx, |w, _| w.editors.id == group && w.editors.active().is_some_and(|tab| tab.document().scheme == "untitled")));
+    cx.simulate_mouse_up(outside, MouseButton::Left, shift);
+    assert!(workbench.read_with(cx, |w, _| w.terminal_view.selecting == super::SelectionDrag::Canceled));
+    run("workbench.action.openNextRecentlyUsedEditorInGroup", cx);
+    run("workbench.action.showCommands", cx);
+    cx.simulate_click(point(px(512.), px(24.)), plain); // Inside the occluding palette's input, not a command row.
+    assert!(workbench.read_with(cx, |w, _| w.quick_inputs.current().is_some() && w.editors.id == group && w.active_terminal_editor() == Some(ids[0])));
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("unchanged"), "a click in the occluding palette cannot copy an old drag");
+    run("workbench.action.closeQuickOpen", cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, plain);
+    cx.simulate_mouse_move(to, MouseButton::Left, plain);
+    cx.simulate_mouse_up(to, MouseButton::Left, plain);
+    assert_eq!(reports.each_ref().map(|count| count.get()), [3, 0, 0]);
+}
+
 /// Presses at `from`, drags to the middle of the editor area above the panel and releases there. gpui starts a drag
 /// after the pointer moves a few pixels with the button down, and the drop takes the group the drag-move handlers
 /// marked, so a drop without them moves nothing.
@@ -902,6 +1035,145 @@ fn localized_terminal_actions_keep_the_terminal_title(cx: &mut gpui::TestAppCont
         assert_eq!(input.prompt.as_deref(), Some("Podaj nazwę terminala"));
         assert_eq!(input.input_box.value, title);
     });
+}
+
+fn shell_profile(name: &str) -> super::ProfilePick {
+    super::ProfilePick::Shell(crate::terminal::profiles::Profile {
+        name: name.into(),
+        path: name.into(),
+        args: Vec::new(),
+        env: Default::default(),
+        icon: None,
+        color: None,
+        override_name: false,
+        auto_detected: false,
+        is_from_path: false,
+    })
+}
+
+fn contributed_profile(extension_id: &str, title: &str) -> super::ProfilePick {
+    super::ProfilePick::Contributed(super::ContributedProfile { extension_id: extension_id.into(), id: title.into(), title: title.into(), icon: None, color: None })
+}
+
+fn dropdown_items(actions: &[crate::menus::MenuAction]) -> Vec<String> {
+    actions
+        .iter()
+        .map(|action| match action {
+            crate::menus::MenuAction::Command { id, title, .. } => format!("{id} {title}"),
+            crate::menus::MenuAction::Separator => "-".into(),
+            crate::menus::MenuAction::Submenu { title, .. } => title.clone(),
+        })
+        .collect()
+}
+
+/// terminalMenus.ts `getTerminalActionBarArgs`: a create item and a split item per profile, the default one marked.
+#[test]
+fn the_new_terminal_dropdown_lists_each_profile_to_create_and_split() {
+    let picks = [shell_profile("bash"), shell_profile("zsh\t"), contributed_profile("ms-python.python", "Python")];
+    let (create, split) = super::profile_dropdown_actions(&picks, "bash");
+    assert_eq!(dropdown_items(&create), ["workbench.action.terminal.newWithProfile/0 bash (Default)", "workbench.action.terminal.newWithProfile/1 zsh", "workbench.action.terminal.newWithProfile/2 Python"]);
+    assert_eq!(dropdown_items(&split), ["workbench.action.terminal.split/0 bash (Default)", "workbench.action.terminal.split/1 zsh", "workbench.action.terminal.split/2 Python"]);
+}
+
+/// `splitProfiles` and `splitContributedProfiles`: the AI profiles come first, a separator after them only in the
+/// create items.
+#[test]
+fn the_new_terminal_dropdown_puts_ai_profiles_first() {
+    let picks = [shell_profile("bash"), shell_profile("Copilot CLI"), contributed_profile("anthropic.claude-code", "Agent"), contributed_profile("ms-python.python", "Python")];
+    let (create, split) = super::profile_dropdown_actions(&picks, "");
+    assert_eq!(dropdown_items(&create), ["workbench.action.terminal.newWithProfile/1 Copilot CLI", "workbench.action.terminal.newWithProfile/2 Agent", "-", "workbench.action.terminal.newWithProfile/0 bash", "workbench.action.terminal.newWithProfile/3 Python"]);
+    assert_eq!(dropdown_items(&split), ["workbench.action.terminal.split/1 Copilot CLI", "workbench.action.terminal.split/2 Agent", "workbench.action.terminal.split/0 bash", "workbench.action.terminal.split/3 Python"]);
+}
+
+/// DEC mode 2026 synchronized output holds the previous viewport across partial chunks, skips redundant
+/// terminal repaints while held, paints immediately when `?2026l` arrives (or when back-to-back frames
+/// complete in one chunk), and falls back to releasing the hold after 1 second if `?2026l` never arrives.
+#[gpui::test]
+fn synchronized_output_holds_repaints_and_releases_on_end_or_timeout(cx: &mut gpui::TestAppContext) {
+    use super::super::layout::Part;
+    use super::super::part_view::CachedPart;
+
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    let launch = || crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    let id = workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.add_terminal(launch(), None, window, cx);
+        workbench.show_terminal_tab(window, cx);
+        id
+    });
+    cx.run_until_parked();
+    let panel = workbench.read_with(cx, |workbench, _| workbench.part_views[&CachedPart::Grid(Part::Panel)].clone());
+    let panel_renders = |cx: &mut gpui::VisualTestContext| panel.read_with(cx, |part, _| part.renders);
+    let row0 = |cx: &mut gpui::VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            workbench.terminal_view.instance(id).unwrap().term.viewport_rows()[0].iter().map(|cell| cell.c).collect::<String>().trim_end().to_owned()
+        })
+    };
+    let held_and_timer = |cx: &mut gpui::VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            (workbench.terminal_view.instance(id).unwrap().term.is_render_held(), workbench.terminal_view.sync_output_timers.contains_key(&id))
+        })
+    };
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"frame1", window, cx));
+    cx.run_until_parked();
+    assert_eq!(row0(cx), "frame1");
+    assert_eq!(held_and_timer(cx), (false, false));
+
+    // Mid-frame chunks hold the previous frame, arm one watchdog timer, and suppress redundant repaints.
+    let renders = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"\x1b[?2026h\x1b[2J\x1b[Hpartial", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "frame1");
+    assert_eq!(panel_renders(cx), renders, "starting a sync hold suppresses mid-frame repaint");
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b" more", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "frame1");
+    assert_eq!(panel_renders(cx), renders, "subsequent mid-frame chunks suppress repaints");
+
+    // Closing `?2026l` cancels the watchdog and reveals the complete frame in one repaint.
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"!\x1b[?2026l", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (false, false));
+    assert_eq!(row0(cx), "partial more!");
+    assert_eq!(panel_renders(cx), renders + 1, "ending a sync hold triggers one atomic repaint");
+
+    // A missing `?2026l` is released after the 1-second safety timeout, and later mid-frame chunks do not slide the deadline.
+    let renders = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"\x1b[?2026h\x1b[2J\x1b[Hstuck", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "partial more!");
+    assert_eq!(panel_renders(cx), renders);
+    cx.executor().advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    let before_mid_chunk = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"!", window, cx));
+    cx.run_until_parked();
+    assert_eq!(panel_renders(cx), before_mid_chunk, "mid-frame chunk after 500ms still suppresses repaint");
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "partial more!");
+    let before_timeout = panel_renders(cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (false, false));
+    assert_eq!(row0(cx), "stuck!");
+    assert!(panel_renders(cx) > before_timeout, "watchdog timeout releases the hold and repaints");
+
+    // Back-to-back frames in one chunk latch the finished frame, arm a fresh watchdog, and paint once without starvation.
+    let renders = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"\x1b[?2026h\x1b[2J\x1b[HframeA\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[HpartialB", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "frameA");
+    assert_eq!(panel_renders(cx), renders + 1, "back-to-back frames paint the completed latched frame");
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.reuse_terminal(id, launch(), "", window, cx));
+    assert_eq!(held_and_timer(cx), (false, false));
 }
 
 /// macOS: the input method gets every key that only types text (Vietnamese Telex, OpenKey, Korean), as xterm.js's
