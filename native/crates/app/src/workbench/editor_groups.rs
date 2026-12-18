@@ -1032,7 +1032,11 @@ impl Workbench {
                 window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
                         cx.stop_propagation();
-                        scrolled.update(cx, |workbench, cx| workbench.with_group(group, |workbench| workbench.editor_wheel(event, window, cx)));
+                        scrolled.update(cx, |workbench, cx| {
+                            if workbench.editors.group(group).is_some() {
+                                workbench.with_group(group, |workbench| workbench.editor_wheel(event, window, cx));
+                            }
+                        });
                     }
                 });
             },

@@ -980,3 +980,25 @@ fn a_click_on_a_tab_of_an_earlier_frame_acts_on_the_editor_it_drew(cx: &mut Test
     workbench.read_with(cx, |workbench, _| assert_eq!((name(workbench), workbench.editors.editors.len()), ("b.txt".to_string(), 1)));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Scrolling over an inactive empty editor group must not panic (rscode#1186).
+#[gpui::test]
+fn scrolling_an_empty_inactive_group_does_not_panic(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point, px};
+    let (dir, workbench, cx) = workbench_with("scroll-empty-group", &["a.txt"], cx);
+    let empty_group = workbench.update(cx, |workbench, cx| {
+        let active = workbench.editors.id;
+        let empty = workbench.editors.add_group(false);
+        workbench.add_to_grid(active, crate::editor_grid::Direction::Right, empty);
+        cx.notify();
+        empty
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        for delta in [ScrollDelta::Lines(point(0., -1.)), ScrollDelta::Pixels(point(px(0.), px(-40.)))] {
+            let event = ScrollEvent { delta, ..Default::default() };
+            workbench.with_group(empty_group, |workbench| workbench.editor_wheel(&event, window, cx));
+        }
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}

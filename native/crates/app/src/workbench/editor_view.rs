@@ -1898,6 +1898,9 @@ impl Workbench {
     /// The wheel scrolls the editor in `StandardWheelEvent` units: 40 browser pixels or one line per notch. With
     /// `editor.mouseWheelZoom`, Cmd or Ctrl without Shift and Alt zooms instead (mouseHandler.ts).
     pub(super) fn editor_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.editors.active().is_none() {
+            return;
+        }
         let (x, y) = match event.delta {
             ScrollDelta::Pixels(delta) => (f32::from(delta.x) / 40., f32::from(delta.y) / 40.),
             ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => (delta.x, delta.y),
@@ -1924,7 +1927,7 @@ impl Workbench {
             }),
             ScrollDelta::Pixels(_) => {
                 let viewport = self.editors.viewport;
-                self.editors.active_mut().expect("the text area scrolls only with an editor open").scroll_by_wheel(x, y, fast, viewport)
+                self.editors.active_mut().is_some_and(|editor| editor.scroll_by_wheel(x, y, fast, viewport))
             }
         };
         if scrolled {

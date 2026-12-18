@@ -31,7 +31,9 @@ impl Workbench {
         let smooth = self.active_editor_option(&SMOOTH_SCROLLING);
         let viewport = self.editors.viewport;
         let running = self.smooth_scrolling.take();
-        let editor = self.editors.active_mut().expect("an editor scrolls only while open");
+        let Some(editor) = self.editors.active_mut() else {
+            return false;
+        };
         let current = editor.scroll;
         let running = running.filter(|running| running.model_id == editor.model_id && running.applied == current);
         if let Some(running) = &running {
