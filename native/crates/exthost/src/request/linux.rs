@@ -49,19 +49,26 @@ pub(super) fn send(options: &Request, proxy: Option<&SessionProxy>, proxy_author
 fn run_curl(options: &Request, proxy: Option<&SessionProxy>, headers: Option<&Path>, compressed: bool) -> anyhow::Result<Output> {
     let mut curl = command(options, proxy, headers, compressed);
     curl.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, _job) = crate::BackgroundJob::spawn_leaf(&mut curl).context("curl")?;
+    let (child, _job) = crate::BackgroundJob::spawn_leaf(&mut curl).context("curl")?;
+    finish_curl(child, options.body, compressed).context("curl")
+}
+
+fn finish_curl(mut child: std::process::Child, body: Option<&[u8]>, compressed: bool) -> std::io::Result<Output> {
     let mut stdin = child.stdin.take().expect("piped stdin");
-    if let Some(body) = options.body {
-        stdin.write_all(body).context("curl")?;
-    }
+    // curl can reject --compressed before reading @-. A large POST then fills the pipe and the write fails.
+    let write = body.map_or(Ok(()), |body| stdin.write_all(body));
     drop(stdin);
-    child.wait_with_output().context("curl")
+    let output = child.wait_with_output();
+    if !compressed || !output.as_ref().is_ok_and(|out| is_unsupported_compressed(out.status.code(), &out.stderr)) {
+        write?;
+    }
+    output
 }
 
 /// Exit code 2 is curl's `CURLE_FAILED_INIT`, emitted when an option is not compiled into libcurl
 /// (`curl: option --compressed: the installed libcurl version doesn't support this`).
 fn is_unsupported_compressed(code: Option<i32>, stderr: &[u8]) -> bool {
-    code == Some(2) && String::from_utf8_lossy(stderr).contains("--compressed")
+    code == Some(2) && String::from_utf8_lossy(stderr).contains("option --compressed:")
 }
 
 /// curl's command line. The headers come from the config file `headers`: a command line is visible to every user of
@@ -263,6 +270,34 @@ mod tests {
         assert!(!arguments(&command(&request, None, None, false)).iter().any(|arg| arg == "--compressed"));
     }
 
+    fn early_exit(option: &str, compressed: bool) -> std::io::Result<std::process::Output> {
+        use std::process::{Command, Stdio};
+
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/d", "/c", "echo", "curl:", "option", &format!("{option}:"), "unsupported", "1>&2", "&", "exit", "/b", "2"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("echo 'curl: option {option}: unsupported' >&2; exit 2")]);
+            command
+        };
+        let child = command.stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        super::finish_curl(child, Some(&vec![0; 4 * 1024 * 1024]), compressed)
+    }
+
+    #[test]
+    fn large_post_keeps_the_compressed_rejection_for_retry() {
+        let output = early_exit("--compressed", true).unwrap();
+        assert!(is_unsupported_compressed(output.status.code(), &output.stderr));
+    }
+
+    #[test]
+    fn large_post_preserves_other_write_errors() {
+        assert!(early_exit("--unknown", true).is_err());
+        assert!(early_exit("--compressed", false).is_err());
+    }
+
     #[test]
     fn unsupported_compressed_detection_matches_only_curl_exit_code_2() {
         let stderr = b"curl: option --compressed: the installed libcurl version doesn't support this\n";
@@ -271,6 +306,7 @@ mod tests {
         assert!(!is_unsupported_compressed(Some(0), stderr));
         assert!(!is_unsupported_compressed(None, stderr));
         assert!(!is_unsupported_compressed(Some(2), b"curl: option --unknown: is unknown\n"));
+        assert!(!is_unsupported_compressed(Some(2), b"curl: option --compressed-ssh: is unknown\n"));
     }
 
     #[test]
