@@ -173,6 +173,7 @@ impl Workbench {
         let target = json!({ "resource": crate::debug::uri_from_string(&marker.resource), "startLineNumber": marker.start_line, "startColumn": marker.start_column });
         div()
             .id(("problems-table-row", index))
+            .debug_selector(move || format!("problems-table-row-{index}"))
             .h(px(ROW_HEIGHT))
             .flex_none()
             .flex()

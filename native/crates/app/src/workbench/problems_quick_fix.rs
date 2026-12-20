@@ -116,10 +116,10 @@ impl Workbench {
         self.problems_quick_fixes.markers.iter().find(|fixes| std::ptr::eq(fixes.marker.as_ref(), marker) && fixes.set.is_some()).map(|_| "lightbulb")
     }
 
-    /// `QuickFixActionViewItem.showQuickFixes`: `marker`'s fixes' titles in a context menu 10px right of and 4px below
-    /// the light bulb's top left corner.
-    pub(super) fn show_problems_quick_fixes(&mut self, marker: &Arc<Marker>, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.problems_quick_fix_set(marker) else { return };
+    /// Builds `marker`'s quick fix menu items, registering their `problems.quickFix.<i>` commands and recording `marker`
+    /// as the active menu target. Shared by `show_problems_quick_fixes` and `show_problems_context_menu`.
+    pub(super) fn problems_quick_fix_actions(&mut self, marker: &Arc<Marker>) -> Vec<MenuAction> {
+        let Some(set) = self.problems_quick_fix_set(marker) else { return Vec::new() };
         while self.problems_quick_fixes.commands < set.valid.len() {
             let index = self.problems_quick_fixes.commands;
             self.commands.register(format!("problems.quickFix.{index}"), move |workbench, _, window, cx| {
@@ -128,8 +128,17 @@ impl Workbench {
             });
             self.problems_quick_fixes.commands += 1;
         }
-        let actions = set.valid.iter().enumerate().map(|(index, item)| MenuAction::Command { id: format!("problems.quickFix.{index}"), title: item.action["title"].as_str().unwrap_or_default().to_owned(), enabled: true, checked: false, alt: None }).collect();
         self.problems_quick_fixes.menu = Some(marker.clone());
+        set.valid.iter().enumerate().map(|(index, item)| MenuAction::Command { id: format!("problems.quickFix.{index}"), title: item.action["title"].as_str().unwrap_or_default().to_owned(), enabled: true, checked: false, alt: None }).collect()
+    }
+
+    /// `QuickFixActionViewItem.showQuickFixes`: `marker`'s fixes' titles in a context menu 10px right of and 4px below
+    /// the light bulb's top left corner.
+    pub(super) fn show_problems_quick_fixes(&mut self, marker: &Arc<Marker>, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let actions = self.problems_quick_fix_actions(marker);
+        if actions.is_empty() {
+            return;
+        }
         let anchor = Bounds { origin: gpui::point(anchor.origin.x + gpui::px(10.), anchor.origin.y + anchor.size.height + gpui::px(4.)), size: gpui::Size::default() };
         let context = self.key_context(window);
         self.show_context_menu_actions(actions, &context, anchor, Vec::new(), window, cx);

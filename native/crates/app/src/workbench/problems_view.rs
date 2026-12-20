@@ -455,7 +455,7 @@ impl Workbench {
             }
         }
         let selected = self.problems.selected.as_ref().filter(|_| tree_focused);
-        context.insert("problemsVisibility".into(), json!(!self.problems_table_mode()));
+        context.insert("problemsVisibility".into(), json!(self.setting("problems.visibility") != false));
         context.insert("problemFocus".into(), json!(matches!(selected, Some(Row::Marker(..)))));
         context.insert("relatedInformationFocus".into(), json!(matches!(selected, Some(Row::Related(..)))));
     }
@@ -582,21 +582,13 @@ impl Workbench {
 
     pub(super) fn problems_row_for_marker(&self, target: &Arc<Marker>) -> Option<Row> {
         let resource = self.problems_resources().into_iter().find(|resource| resource.resource == target.resource)?;
-        let index = resource.markers.iter().position(|marker| {
-            Arc::ptr_eq(marker, target)
-                || (marker.owner == target.owner
-                    && marker.severity == target.severity
-                    && marker.start_line == target.start_line
-                    && marker.start_column == target.start_column
-                    && marker.end_line == target.end_line
-                    && marker.end_column == target.end_column
-                    && marker.message == target.message)
-        })?;
+        let index = resource.markers.iter().position(|marker| Arc::ptr_eq(marker, target))?;
         Some(Row::Marker(resource.resource, index))
     }
 
-    /// markersView.ts `onContextMenu` (`MenuId.ProblemsPanelContext`): Copy, Copy Message (or Copy Related Information
-    /// Message) and Show Fixes on a marker row.
+    /// markersView.ts `onContextMenu` (`getMenuActions` + `MenuId.ProblemsPanelContext`): any quick fixes for a marker
+    /// first, then a separator, then Copy (omitted on related-information rows per `!relatedInformationFocus`) and Copy
+    /// Message.
     pub(super) fn show_problems_context_menu(&mut self, row: Row, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.problems.selection.contains(&row) {
             self.select_problems_row(Some(row.clone()), cx);
@@ -606,14 +598,22 @@ impl Workbench {
         }
         window.focus(&self.problems_focus, cx);
         let command = |id: &str, title: &str| crate::menus::MenuAction::Command { id: id.into(), title: title.into(), enabled: true, checked: false, alt: None };
-        let mut actions = vec![command("problems.action.copy", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMarker"), "Copy"))];
+        let mut actions = Vec::new();
+        if matches!(row, Row::Marker(..))
+            && let Some(marker) = self.problems_row_marker(&row)
+        {
+            let fixes = self.problems_quick_fix_actions(&marker);
+            if !fixes.is_empty() {
+                actions.extend(fixes);
+                actions.push(crate::menus::MenuAction::Separator);
+            }
+        }
+        if !matches!(row, Row::Related(..)) {
+            actions.push(command("problems.action.copy", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMarker"), "Copy")));
+        }
         match &row {
             Row::Marker(..) => {
                 actions.push(command("problems.action.copyMessage", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMessage"), "Copy Message")));
-                if self.problems_row_marker(&row).and_then(|marker| self.problems_quick_fix_icon(&marker)).is_some() {
-                    actions.push(crate::menus::MenuAction::Separator);
-                    actions.push(command("problems.action.showQuickFixes", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#showQuickFixes"), "Show Fixes")));
-                }
             }
             Row::Related(..) => {
                 actions.push(command("problems.action.copyRelatedInformationMessage", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMessage"), "Copy Message")));
@@ -1136,6 +1136,7 @@ impl Workbench {
         let row = Row::Related(marker.0.clone(), marker.1, index);
         div()
             .id(gpui::SharedString::from(format!("problems-related-{}-{}-{index}", marker.0, marker.1)))
+            .debug_selector(move || format!("problems-related-{index}"))
             .h(px(ROW_HEIGHT))
             .flex_none()
             .flex()
@@ -1439,11 +1440,27 @@ mod tests {
         let resource = workbench.update(cx, |workbench, cx| {
             workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), kb.clone());
             let resource = workbench.editors.active().unwrap().document().uri_string();
-            let marker = |line: usize| json!({ "severity": ERROR, "message": format!("bad {line}"), "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 2 });
-            workbench.diagnostics.service.change_one("test", &resource, &[marker(1), marker(2)], false);
+            let related = json!([{ "resource": crate::debug::uri_from_string(&resource), "message": "declared here", "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 2 }]);
+            let first = json!({ "severity": ERROR, "message": "bad 1", "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 2, "relatedInformation": related });
+            let second = json!({ "severity": ERROR, "message": "bad 2", "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 2 });
+            workbench.diagnostics.service.change_one("test", &resource, &[first, second], false);
             cx.notify();
             resource
         });
+        let menu_items = |cx: &mut gpui::VisualTestContext| {
+            workbench.read_with(cx, |workbench, _| {
+                workbench.context_menu.as_ref().map(|menu| {
+                    menu.levels[0]
+                        .actions
+                        .iter()
+                        .filter_map(|action| match action {
+                            crate::menus::MenuAction::Command { id, title, .. } => Some((id.clone(), title.clone())),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
         run(&workbench, cx, "workbench.actions.view.problems");
         cx.run_until_parked();
         let second = cx.debug_bounds("problems-marker-1").expect("second marker row").center();
@@ -1462,19 +1479,36 @@ mod tests {
         let first = cx.debug_bounds("problems-marker-0").expect("first marker row").center();
         cx.simulate_event(MouseDownEvent { position: first, modifiers: Modifiers::none(), button: MouseButton::Right, click_count: 1, first_mouse: false });
         cx.run_until_parked();
-        let menu = workbench.read_with(cx, |workbench, _| {
-            workbench.context_menu.as_ref().map(|menu| {
-                menu.levels[0]
-                    .actions
-                    .iter()
-                    .filter_map(|action| match action {
-                        crate::menus::MenuAction::Command { id, title, .. } => Some((id.clone(), title.clone())),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            })
+        assert_eq!(menu_items(cx), Some(vec![("problems.action.copy".into(), "Copy".into()), ("problems.action.copyMessage".into(), "Copy Message".into())]));
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Marker(resource.clone(), 0)));
+
+        workbench.update_in(cx, |workbench, window, cx| workbench.hide_context_menu(window, cx));
+        cx.run_until_parked();
+        let related = cx.debug_bounds("problems-related-0").expect("related information row").center();
+        cx.simulate_event(MouseDownEvent { position: related, modifiers: Modifiers::none(), button: MouseButton::Right, click_count: 1, first_mouse: false });
+        cx.run_until_parked();
+        assert_eq!(menu_items(cx), Some(vec![("problems.action.copyRelatedInformationMessage".into(), "Copy Message".into())]), "related rows omit Copy");
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Related(resource.clone(), 0, 0)));
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.hide_context_menu(window, cx);
+            workbench.problems.table = Some(true);
+            cx.notify();
         });
-        assert_eq!(menu, Some(vec![("problems.action.copy".into(), "Copy".into()), ("problems.action.copyMessage".into(), "Copy Message".into())]));
+        cx.run_until_parked();
+        let table_row = cx.debug_bounds("problems-table-row-0").expect("first table row").center();
+        cx.simulate_event(MouseDownEvent { position: table_row, modifiers: Modifiers::none(), button: MouseButton::Left, click_count: 1, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { position: table_row, modifiers: Modifiers::none(), button: MouseButton::Left, click_count: 1 });
+        cx.run_until_parked();
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Marker(resource.clone(), 0)));
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-c"));
+        cx.run_until_parked();
+        let copied_table = cx.read_from_clipboard().and_then(|item| item.text()).expect("Ctrl+C copied from table row");
+        assert!(copied_table.contains("\"message\": \"bad 1\""), "{copied_table}");
+
+        cx.simulate_event(MouseDownEvent { position: table_row, modifiers: Modifiers::none(), button: MouseButton::Right, click_count: 1, first_mouse: false });
+        cx.run_until_parked();
+        assert_eq!(menu_items(cx), Some(vec![("problems.action.copy".into(), "Copy".into()), ("problems.action.copyMessage".into(), "Copy Message".into())]));
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Marker(resource, 0)));
     }
 }
