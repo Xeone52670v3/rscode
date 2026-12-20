@@ -632,15 +632,18 @@ fn create_untitled_workspace(user_data: &Path, folders: &[FolderToAdd]) -> std::
     Ok(file)
 }
 
-/// `deleteUntitledWorkspace`: its folder goes and its workspace storage is marked obsolete.
+/// `deleteUntitledWorkspace`: removes `workspace.json` and its parent folder only when empty (never deleting a
+/// `.code-workspace` saved inside that folder, rscode#1373), and marks its workspace storage obsolete.
 fn delete_untitled_workspace(user_data: &Path, file: &Path) {
     if !is_own_untitled_workspace(user_data, file) {
         return;
     }
-    if let Some(folder) = file.parent()
-        && let Err(error) = std::fs::remove_dir_all(folder)
+    if let Err(error) = std::fs::remove_file(file)
+        && error.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("[workspaces] Unable to delete untitled workspace {} ({error}).", file.display());
+    } else if let Some(folder) = file.parent() {
+        let _ = std::fs::remove_dir(folder);
     }
     let storage = user_data.join("User/workspaceStorage").join(exthost::session::workspace_id(&Workspace { file: Some(file.to_path_buf()), folders: Vec::new(), transient: false }));
     if storage.exists() {
