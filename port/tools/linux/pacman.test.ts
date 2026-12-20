@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fakeFolder, fakeVscodeSrc, stable } from './fixture.ts';
 
-const skip = !Bun.which('tar') || !Bun.which('zstd');
+const skip = process.platform !== 'linux' || !Bun.which('tar') || !Bun.which('zstd');
 const pacmanArch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
 setDefaultTimeout(30_000);
 

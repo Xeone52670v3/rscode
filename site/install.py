@@ -82,6 +82,10 @@ def architecture(machine):
     return arch[machine.lower()]
 
 
+class PacmanUnavailable(ValueError):
+    """The latest stable release predates Arch packages."""
+
+
 def download(directory, arch, kind):
     status("Release", "Checking GitHub for updates")
     with urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=30) as response:
@@ -97,6 +101,8 @@ def download(directory, arch, kind):
     else:
         name = f"RSCode-{version}-linux-{arch}.{kind}"
     asset = next((a for a in release["assets"] if a["name"] == name), {})
+    if kind == "pacman" and not asset:
+        raise PacmanUnavailable(f"No Arch package for {tag} on {arch}.")
     digest = asset.get("digest")
     if not digest or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
         raise ValueError(f"Missing package or SHA-256 digest for {name}.")
@@ -268,7 +274,7 @@ def linux_method(distro):
     return {"fedora": "rpm", "nixos": "nix"}.get(name)
 
 
-def choose_method():
+def choose_method(*, include_pacman=True):
     print(paint("\n  Choose a package", BOLD_ORANGE))
     choices = [
         ("AppImage", "AppImage", "Local executable"),
@@ -280,6 +286,8 @@ def choose_method():
         ("nix", "Nix", "Profile with flakes"),
     ]
     print()
+    if not include_pacman:
+        choices = [choice for choice in choices if choice[0] != "pacman"]
     compact = width() < 42
     offset = 5 if compact else 16
     for index, (method, label, description) in enumerate(choices, 1):
@@ -297,7 +305,8 @@ def choose_method():
         detail = textwrap.fill(description, width() - offset)
         detail = detail.replace("\n", "\n" + " " * offset)
         print(indent + (paint(detail, "2") if missing else detail))
-    prompt = "1-7 or q > " if width() < 30 else "Select 1-7 or q to quit > "
+    count = len(choices)
+    prompt = f"1-{count} or q > " if width() < 30 else f"Select 1-{count} or q to quit > "
     while True:
         answer = input(paint(f"\n  {prompt}", BOLD_ORANGE)).strip().lower()
         if answer == "q":
@@ -309,7 +318,7 @@ def choose_method():
                 return method
             status("Missing", f"Install {manager} first or choose another package.")
         else:
-            status("Error", "Enter a number from 1 to 7 or q to quit.")
+            status("Error", f"Enter a number from 1 to {count} or q to quit.")
 
 
 def linux(arch):
@@ -321,6 +330,14 @@ def linux(arch):
     method = linux_method(distro)
     if not method or not shutil.which(MANAGERS[method]):
         method = choose_method()
+    try:
+        return install_linux(arch, method)
+    except PacmanUnavailable as error:
+        status("Missing", str(error))
+        return install_linux(arch, choose_method(include_pacman=False))
+
+
+def install_linux(arch, method):
     manager = MANAGERS.get(method)
     status("Package", {"deb": "DEB", "rpm": "RPM", "pacman": "Pacman"}.get(method, method))
     if method == "nix":

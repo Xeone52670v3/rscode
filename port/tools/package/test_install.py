@@ -35,7 +35,7 @@ class InstallerTest(unittest.TestCase):
             ("fedora", "44", "rpm"),
             ("nixos", "26.05", "nix"),
             ("ubuntu", "22.04", None),
-            ("arch", "", None),
+            ("arch", "", "pacman"),
         ):
             distro = {"ID": name, "VERSION_ID": version}
             self.assertEqual(installer["linux_method"](distro), method)
@@ -94,11 +94,18 @@ class InstallerTest(unittest.TestCase):
             self.assertTrue((Path(tmp) / "setup.exe").is_file())
             self.run.assert_not_called()
 
-    @patch("platform.freedesktop_os_release", return_value={"ID": "arch"}, create=True)
-    @patch("builtins.input", side_effect=["invalid", "4"])
+    @patch("platform.freedesktop_os_release", return_value={"ID": "unknown"}, create=True)
+    @patch("builtins.input", side_effect=["invalid", "5"])
     def test_linux_menu(self, prompt, distro):
         installer["linux"]("arm64")
         self.run.assert_called_once_with("flatpak", "install", "--user", self.download.return_value)
+
+    @patch("platform.freedesktop_os_release", return_value={"ID_LIKE": "arch linux"}, create=True)
+    @patch("os.geteuid", return_value=1000, create=True)
+    def test_pacman(self, uid, distro):
+        installer["linux"]("arm64")
+        self.assertEqual(self.download.call_args.args[1:], ("arm64", "pacman"))
+        self.run.assert_called_once_with("sudo", "pacman", "-U", self.download.return_value)
 
     @patch("platform.freedesktop_os_release", return_value={"ID": "fedora"}, create=True)
     @patch("os.geteuid", return_value=1000, create=True)
@@ -182,11 +189,25 @@ class TerminalTest(unittest.TestCase):
 
 
 class DownloadTest(unittest.TestCase):
+    @patch("platform.freedesktop_os_release", return_value={"ID": "arch"}, create=True)
+    @patch("shutil.which", side_effect=lambda command: command)
+    @patch("builtins.input", return_value="q")
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_arch_without_pacman_asset(self, output, prompt, which, distro):
+        release = {"tag_name": "v1.151.0.1", "assets": []}
+        fetch = Mock(return_value=io.BytesIO(json.dumps(release).encode()))
+        with patch.dict(installer, urlopen=fetch), self.assertRaises(KeyboardInterrupt):
+            installer["linux"]("arm64")
+        self.assertIn("Choose a package", output.getvalue())
+        self.assertNotIn("Arch Linux", output.getvalue())
+        fetch.assert_called_once()
+
     def test_release_names_and_digest(self):
         for kind, filename in (
             ("exe", "RSCodeUserSetup-arm64-1.151.0.1.exe"),
             ("zip", "RSCode-1.151.0.1-darwin-arm64.zip"),
             ("deb", "RSCode-1.151.0.1-linux-arm64.deb"),
+            ("pacman", "RSCode-1.151.0.1-linux-arm64.pacman"),
         ):
             for digest in (None, "0" * 64, hashlib.sha256(b"test").hexdigest()):
                 asset = {"name": filename, "digest": "sha256:" + digest if digest else None}
