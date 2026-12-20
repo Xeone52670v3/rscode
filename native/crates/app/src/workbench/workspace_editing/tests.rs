@@ -950,7 +950,6 @@ fn save_workspace_as_does_not_default_into_or_delete_untitled_workspace_siblings
     let untitled_file = untitled_dir.join(UNTITLED_WORKSPACE_NAME);
     std::fs::write(&untitled_file, json!({ "folders": [{ "path": dir.join("first") }, { "path": dir.join("second") }] }).to_string()).unwrap();
 
-    // Point the workbench at the untitled workspace and check default_workspace_path.
     workbench.update(cx, |workbench, _| {
         if let Some(tree) = workbench.folder.as_mut() {
             tree.workspace.file = Some(untitled_file.clone());

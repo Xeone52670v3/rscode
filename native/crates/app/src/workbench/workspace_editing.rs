@@ -642,8 +642,11 @@ fn delete_untitled_workspace(user_data: &Path, file: &Path) {
         && error.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("[workspaces] Unable to delete untitled workspace {} ({error}).", file.display());
-    } else if let Some(folder) = file.parent() {
-        let _ = std::fs::remove_dir(folder);
+    } else if let Some(folder) = file.parent()
+        && let Err(error) = std::fs::remove_dir(folder)
+        && error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        eprintln!("[workspaces] Unable to delete untitled workspace folder {} ({error}).", folder.display());
     }
     let storage = user_data.join("User/workspaceStorage").join(exthost::session::workspace_id(&Workspace { file: Some(file.to_path_buf()), folders: Vec::new(), transient: false }));
     if storage.exists() {
