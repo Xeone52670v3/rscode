@@ -130,19 +130,19 @@ impl Workbench {
         }
         // coreCommands.ts `RevealLine`: scrolls the active editor to a 0-based `lineNumber` (number or numeric string)
         // at `"top"`, `"center"`, `"bottom"`, or minimally (`Simple`), leaving cursors untouched (rscode#1227).
-        self.commands.register("revealLine", |workbench, args, _, cx| {
+        self.commands.register_with_constraints("revealLine", &[reveal_line_arguments], |workbench, args, _, cx| {
             let Some(editor) = workbench.editors.active() else {
                 return Outcome::done();
             };
             let arg = args.first();
             let line = match arg.and_then(|value| value.get("lineNumber")) {
-                Some(Value::Number(number)) => number.as_i64().or_else(|| number.as_f64().map(|n| n as i64)).unwrap_or(0),
-                Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(0),
+                Some(Value::Number(number)) => number.as_f64().map_or(0, |n| n as i64),
+                Some(Value::String(text)) => parse_int_prefix(text),
                 _ => 0,
             };
             let last_line = editor.document().lines.len().saturating_sub(1);
             let line = line.clamp(0, last_line as i64) as usize;
-            let last_col = editor.document().lines[line].chars().count();
+            let last_col = crate::editor::cursor::line_len(&editor.document().lines, line);
             let reveal = match arg.and_then(|value| value.get("at")).and_then(Value::as_str) {
                 Some("top") => VerticalReveal::Top,
                 Some("center") => VerticalReveal::Center,
@@ -798,6 +798,23 @@ fn folding_arguments(args: &Value) -> bool {
     let Some(args) = args.as_object() else { return false };
     let wrong = |key: &str, right: fn(&Value) -> bool| args.get(key).is_some_and(|value| !right(value));
     !wrong("levels", Value::is_number) && !wrong("direction", Value::is_string) && !wrong("selectionLines", |lines| lines.as_array().is_some_and(|lines| lines.iter().all(Value::is_number)))
+}
+
+/// coreCommands.ts `isRevealLineArgs`: an object with a number or string `lineNumber`, and an optional string `at`.
+fn reveal_line_arguments(args: &Value) -> bool {
+    let Some(args) = args.as_object() else { return false };
+    args.get("lineNumber").is_some_and(|line| line.is_number() || line.is_string()) && args.get("at").is_none_or(Value::is_string)
+}
+
+/// Leading base-10 integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine`.
+fn parse_int_prefix(text: &str) -> i64 {
+    let trimmed = text.trim_start();
+    let sign = trimmed.starts_with(['+', '-']) as usize;
+    let digits = trimmed[sign..].find(|c: char| !c.is_ascii_digit()).unwrap_or(trimmed.len() - sign);
+    if digits == 0 {
+        return 0;
+    }
+    trimmed[..sign + digits].parse::<i64>().unwrap_or(0)
 }
 
 #[cfg(test)]

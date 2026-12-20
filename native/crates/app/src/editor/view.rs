@@ -350,8 +350,8 @@ fn scroll_top_to_reveal(viewport_top: f32, viewport: Viewport, (box_start, box_e
         padding_top = context * line_height;
         padding_bottom = (context - 1.).max(0.) * line_height;
     }
-    // Reveal one line more when the last line would be under the horizontal scrollbar.
-    if reveal == VerticalReveal::Simple {
+    // Reveal one line more when the last line would be under the horizontal scrollbar, or a line is revealed at the bottom.
+    if matches!(reveal, VerticalReveal::Simple | VerticalReveal::Bottom) {
         padding_bottom += line_height;
     }
     let (box_start, box_end) = (box_start - padding_top, box_end + padding_bottom);

@@ -171,15 +171,32 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     assert_eq!((anchor, head), ((0, 0), (0, 0)), "revealLine does not move the cursor");
     assert!(top_scroll > 0., "at=top scrolls down to line 100 (got {top_scroll})");
 
-    let (_, _, center_scroll) = reveal(json!({ "lineNumber": "100", "at": "center" }), cx);
+    let (_, _, center_scroll) = reveal(json!({ "lineNumber": "100abc", "at": "center" }), cx);
     assert!(center_scroll < top_scroll && center_scroll > 0., "at=center ({center_scroll}) sits above at=top ({top_scroll})");
 
     let (_, _, bottom_scroll) = reveal(json!({ "lineNumber": 100, "at": "bottom" }), cx);
+    let expected_bottom = workbench.read_with(cx, |workbench, _| {
+        let viewport = workbench.editors.viewport;
+        let context = (viewport.height / viewport.line_height / 2.).min(viewport.sticky_scroll_lines as f32);
+        let padding_bottom = (context - 1.).max(0.) * viewport.line_height + viewport.line_height;
+        let line_bottom = viewport.line_top(100) + viewport.line_height + padding_bottom;
+        (line_bottom - viewport.height).max(0.)
+    });
+    assert_eq!(bottom_scroll, expected_bottom, "at=bottom includes the extra bottom padding line");
     assert!(bottom_scroll < center_scroll && bottom_scroll > 0., "at=bottom ({bottom_scroll}) sits above at=center ({center_scroll})");
 
     let (_, _, clamped_start) = reveal(json!({ "lineNumber": -50, "at": "top" }), cx);
     assert_eq!(clamped_start, 0., "negative lineNumber clamps to line 0");
 
+    let (_, _, simple_scroll) = reveal(json!({ "lineNumber": 100 }), cx);
+    assert_eq!(simple_scroll, expected_bottom, "omitting `at` uses Simple reveal from above");
+
     let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);
     assert!(clamped_end > top_scroll, "out-of-range lineNumber clamps to the last line");
+
+    for bad in [json!({}), json!({ "lineNumber": 5, "at": 3 })] {
+        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", vec![bad], window, cx));
+        assert!(matches!(outcome, Outcome::Ready(Err(_))), "invalid revealLine args must be rejected");
+    }
+    assert_eq!(cursor_and_scroll(&workbench, cx).2, clamped_end, "rejected calls do not scroll");
 }
