@@ -180,11 +180,12 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
         configuration.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*handler)), &NSString::from_str("https"));
     }
     // SAFETY: WKProcessPoolPrivate.h, macOS 10.13+. `HOST_SCHEME` is the desktop webview origin; HTTP_LOOPBACK_ONLY_RULES
-    // keep http to loopback.
+    // keep http and ws to loopback.
     unsafe {
         let pool: *mut objc2::runtime::AnyObject = msg_send![&*configuration, processPool];
         let _: () = msg_send![pool, _registerURLSchemeAsSecure: &*NSString::from_str(HOST_SCHEME)];
         let _: () = msg_send![pool, _registerURLSchemeAsSecure: &*NSString::from_str("http")];
+        let _: () = msg_send![pool, _registerURLSchemeAsSecure: &*NSString::from_str("ws")];
     }
     // A frame goes fullscreen only with its `allow=fullscreen` (`WebviewOptions.allowFullscreen`, index.html), as in
     // Electron, where element fullscreen is on; WebKit's default is off.
@@ -226,7 +227,7 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     // SAFETY: `mtm` proves the main thread.
     let store = unsafe { WKContentRuleListStore::defaultStore(mtm) }.expect("a default content rule list store");
     // SAFETY: the store copies the block; the strings are alive for the call.
-    unsafe { store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("http-loopback-only")), Some(&NSString::from_str(HTTP_LOOPBACK_ONLY_RULES)), Some(&loaded)) };
+    unsafe { store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("http-ws-loopback-only")), Some(&NSString::from_str(HTTP_LOOPBACK_ONLY_RULES)), Some(&loaded)) };
     // The scheme and message handlers are retained by the configuration the view copied.
     view
 }

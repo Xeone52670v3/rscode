@@ -68,16 +68,22 @@ const HOST_SCHEME: &str = "vscode-webview";
 /// `window.origin` of the Electron workbench, which index.html hashes into the host name.
 const PARENT_ORIGIN: &str = "vscode-file://vscode-app";
 const MESSAGE_HANDLER: &str = "vscodeWebviewHost";
-/// WebKit blocks every http load in the https host page, loopback included, where Chromium lets loopback through (the
-/// Simple Browser's dev servers). With `http` registered secure, these content rules block the rest: http stays loopback
-/// only. A rule ends at `(:port)?/` so `http://localhost:1@evil.com/` (a user name) does not match. WebView2 is Chromium.
+/// WebKit blocks every http and ws load in the secure host page, loopback included, where Chromium lets loopback
+/// through (the Simple Browser's dev servers, LaTeX Workshop's SyncTeX WebSocket). With `http` and `ws` registered
+/// secure, these content rules block the rest: both stay loopback only. A rule ends at `(:port)?/` so
+/// `http://localhost:1@evil.com/` (a user name) does not match. WebView2 is Chromium.
 #[cfg(not(target_os = "windows"))]
 const HTTP_LOOPBACK_ONLY_RULES: &str = r#"[
     { "trigger": { "url-filter": "^http:" }, "action": { "type": "block" } },
     { "trigger": { "url-filter": "^http://localhost(:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } },
     { "trigger": { "url-filter": "^http://[^/:@]*\\.localhost(:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } },
     { "trigger": { "url-filter": "^http://127\\.[0-9.]+(:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } },
-    { "trigger": { "url-filter": "^http://\\[::1\\](:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } }
+    { "trigger": { "url-filter": "^http://\\[::1\\](:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } },
+    { "trigger": { "url-filter": "^ws:" }, "action": { "type": "block" } },
+    { "trigger": { "url-filter": "^ws://localhost(:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } },
+    { "trigger": { "url-filter": "^ws://[^/:@]*\\.localhost(:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } },
+    { "trigger": { "url-filter": "^ws://127\\.[0-9.]+(:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } },
+    { "trigger": { "url-filter": "^ws://\\[::1\\](:[0-9]+)?/" }, "action": { "type": "ignore-previous-rules" } }
 ]"#;
 
 /// What the host page sends the workbench: the `FromWebviewMessage` channels of webviewMessages.d.ts, and
@@ -920,6 +926,59 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn http_loopback_only_rules_allow_only_loopback_http_and_ws() {
+        let rules: Vec<serde_json::Value> = serde_json::from_str(HTTP_LOOPBACK_ONLY_RULES).expect("valid content-blocker JSON");
+        let compiled: Vec<(regex::Regex, &str)> = rules
+            .iter()
+            .map(|rule| {
+                let filter = rule["trigger"]["url-filter"].as_str().unwrap();
+                assert!(!filter.contains('|'), "WebKit content-blocker url-filter does not support alternation: {filter}");
+                (regex::Regex::new(filter).unwrap(), rule["action"]["type"].as_str().unwrap())
+            })
+            .collect();
+        let blocked = |url: &str| {
+            let mut is_blocked = false;
+            for (re, action) in &compiled {
+                if re.is_match(url) {
+                    match *action {
+                        "block" => is_blocked = true,
+                        "ignore-previous-rules" => is_blocked = false,
+                        other => panic!("unexpected action {other}"),
+                    }
+                }
+            }
+            is_blocked
+        };
+        for allowed in [
+            "http://localhost/",
+            "http://localhost:8080/viewer.html",
+            "http://sub.localhost:3000/",
+            "http://127.0.0.1:41234/viewer.html",
+            "http://[::1]:8080/",
+            "ws://localhost/",
+            "ws://localhost:8080/ws",
+            "ws://sub.localhost:3000/ws",
+            "ws://127.0.0.1:41234/",
+            "ws://[::1]:8080/ws",
+            "https://example.com/",
+            "wss://example.com/ws",
+        ] {
+            assert!(!blocked(allowed), "should allow {allowed}");
+        }
+        for denied in [
+            "http://example.com/",
+            "http://localhost:1@evil.com/",
+            "http://127.0.0.1:1@evil.com/",
+            "ws://example.com/ws",
+            "ws://localhost:1@evil.com/ws",
+            "ws://127.0.0.1:1@evil.com/ws",
+        ] {
+            assert!(blocked(denied), "should block {denied}");
+        }
+    }
 
     #[test]
     fn host_messages_use_the_origin_assigned_to_the_view() {
