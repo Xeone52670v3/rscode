@@ -72,7 +72,7 @@ The roots come from the extension host, which already added the defaults (`app/s
 
 Three more rules sit outside `serve`:
 
-- Plain `http` loads only from loopback on WebKit (`app/src/webview.rs::HTTP_LOOPBACK_ONLY_RULES`), which is what Chromium allows in an https page.
+- Plain `http` and `ws` load only from loopback on WebKit (`app/src/webview.rs::HTTP_LOOPBACK_ONLY_RULES`), which is what Chromium allows in an https page.
 - The Linux proxy answers connections of its own user (`app/src/webview/linux.rs::is_own_connection`), or falls back to a per-proxy `Proxy-Authorization` token when a transparent local proxy rewrites the loopback socket UID (`app/src/webview/linux.rs::proxy_credentials`): any local user can reach a loopback port.
 - Cut, Copy, Paste, Select All, Undo and Redo on WebKit run the view's own editing actions (`Webview::edit_command`). The host page's `execCommand` would need a clipboard setting that every page in the webview would get. They run in the webview whose context menu ran them, else in the one that has the keyboard (`run_in_webview`, upstream's `overrideCommandForWebview`): index.html prevents their keys but Select All's in the page and forwards them as `did-keydown`, and WebKit leaves Cmd+A to the app, so without that the keys do nothing in a webview. Undo and Redo reach it after the editor, the explorer, a custom editor and a notebook decline them, as upstream's priorities order them; a webview panel that is not a custom editor declines them in `custom_text_editor_undo`. WKWebView does not answer `undo:` and `redo:` (sending them throws), so the port runs its `undoManager`.
 

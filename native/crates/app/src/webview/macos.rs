@@ -227,7 +227,7 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     // SAFETY: `mtm` proves the main thread.
     let store = unsafe { WKContentRuleListStore::defaultStore(mtm) }.expect("a default content rule list store");
     // SAFETY: the store copies the block; the strings are alive for the call.
-    unsafe { store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("http-ws-loopback-only")), Some(&NSString::from_str(HTTP_LOOPBACK_ONLY_RULES)), Some(&loaded)) };
+    unsafe { store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("http-loopback-only")), Some(&NSString::from_str(HTTP_LOOPBACK_ONLY_RULES)), Some(&loaded)) };
     // The scheme and message handlers are retained by the configuration the view copied.
     view
 }

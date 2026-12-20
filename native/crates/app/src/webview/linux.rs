@@ -1067,7 +1067,7 @@ fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager
     // SAFETY: webkit_user_content_filter_store_save (WebKitGTK 2.24+) holds the store until `saved` runs.
     unsafe {
         let store = webkit2gtk::ffi::webkit_user_content_filter_store_new(path.to_glib_none().0);
-        webkit2gtk::ffi::webkit_user_content_filter_store_save(store, c"http-ws-loopback-only".as_ptr(), rules.to_glib_none().0, std::ptr::null_mut(), Some(saved), data.cast());
+        webkit2gtk::ffi::webkit_user_content_filter_store_save(store, c"http-loopback-only".as_ptr(), rules.to_glib_none().0, std::ptr::null_mut(), Some(saved), data.cast());
         glib::gobject_ffi::g_object_unref(store.cast());
     }
 }
