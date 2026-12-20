@@ -154,3 +154,32 @@ fn focus_side_bar_shows_the_hidden_side_bar(cx: &mut TestAppContext) {
     assert!(workbench.read_with(cx, |workbench, _| workbench.is_part_visible(crate::workbench::layout::Part::SideBar)));
     assert!(workbench.update_in(cx, |workbench, window, _| workbench.search.input(crate::workbench::search_view::SearchField::Query).focus.is_focused(window)));
 }
+
+/// coreCommands.ts `RevealLine` (rscode#1227): scrolls the active editor to a 0-based `lineNumber` (number or string)
+/// at `"top"`, `"center"`, `"bottom"`, or minimally, clamping out-of-range lines and leaving the cursor untouched.
+#[gpui::test]
+fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx: &mut TestAppContext) {
+    let text: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+    let (workbench, cx, _, _) = open(cx, "reveal-line", &text);
+    let reveal = |args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", vec![args], window, cx));
+        assert!(matches!(outcome, Outcome::Ready(Ok(_))), "revealLine must be registered");
+        cx.run_until_parked();
+        cursor_and_scroll(&workbench, cx)
+    };
+    let (anchor, head, top_scroll) = reveal(json!({ "lineNumber": 100, "at": "top" }), cx);
+    assert_eq!((anchor, head), ((0, 0), (0, 0)), "revealLine does not move the cursor");
+    assert!(top_scroll > 0., "at=top scrolls down to line 100 (got {top_scroll})");
+
+    let (_, _, center_scroll) = reveal(json!({ "lineNumber": "100", "at": "center" }), cx);
+    assert!(center_scroll < top_scroll && center_scroll > 0., "at=center ({center_scroll}) sits above at=top ({top_scroll})");
+
+    let (_, _, bottom_scroll) = reveal(json!({ "lineNumber": 100, "at": "bottom" }), cx);
+    assert!(bottom_scroll < center_scroll && bottom_scroll > 0., "at=bottom ({bottom_scroll}) sits above at=center ({center_scroll})");
+
+    let (_, _, clamped_start) = reveal(json!({ "lineNumber": -50, "at": "top" }), cx);
+    assert_eq!(clamped_start, 0., "negative lineNumber clamps to line 0");
+
+    let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);
+    assert!(clamped_end > top_scroll, "out-of-range lineNumber clamps to the last line");
+}

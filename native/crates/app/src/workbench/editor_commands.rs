@@ -17,7 +17,7 @@ use crate::commands::Outcome;
 use crate::editor::auto_closing::{self, AutoClose};
 use crate::editor::auto_indent::{AutoIndent, Strategy};
 use crate::editor::word_operations::{self, AutoClosing, WordClassifier, WordDelete};
-use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Selection, clipboard, commands, smart_select};
+use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Position, Selection, VerticalReveal, clipboard, commands, smart_select};
 
 type EditorCommand = fn(&mut OpenEditor) -> Option<ContentChanged>;
 
@@ -128,6 +128,35 @@ impl Workbench {
                 Outcome::done()
             });
         }
+        // coreCommands.ts `RevealLine`: scrolls the active editor to a 0-based `lineNumber` (number or numeric string)
+        // at `"top"`, `"center"`, `"bottom"`, or minimally (`Simple`), leaving cursors untouched (rscode#1227).
+        self.commands.register("revealLine", |workbench, args, _, cx| {
+            let Some(editor) = workbench.editors.active() else {
+                return Outcome::done();
+            };
+            let arg = args.first();
+            let line = match arg.and_then(|value| value.get("lineNumber")) {
+                Some(Value::Number(number)) => number.as_i64().or_else(|| number.as_f64().map(|n| n as i64)).unwrap_or(0),
+                Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            let last_line = editor.document().lines.len().saturating_sub(1);
+            let line = line.clamp(0, last_line as i64) as usize;
+            let last_col = editor.document().lines[line].chars().count();
+            let reveal = match arg.and_then(|value| value.get("at")).and_then(Value::as_str) {
+                Some("top") => VerticalReveal::Top,
+                Some("center") => VerticalReveal::Center,
+                Some("bottom") => VerticalReveal::Bottom,
+                _ => VerticalReveal::Simple,
+            };
+            if workbench.scroll_smoothly(cx, |editor, viewport| {
+                editor.reveal_range(Position::new(line, 0), Position::new(line, last_col), reveal, viewport);
+            }) {
+                workbench.editor_scrolled(cx);
+            }
+            cx.notify();
+            Outcome::done()
+        });
         for (id, command) in INDENTING_EDITOR_COMMANDS {
             self.commands.register(id, move |workbench, _, _, cx| {
                 if workbench.edit_blocked(false, cx) {
