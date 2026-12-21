@@ -65,6 +65,11 @@ pub(super) const CLIPBOARD_ISOLATED_SCRIPT: &str = r#"(() => {
         state.custom = e.detail;
       }
     };
+    const onClear = w.__rscodeCbClear ??= () => {
+      if (state.copying) {
+        state.custom = null;
+      }
+    };
     const onWrite = w.__rscodeCbWrite ??= e => {
       const ua = w.navigator && w.navigator.userActivation;
       if (ua && ua.isActive && typeof e.detail === 'string') {
@@ -80,14 +85,15 @@ pub(super) const CLIPBOARD_ISOLATED_SCRIPT: &str = r#"(() => {
         const custom = state.custom;
         state.copying = false;
         state.custom = null;
-        if (custom !== null) {
-          send(custom);
-        } else if (!e.defaultPrevented && fallback.length > 0) {
+        if (e.defaultPrevented) {
+          if (custom !== null) send(custom);
+        } else if (fallback.length > 0) {
           send(fallback);
         }
       }, 0);
     };
     w.addEventListener('__rscode_cb_data', onData, false);
+    w.addEventListener('__rscode_cb_clear', onClear, false);
     w.addEventListener('__rscode_cb_write', onWrite, false);
     w.addEventListener('copy', onCopy, true);
     w.addEventListener('cut', onCopy, true);
@@ -117,13 +123,26 @@ pub(super) const CLIPBOARD_PAGE_SCRIPT: &str = r#"(() => {
     w.document.addEventListener('load', onLoad, true);
     if (w.__rscodeCbPagePatched) return;
     w.__rscodeCbPagePatched = true;
+    const isPlainText = type => {
+      const norm = String(type).trim().toLowerCase().split(';')[0].trim();
+      return norm === 'text/plain' || norm === 'text';
+    };
     const origSetData = w.DataTransfer && w.DataTransfer.prototype.setData;
     if (origSetData) {
       w.DataTransfer.prototype.setData = function(type, data) {
-        if (type === 'text/plain' || type === 'text') {
+        if (isPlainText(type)) {
           w.dispatchEvent(new w.CustomEvent('__rscode_cb_data', { detail: String(data) }));
         }
         return origSetData.apply(this, arguments);
+      };
+    }
+    const origClearData = w.DataTransfer && w.DataTransfer.prototype.clearData;
+    if (origClearData) {
+      w.DataTransfer.prototype.clearData = function(type) {
+        if (type === undefined || isPlainText(type)) {
+          w.dispatchEvent(new w.CustomEvent('__rscode_cb_clear'));
+        }
+        return origClearData.apply(this, arguments);
       };
     }
     const cb = w.navigator && w.navigator.clipboard;
