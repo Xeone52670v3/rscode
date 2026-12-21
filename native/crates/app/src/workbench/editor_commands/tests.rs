@@ -215,6 +215,9 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     let _ = reveal(json!({ "lineNumber": 50, "at": "center" }), cx);
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.left), 120., "revealLine preserves horizontal scroll");
 
+    let (_, _, nel_prefix) = reveal(json!({ "lineNumber": "\u{85}100", "at": "top" }), cx);
+    assert_eq!(nel_prefix, 0., "U+0085 NEL is not ECMAScript whitespace so it falls back to line 0");
+
     let (_, _, no_digits) = reveal(json!({ "lineNumber": "abc", "at": "top" }), cx);
     assert_eq!(no_digits, 0., "string with no leading digits reveals line 0");
     let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);

@@ -810,7 +810,7 @@ fn reveal_line_arguments(args: &Value) -> bool {
 /// Leading base-10 integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine`
 /// with saturating overflow so large positive prefixes still clamp to the last line.
 fn parse_int_prefix(text: &str) -> i64 {
-    let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let trimmed = text.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}');
     let negative = trimmed.starts_with('-');
     let sign = (negative || trimmed.starts_with('+')) as usize;
     let digits = trimmed[sign..].find(|c: char| !c.is_ascii_digit()).unwrap_or(trimmed.len() - sign);
