@@ -150,7 +150,9 @@ impl Workbench {
                 _ => VerticalReveal::Simple,
             };
             if workbench.scroll_smoothly(cx, |editor, viewport| {
+                let left = editor.scroll.left;
                 editor.reveal_range(Position::new(line, 0), Position::new(line, last_col), reveal, viewport);
+                editor.scroll.left = left;
             }) {
                 workbench.editor_scrolled(cx);
             }
@@ -808,7 +810,7 @@ fn reveal_line_arguments(args: &Value) -> bool {
 /// Leading base-10 integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine`
 /// with saturating overflow so large positive prefixes still clamp to the last line.
 fn parse_int_prefix(text: &str) -> i64 {
-    let trimmed = text.trim_start();
+    let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     let negative = trimmed.starts_with('-');
     let sign = (negative || trimmed.starts_with('+')) as usize;
     let digits = trimmed[sign..].find(|c: char| !c.is_ascii_digit()).unwrap_or(trimmed.len() - sign);

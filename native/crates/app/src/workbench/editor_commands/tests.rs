@@ -206,6 +206,15 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     let (_, _, overflow_end) = reveal(json!({ "lineNumber": "9223372036854775808", "at": "bottom" }), cx);
     assert_eq!(overflow_end, last_line_scroll, "positive overflowing string prefix clamps to the last line");
 
+    let (_, _, bom_top) = reveal(json!({ "lineNumber": "\u{FEFF}100", "at": "top" }), cx);
+    assert_eq!(bom_top, expected_top, "leading U+FEFF BOM is trimmed like JS parseInt");
+
+    workbench.update(cx, |workbench, _| {
+        workbench.editors.active_mut().unwrap().scroll.left = 120.;
+    });
+    let _ = reveal(json!({ "lineNumber": 50, "at": "center" }), cx);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.left), 120., "revealLine preserves horizontal scroll");
+
     let (_, _, no_digits) = reveal(json!({ "lineNumber": "abc", "at": "top" }), cx);
     assert_eq!(no_digits, 0., "string with no leading digits reveals line 0");
     let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);
