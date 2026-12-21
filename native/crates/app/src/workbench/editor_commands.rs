@@ -154,7 +154,6 @@ impl Workbench {
             }) {
                 workbench.editor_scrolled(cx);
             }
-            cx.notify();
             Outcome::done()
         });
         for (id, command) in INDENTING_EDITOR_COMMANDS {
@@ -806,15 +805,17 @@ fn reveal_line_arguments(args: &Value) -> bool {
     args.get("lineNumber").is_some_and(|line| line.is_number() || line.is_string()) && args.get("at").is_none_or(Value::is_string)
 }
 
-/// Leading base-10 integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine`.
+/// Leading base-10 integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine`
+/// with saturating overflow so large positive prefixes still clamp to the last line.
 fn parse_int_prefix(text: &str) -> i64 {
     let trimmed = text.trim_start();
-    let sign = trimmed.starts_with(['+', '-']) as usize;
+    let negative = trimmed.starts_with('-');
+    let sign = (negative || trimmed.starts_with('+')) as usize;
     let digits = trimmed[sign..].find(|c: char| !c.is_ascii_digit()).unwrap_or(trimmed.len() - sign);
     if digits == 0 {
         return 0;
     }
-    trimmed[..sign + digits].parse::<i64>().unwrap_or(0)
+    trimmed[..sign + digits].parse::<i64>().unwrap_or(if negative { i64::MIN } else { i64::MAX })
 }
 
 #[cfg(test)]

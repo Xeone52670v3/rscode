@@ -167,21 +167,29 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
         cx.run_until_parked();
         cursor_and_scroll(&workbench, cx)
     };
+    let (expected_top, expected_center, expected_bottom, last_line) = workbench.read_with(cx, |workbench, _| {
+        let viewport = workbench.editors.viewport;
+        let context = (viewport.height / viewport.line_height / 2.).min(viewport.sticky_scroll_lines as f32);
+        let padding_top = context * viewport.line_height;
+        let padding_bottom = (context - 1.).max(0.) * viewport.line_height;
+        let box_start = viewport.line_top(100) - padding_top;
+        let box_end = viewport.line_top(100) + viewport.line_height + padding_bottom;
+        let top = box_start.max(0.);
+        let center = ((box_start + box_end) / 2. - viewport.height / 2.).max(0.).floor();
+        let bottom = (box_end + viewport.line_height - viewport.height).max(0.);
+        let last_line = workbench.editors.active().unwrap().document().lines.len().saturating_sub(1);
+        (top, center, bottom, last_line)
+    });
+
     let (anchor, head, top_scroll) = reveal(json!({ "lineNumber": 100, "at": "top" }), cx);
     assert_eq!((anchor, head), ((0, 0), (0, 0)), "revealLine does not move the cursor");
-    assert!(top_scroll > 0., "at=top scrolls down to line 100 (got {top_scroll})");
+    assert_eq!(top_scroll, expected_top, "at=top aligns line 100 to the top");
 
     let (_, _, center_scroll) = reveal(json!({ "lineNumber": "100abc", "at": "center" }), cx);
+    assert_eq!(center_scroll, expected_center, "at=center centers line 100");
     assert!(center_scroll < top_scroll && center_scroll > 0., "at=center ({center_scroll}) sits above at=top ({top_scroll})");
 
     let (_, _, bottom_scroll) = reveal(json!({ "lineNumber": 100, "at": "bottom" }), cx);
-    let expected_bottom = workbench.read_with(cx, |workbench, _| {
-        let viewport = workbench.editors.viewport;
-        let context = (viewport.height / viewport.line_height / 2.).min(viewport.sticky_scroll_lines as f32);
-        let padding_bottom = (context - 1.).max(0.) * viewport.line_height + viewport.line_height;
-        let line_bottom = viewport.line_top(100) + viewport.line_height + padding_bottom;
-        (line_bottom - viewport.height).max(0.)
-    });
     assert_eq!(bottom_scroll, expected_bottom, "at=bottom includes the extra bottom padding line");
     assert!(bottom_scroll < center_scroll && bottom_scroll > 0., "at=bottom ({bottom_scroll}) sits above at=center ({center_scroll})");
 
@@ -191,8 +199,16 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     let (_, _, simple_scroll) = reveal(json!({ "lineNumber": 100 }), cx);
     assert_eq!(simple_scroll, expected_bottom, "omitting `at` uses Simple reveal from above");
 
+    let (_, _, last_line_scroll) = reveal(json!({ "lineNumber": last_line, "at": "bottom" }), cx);
     let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);
-    assert!(clamped_end > top_scroll, "out-of-range lineNumber clamps to the last line");
+    assert_eq!(clamped_end, last_line_scroll, "out-of-range lineNumber clamps to the last line");
+
+    let (_, _, overflow_end) = reveal(json!({ "lineNumber": "9223372036854775808", "at": "bottom" }), cx);
+    assert_eq!(overflow_end, last_line_scroll, "positive overflowing string prefix clamps to the last line");
+
+    let (_, _, no_digits) = reveal(json!({ "lineNumber": "abc", "at": "top" }), cx);
+    assert_eq!(no_digits, 0., "string with no leading digits reveals line 0");
+    let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);
 
     for bad in [json!({}), json!({ "lineNumber": 5, "at": 3 })] {
         let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", vec![bad], window, cx));
