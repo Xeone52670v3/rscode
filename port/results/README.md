@@ -4,7 +4,7 @@ See the [ledger](../ledger.md) for current status. Each report records observati
 
 | Subject | Reports |
 | --- | --- |
-| Project | [Benchmark samples](project/benchmark.md), [cost by tool and model](project/cost.md), [published release charts](releases/) |
+| Project | [Benchmark samples](project/benchmark.md), [cost by model](../../README.md#cost), [published release charts](releases/) |
 | Appearance | [Pixel baseline](appearance/pixels.md), [milestone 20 baseline](appearance/pixel-check.md), [layout](appearance/layout.md), [density](appearance/layout-density.md), [corners](appearance/corners.md), [icons](appearance/icons.md), [themes](appearance/themes.md) |
 | Editing | [Clipboard](editor/clipboard.md), [navigation](editor/navigation.md), [pinned editors](editor/pinned-editors.md), [hover](editor/hover.md), [inlay hints and inline completions](editor/inlay-hints.md) |
 | Language features | [Overview](editor/language-features.md), [code actions and signature help](editor/code-actions.md), [refactor preview](editor/refactor-preview.md), [references](editor/references-view.md) |

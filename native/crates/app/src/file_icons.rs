@@ -87,16 +87,19 @@ pub struct FolderIcon<'a> {
 
 impl FileIconTheme {
     pub fn load(extensions: &[ScannedExtension], id: &str) -> anyhow::Result<Self> {
-        let (extension, path) = extensions
+        let (extension, theme, path) = extensions
             .iter()
             .find_map(|extension| {
                 let themes = extension.description["contributes"]["iconThemes"].as_array()?;
                 let theme = themes.iter().find(|theme| theme["id"] == id)?;
-                Some((extension, theme["path"].as_str()?))
+                Some((extension, theme, theme["path"].as_str()?))
             })
             .with_context(|| format!("no icon theme {id}"))?;
         let document_path = extension.location.join(path);
-        let document: Value = serde_json::from_str(&crate::theme::strip_jsonc(&std::fs::read_to_string(&document_path)?))?;
+        let document: Value = match theme[exthost::zed_manifest::ICON_THEME_KEY].as_str() {
+            Some(name) => crate::zed_theme::icon_theme(&document_path, name, &extension.location)?,
+            None => serde_json::from_str(&crate::theme::strip_jsonc(&std::fs::read_to_string(&document_path)?))?,
+        };
         let folder = document_path.parent().expect("a theme file has a folder");
         let font = &document["fonts"][0];
         let face_data = match font["src"][0]["path"].as_str() {
@@ -380,6 +383,25 @@ pub(crate) fn glyph_outline(face: &ttf_parser::Face, character: char) -> Option<
 #[cfg(test)]
 mod tests {
     use exthost::scan::scan_extension;
+
+    #[test]
+    fn a_zed_icon_theme_matches_its_suffixes_against_whole_names_and_extensions() {
+        let folder = std::env::temp_dir().join(format!("zed-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("icon_themes")).unwrap();
+        std::fs::write(folder.join("extension.toml"), "id = \"icons\"\nname = \"Icons\"\nversion = \"1.0.0\"\nschema_version = 1\n").unwrap();
+        let suffixes = serde_json::json!({ ".alexrc": "alex", "CNAME": "http", "d.ts": "typescript-def", "Dockerfile": "docker", "json": "json", "package.json": "npm", "README": "readme", "ts": "typescript" });
+        let icons: serde_json::Map<String, Value> = ["alex", "default", "docker", "http", "json", "license", "npm", "readme", "typescript", "typescript-def"].into_iter().map(|key| (key.to_owned(), serde_json::json!({ "path": format!("./icons/{key}.svg") }))).collect();
+        let family = serde_json::json!({ "name": "Icons", "themes": [{ "name": "Icons", "appearance": "dark", "file_stems": { "LICENSE": "license", "README": "readme" }, "file_suffixes": suffixes, "file_icons": icons }] });
+        std::fs::write(folder.join("icon_themes/icons.json"), family.to_string()).unwrap();
+        let extension = scan_extension(&folder, false).unwrap();
+        let theme = FileIconTheme::load(&[extension], "Icons").unwrap();
+        let icon = |name: &str| theme.definition_id(&format!("/w/{}", name.to_lowercase()), "plaintext", ThemeKind::Dark).map(str::to_owned);
+        for (name, expected) in [(".alexrc", "alex"), ("a.d.ts", "typescript-def"), ("a.ts", "typescript"), ("CNAME", "http"), ("Dockerfile", "docker"), ("LICENSE", "license"), ("notes", "default"), ("package.json", "npm"), ("README", "readme"), ("tsconfig.json", "json"), ("x.package.json", "npm")] {
+            assert_eq!(icon(name), Some(expected.to_owned()), "{name}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     use super::*;
 

@@ -149,7 +149,7 @@ impl Workbench {
             return;
         }
         let events = self.webview_events(window, cx);
-        let pre = self.app_root.join("src/vs/workbench/contrib/webview/browser/pre");
+        let pre = webview::pre_dir(&self.app_root);
         let styles = self.webview_styles();
         for index in created {
             let inset = &mut self.webview_panels.insets[index];

@@ -117,6 +117,22 @@ impl WindowsKeyboardMapper {
         Chord { ctrl: chord.ctrl || alt_gr, alt: chord.alt || alt_gr, ..chord }
     }
 
+    /// The boxes `KeybindingLabel.renderChord` draws on Windows: one per modifier, then the layout's key label.
+    pub fn key_caps(&self, chord: &Chord) -> Vec<String> {
+        let mut caps = Vec::new();
+        let (labels, _) = ui_modifier_labels(Os::Windows);
+        for (symbol, pressed) in labels.into_iter().zip(modifiers(chord)) {
+            if pressed {
+                caps.push(symbol.to_string());
+            }
+        }
+        let key = self.chord_key(chord, self.key_label(chord.key));
+        if !key.is_empty() {
+            caps.push(key.to_string());
+        }
+        caps
+    }
+
     /// `getUILabelForKeyCode` and `getAriaLabelForKeyCode`.
     pub fn key_label(&self, key: usize) -> &str {
         self.key_code_to_label[key].as_deref().filter(|label| !label.is_empty()).unwrap_or(KEY_CODES[0].0)
@@ -212,4 +228,22 @@ fn produced_char(mapping: Option<&KeyMapping>, ctrl: bool, shift: bool, alt: boo
         Some(mapping) => &mapping.value,
     };
     if text.is_empty() { " --- ".into() } else { format!("  {text}  ") }
+}
+
+#[cfg(test)]
+mod windows_key_caps_tests {
+    use super::*;
+    use crate::keybindings::parse_keybinding;
+    use crate::keyboard_mapper::tests::raw_mapping;
+
+    #[test]
+    fn key_caps_and_alt_gr_mapping_match_windows_mapper_state() {
+        let de = WindowsKeyboardMapper::new(false, &raw_mapping("win_de_ch"), true);
+        let chord = de.resolve_chord(&parse_keybinding("ctrl+[KeyY]")[0]).unwrap();
+        assert_eq!(de.key_caps(&chord), ["Ctrl", "Z"]);
+        let alt_gr = de.resolve_keyboard_event(Chord { ctrl: false, shift: false, alt: false, meta: false, key: chord.key, scan_code: None }, true);
+        assert!(alt_gr.ctrl && alt_gr.alt);
+        let ctrl_only = de.resolve_chord(&parse_keybinding("ctrl")[0]).unwrap();
+        assert_eq!(de.key_caps(&ctrl_only), ["Ctrl"]);
+    }
 }

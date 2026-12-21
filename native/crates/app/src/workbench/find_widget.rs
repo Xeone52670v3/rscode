@@ -20,7 +20,7 @@ use crate::commands::Outcome;
 use crate::editor::find::controller::{AutoFindInSelection, FindController, FindOptions, FocusAction, QueryOptions, SeedFromSelection};
 use crate::editor::find::multicursor::{self, MultiCursorContext, SelectionHighlightOptions, SelectionHighlightQuery};
 use crate::editor::find::state::{MATCHES_LIMIT, NewFindState};
-use crate::editor::{ContentChanged, OpenEditor, Position, Selection, Viewport, expand_tabs, column_x, word_operations};
+use crate::editor::{ContentChanged, OpenEditor, Position, Selection, Viewport, expand_tabs, word_operations};
 use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
 use crate::main_thread_quick_open::Owner;
@@ -597,13 +597,13 @@ impl Workbench {
             }
     }
 
-    /// `_onFindInputKeyDown` and `_onReplaceInputKeyDown`: Tab moves between the inputs, Cmd+Down to the editor.
+    /// `_onFindInputKeyDown` and `_onReplaceInputKeyDown`: Tab moves between the inputs, Cmd/Ctrl+Down to the editor.
     pub(super) fn find_input_key(&mut self, id: InputId, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
-            "down" if modifiers.platform && !modifiers.shift && !modifiers.alt => window.focus(&self.editor_focus, cx),
-            "tab" if id == InputId::Find && !modifiers.shift && self.replace_visible() => self.focus_find_input(InputId::Replace, window, cx),
-            "tab" if id == InputId::Replace && modifiers.shift => self.focus_find_input(InputId::Find, window, cx),
+            "down" if crate::keybindings::only_ctrl_cmd(crate::keybindings::OS, modifiers) => window.focus(&self.editor_focus, cx),
+            "tab" if id == InputId::Find && !modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform && self.replace_visible() => self.focus_find_input(InputId::Replace, window, cx),
+            "tab" if id == InputId::Replace && modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform => self.focus_find_input(InputId::Find, window, cx),
             _ => return false,
         }
         true
@@ -723,8 +723,7 @@ impl Workbench {
         if start_top >= FIND_INPUT_AREA_HEIGHT {
             return false;
         }
-        let tab_size = editor.document().indentation.tab_size;
-        let left = |position: Position| column_x(&editor.document().lines[position.line], position.column, tab_size) * self.editors.viewport.char_width - editor.scroll.left;
+        let left = |position: Position| editor.column_x_of(position.line, position.column) * self.editors.viewport.char_width - editor.scroll.left;
         let widget_left = self.find.widget_left.get();
         end.line > start.line || left(start) > widget_left || left(end) > widget_left
     }
@@ -1331,7 +1330,6 @@ fn find_match_index(value: &str, matches_count: usize) -> Option<usize> {
     }
 }
 
-#[cfg(test)]
 #[test]
 fn go_to_match_parses_like_parse_int() {
     assert_eq!(find_match_index("2", 4), Some(1));

@@ -82,8 +82,12 @@ fn an_expanded_thread_shows_a_zone_and_replies_run_the_form_actions(cx: &mut Tes
     cx.simulate_keystrokes("enter");
     cx.simulate_input("!");
     let comment_editor = workbench.update_in(cx, |workbench, window, _| {
-        assert_eq!(workbench.comment_editor_text(), "Agreed\n!");
+        let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+        assert_eq!(workbench.comment_editor_text(), format!("Agreed{eol}!"));
         assert_eq!(workbench.key_context(window)["commentEditorFocused"], json!(true));
+        // simpleCommentEditor.ts `isSimpleWidget`: codeEditorWidget.ts `editorSimpleInput`, which hides the editor
+        // context menu's Command Palette... (`!editorSimpleInput`).
+        assert_eq!(workbench.key_context(window)["editorSimpleInput"], json!(true));
         assert_eq!(workbench.editors.pane_editor().unwrap().document().scheme, "file");
         // The editor pane's resource and editor type stay the file's.
         assert_eq!(workbench.key_context(window)["resourceScheme"], json!("file"));
@@ -120,7 +124,8 @@ fn an_expanded_thread_shows_a_zone_and_replies_run_the_form_actions(cx: &mut Tes
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-enter"));
     cx.run_until_parked();
     let thread = json!({ "$mid": 7, "commentControlHandle": 1, "commentThreadHandle": 7 });
-    assert_eq!(*ran.lock().unwrap(), vec![json!({ "thread": thread, "text": "Agreed\n!", "$mid": 9 })]);
+    let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+    assert_eq!(*ran.lock().unwrap(), vec![json!({ "thread": thread, "text": format!("Agreed{eol}!"), "$mid": 9 })]);
     assert_eq!(zones(&workbench, cx)[0].1, shown[0].1);
     workbench.read_with(cx, |workbench, _| assert!(workbench.comment_editor().is_none() && workbench.editors.models.iter().all(|model| model.document().scheme != INPUT_SCHEME)));
 
@@ -138,6 +143,7 @@ fn an_expanded_thread_shows_a_zone_and_replies_run_the_form_actions(cx: &mut Tes
     workbench.update_in(cx, |workbench, window, _| {
         assert!(workbench.comment_editor().is_none());
         assert_eq!(workbench.key_context(window)["commentEditorFocused"], json!(false));
+        assert_eq!(workbench.key_context(window)["editorSimpleInput"], json!(false));
         assert_eq!(workbench.editors.active().unwrap().document().scheme, "file");
     });
     assert!(zones(&workbench, cx).is_empty());

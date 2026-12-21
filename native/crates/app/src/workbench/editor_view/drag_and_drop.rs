@@ -7,7 +7,7 @@ use super::Workbench;
 use crate::workbench::editor_options::{COLUMN_SELECTION, DRAG_AND_DROP};
 use crate::workbench::model_events::Cursor;
 use crate::editor::Reveal;
-use crate::editor::{Position, Selection, column_at_visible, drag_and_drop, column_x};
+use crate::editor::{Position, Selection, drag_and_drop};
 use crate::theme::ThemeKind;
 
 #[derive(Default)]
@@ -25,10 +25,9 @@ impl Workbench {
     /// starts a drag instead of a click.
     pub(in crate::workbench) fn start_text_drag(&mut self, line: usize, visible: f32, modifiers: Modifiers, click_count: usize) -> bool {
         let editor = self.editors.active().expect("text is clickable only with an editor open");
-        let text = &editor.document().lines[line];
-        let tab_size = editor.document().indentation.tab_size;
-        let on_text = visible < column_x(text, text.chars().count(), tab_size);
-        let position = Position::new(line, column_at_visible(text, visible, tab_size));
+        let count = editor.document().lines[line].chars().count();
+        let on_text = visible < editor.column_x_of(line, count);
+        let position = Position::new(line, editor.column_at_x(line, visible));
         let primary = editor.selection();
         let enabled = self.editor_option(editor, &DRAG_AND_DROP) && !self.editor_option(editor, &COLUMN_SELECTION) && self.active_editor_readonly().is_none();
         if !(enabled && !modifiers.alt && click_count < 2 && on_text && !primary.is_empty() && drag_and_drop::contains(primary, position)) {
@@ -113,6 +112,6 @@ impl Workbench {
 
     pub(in crate::workbench) fn position_at(&self, line: usize, visible: f32) -> Position {
         let editor = self.editors.active().expect("text is draggable only with an editor open");
-        Position::new(line, column_at_visible(&editor.document().lines[line], visible, editor.document().indentation.tab_size))
+        Position::new(line, editor.column_at_x(line, visible))
     }
 }

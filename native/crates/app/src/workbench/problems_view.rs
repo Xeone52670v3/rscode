@@ -165,7 +165,7 @@ pub struct ShownMarker<'a> {
     pub index: usize,
     pub marker: &'a Arc<Marker>,
     pub highlights: Highlights,
-    pub related: Vec<(&'a Value, Highlights)>,
+    pub related: Vec<(usize, &'a Value, Highlights)>,
 }
 
 /// markersTreeViewer.ts `Filter` over the tree: a resource shows when the filter keeps it or one of its markers; a
@@ -185,12 +185,13 @@ pub fn filter_resources<'a>(resources: &'a [ResourceMarkers], options: &FilterOp
             if marker_visibility == Visibility::Hidden {
                 continue;
             }
-            let related: Vec<(&Value, Highlights)> = related_information(marker)
+            let related: Vec<(usize, &Value, Highlights)> = related_information(marker)
                 .iter()
-                .filter_map(|related| {
+                .enumerate()
+                .filter_map(|(related_index, related)| {
                     let basename = related_basename(related);
                     let (visibility, highlights) = filter_related(options, &basename, related["message"].as_str().unwrap_or_default(), marker_visibility);
-                    (visibility == Visibility::Visible).then_some((related, highlights))
+                    (visibility == Visibility::Visible).then_some((related_index, related, highlights))
                 })
                 .collect();
             if marker_visibility == Visibility::Visible || !related.is_empty() {
@@ -484,7 +485,7 @@ impl Workbench {
             for marker in &resource.markers {
                 rows.push(Row::Marker(uri.clone(), marker.index));
                 if !self.problems.collapsed_markers.contains(&(uri.clone(), marker.index)) {
-                    rows.extend((0..marker.related.len()).map(|related| Row::Related(uri.clone(), marker.index, related)));
+                    rows.extend(marker.related.iter().map(|(related_index, _, _)| Row::Related(uri.clone(), marker.index, *related_index)));
                 }
             }
         }
@@ -538,7 +539,19 @@ impl Workbench {
         if !multi && !modifiers.shift {
             return false;
         }
-        let rows = self.problems_rows();
+        let rows = if self.problems_table_mode() {
+            let resources = self.problems_resources();
+            self.problems_table_items(&resources)
+                .into_iter()
+                .filter_map(|item| {
+                    let resource = resources.iter().find(|candidate| candidate.resource == item.marker.resource)?;
+                    let index = resource.markers.iter().position(|candidate| Arc::ptr_eq(candidate, &item.marker))?;
+                    Some(Row::Marker(resource.resource.clone(), index))
+                })
+                .collect()
+        } else {
+            self.problems_rows()
+        };
         let clicked = rows.iter().position(|candidate| candidate == row);
         let anchor = self.problems.anchor.as_ref().and_then(|anchor| rows.iter().position(|candidate| candidate == anchor));
         match (modifiers.shift, anchor, clicked) {
@@ -568,14 +581,16 @@ impl Workbench {
     /// Ctrl, Cmd or Alt held (listService.ts `onPointer` `sideBySide`). Single click keeps focus in the Problems view
     /// (`preserveFocus`, markersView.ts `openFileAtElement`) so Ctrl+C copies the selected entry; double click moves
     /// focus to the editor.
-    pub(super) fn problems_row_clicked(&mut self, row: Row, modifiers: gpui::Modifiers, preserve_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn problems_row_clicked(&mut self, row: Row, event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.modifiers();
         if self.problems_selection_click(&row, modifiers, cx) {
             window.focus(&self.problems_focus, cx);
             return;
         }
         self.select_problems_row(Some(row), cx);
         self.open_problems_row(modifiers.control || modifiers.platform || modifiers.alt, window, cx);
-        if preserve_focus {
+        // listService.ts `onPointer`: a preview from a single click leaves the view focused.
+        if event.click_count() == 1 && !event.is_keyboard() && !self.modal_group_open() {
             window.focus(&self.problems_focus, cx);
         }
     }
@@ -857,9 +872,9 @@ impl Workbench {
                 let element = in_view(height).then(|| self.list_row_selection(self.problems_marker_row(marker, related_collapsed, focused, cx), selected(row.clone()), is_focus(&row), focused).into_any_element());
                 rows.push((element, height, 2, selected(row)));
                 if !related_collapsed {
-                    for (index, (related, highlights)) in marker.related.iter().enumerate() {
-                        let row = Row::Related(key.0.clone(), key.1, index);
-                        let element = in_view(ROW_HEIGHT).then(|| self.list_row_selection(self.problems_related_row(&key, index, related, highlights, cx), selected(row.clone()), is_focus(&row), focused).into_any_element());
+                    for (index, related, highlights) in &marker.related {
+                        let row = Row::Related(key.0.clone(), key.1, *index);
+                        let element = in_view(ROW_HEIGHT).then(|| self.list_row_selection(self.problems_related_row(&key, *index, related, highlights, cx), selected(row.clone()), is_focus(&row), focused).into_any_element());
                         rows.push((element, ROW_HEIGHT, 3, selected(row)));
                     }
                 }
@@ -1120,7 +1135,7 @@ impl Workbench {
             .on_click(cx.listener({
                 let selected_key = selected_key.clone();
                 move |workbench, event: &gpui::ClickEvent, window, cx| {
-                    workbench.problems_row_clicked(Row::Marker(selected_key.0.clone(), selected_key.1), event.modifiers(), event.click_count() < 2, window, cx);
+                    workbench.problems_row_clicked(Row::Marker(selected_key.0.clone(), selected_key.1), event, window, cx);
                 }
             }))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |workbench, event: &gpui::MouseDownEvent, window, cx| {
@@ -1154,7 +1169,7 @@ impl Workbench {
             .on_click(cx.listener({
                 let row = row.clone();
                 move |workbench, event: &gpui::ClickEvent, window, cx| {
-                    workbench.problems_row_clicked(row.clone(), event.modifiers(), event.click_count() < 2, window, cx);
+                    workbench.problems_row_clicked(row.clone(), event, window, cx);
                 }
             }))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |workbench, event: &gpui::MouseDownEvent, window, cx| {
@@ -1238,6 +1253,8 @@ mod tests {
         use crate::workbench::goto_symbol::tests::{open, run};
         let (workbench, cx, _, _) = open(cx, "problems-selection", "one\ntwo\n");
         let resource = workbench.update(cx, |workbench, cx| {
+            workbench.set_default_keybindings(crate::keybindings::default_keybindings(&[]).into_iter().filter(|item| item.command == "problems.action.copy").collect());
+            workbench.set_user_keybindings(Vec::new());
             let resource = workbench.editors.active().unwrap().document().uri_string();
             let marker = |line: usize| json!({ "severity": ERROR, "message": "bad", "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 2 });
             workbench.diagnostics.service.change_one("test", &resource, &[marker(1), marker(2)], false);
@@ -1249,7 +1266,12 @@ mod tests {
         assert_eq!(selected(cx), Some(Row::Marker(resource.clone(), 0)));
         cx.simulate_keystrokes("down");
         assert_eq!(selected(cx), Some(Row::Marker(resource.clone(), 1)));
-        run(&workbench, cx, "problems.action.copy");
+        let click = |click_count| gpui::ClickEvent::Mouse(gpui::MouseClickEvent { up: gpui::MouseUpEvent { click_count, ..Default::default() }, ..Default::default() });
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.problems_row_clicked(Row::Marker(resource.clone(), 1), &click(1), window, cx);
+            assert!(workbench.problems_focus.is_focused(window), "a single click keeps Problems focused");
+        });
+        cx.simulate_keystrokes("secondary-c");
         let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
         assert!(copied.starts_with("[{\n\t\"resource\": \"") && copied.contains("\t\"startLineNumber\": 2,\n"), "{copied}");
         cx.simulate_keystrokes("up up");
@@ -1259,8 +1281,13 @@ mod tests {
         cx.simulate_keystrokes("enter down");
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
-        let cursor = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection().head);
-        assert_eq!(cursor, crate::editor::Position::new(1, 0), "Enter opens the selected marker");
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.editor_focus.is_focused(window), "Enter focuses the editor");
+            assert_eq!(workbench.editors.active().unwrap().selection().head, crate::editor::Position::new(1, 0), "Enter opens the selected marker");
+            window.focus(&workbench.problems_focus, cx);
+            workbench.problems_row_clicked(Row::Marker(resource, 1), &click(2), window, cx);
+            assert!(workbench.editor_focus.is_focused(window), "a double click focuses the editor");
+        });
     }
 
     /// markersView.ts `multipleSelectionSupport`: Shift+Down and Cmd+click select several markers, Copy takes them

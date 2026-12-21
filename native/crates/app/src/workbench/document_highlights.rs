@@ -10,9 +10,10 @@ use serde_json::{Value, json};
 
 use super::Workbench;
 use crate::commands::Outcome;
-use crate::editor::{OpenEditor, Position, char_column, utf16_column};
+use crate::editor::{OpenEditor, Position, Reveal, Selection, VerticalReveal, char_column, utf16_column};
 use crate::language_features::Candidate;
 use crate::workbench::editor_options::OCCURRENCES_HIGHLIGHT_FROM_ALL_PROVIDERS;
+use crate::workbench::model_events::Cursor;
 
 const REGISTER: &str = "$registerDocumentHighlightProvider";
 const TEXT: u64 = 0;
@@ -34,6 +35,14 @@ pub(super) struct DocumentHighlights {
 
 impl Workbench {
     pub(super) fn register_document_highlight_commands(&mut self) {
+        // `WordHighlightNavigationAction` (F7 and Shift+F7), whose precondition `hasWordHighlights` holds while the
+        // editor shows highlights.
+        for (id, next) in [("editor.action.wordHighlight.next", true), ("editor.action.wordHighlight.prev", false)] {
+            self.commands.register(id, move |workbench, _, _, cx| {
+                workbench.move_to_word_highlight(next, cx);
+                Outcome::done()
+            });
+        }
         // `_executeDocumentHighlights` (registerModelAndPositionCommand): the occurrences at a position of a model.
         self.commands.register("_executeDocumentHighlights", |workbench, args, _, cx| {
             let (Some(uri), Some(position)) = (args.first(), args.get(1)) else { return Outcome::error("Illegal argument") };
@@ -65,6 +74,39 @@ impl Workbench {
             cx.notify();
             Outcome::done()
         });
+    }
+
+    /// wordHighlighter.ts `moveNext` and `moveBack`: the cursor to the start of the highlight after (before) the one
+    /// holding it, wrapping, revealed in the center when outside the viewport; the screen reader hears the line and
+    /// which highlight of how many it is. JavaScript's `%` keeps `moveBack` from a cursor in no highlight at the last
+    /// but one, as upstream.
+    fn move_to_word_highlight(&mut self, next: bool, cx: &mut Context<Self>) {
+        let viewport = self.editors.viewport;
+        let Some(editor) = self.editors.active() else { return };
+        // `Range.compareRangesUsingStarts`.
+        let mut highlights = editor.highlights.clone();
+        if highlights.is_empty() {
+            return;
+        }
+        highlights.sort_by_key(|(line, columns)| (*line, columns.start, columns.end));
+        let head = editor.selection().head;
+        let index = highlights.iter().position(|(line, columns)| *line == head.line && columns.start <= head.column && head.column <= columns.end).map_or(-1, |index| index as isize);
+        let count = highlights.len() as isize;
+        let target = if next { (index + 1) % count } else { (index - 1 + count) % count };
+        let (line, columns) = highlights[target.max(0) as usize].clone();
+        let (start, end) = (Position::new(line, columns.start), Position::new(line, columns.end));
+        let document = editor.document();
+        let line_content = document.lines[line].clone();
+        let word = document.word_at(&self.languages, line, columns.start).map(|word| line_content.chars().skip(word.start).take(word.len()).collect::<String>());
+        drop(document);
+        let editor = self.editors.active_mut().expect("checked above");
+        editor.set_selections(vec![Selection { anchor: start, head: start }]);
+        editor.reveal_range(start, end, VerticalReveal::CenterIfOutsideViewport, viewport);
+        self.editor_cursor_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
+        self.editor_scrolled(cx);
+        if let Some(word) = word {
+            self.aria_alert(&format!("{line_content}, {} of {count} for '{word}'", target + 1));
+        }
     }
 
     /// `getOccurrencesAtPosition` over the extension providers: `None` when none serves the model; the future gives

@@ -360,8 +360,8 @@ pub fn default_profile(profiles: &[Profile], default_name: Option<&str>, system_
     if let Some(profile) = profiles.iter().find(|profile| stem(&profile.path) == shell_stem) {
         return profile.clone();
     }
-    // Only macOS launches a login shell by default; this port runs the macOS path on Linux too.
-    let login = !cfg!(windows) && shell_stem.as_deref().is_some_and(|stem| stem.contains("zsh") || stem.contains("bash"));
+    // Only macOS launches a login shell by default.
+    let login = cfg!(target_os = "macos") && shell_stem.as_deref().is_some_and(|stem| stem.contains("zsh") || stem.contains("bash"));
     Profile {
         name: "Generated".into(),
         path: PathBuf::from(system_shell),
@@ -442,7 +442,7 @@ mod tests {
         let generated = default_profile(&profiles, None, "/opt/bin/bash");
         assert_eq!((generated.name.as_str(), generated.args.clone()), ("custom", vec![]));
         let generated = default_profile(&[], None, "/bin/bash");
-        let login = if cfg!(windows) { vec![] } else { vec!["--login".to_owned()] };
+        let login = if cfg!(target_os = "macos") { vec!["--login".to_owned()] } else { vec![] };
         assert_eq!((generated.name.as_str(), generated.args), ("Generated", login));
         std::fs::remove_dir_all(dir).unwrap();
     }

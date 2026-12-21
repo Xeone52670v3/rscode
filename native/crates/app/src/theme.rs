@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use exthost::scan::ScannedExtension;
 use gpui::Rgba;
 use serde_json::Value;
@@ -111,6 +111,8 @@ pub struct ColorThemeEntry {
     pub kind: ThemeKind,
     pub extension_id: String,
     path: PathBuf,
+    /// The theme's name in the Zed theme family file at `path`.
+    zed_theme: Option<String>,
     extension_colors: Arc<ExtensionColors>,
 }
 
@@ -135,7 +137,10 @@ impl ColorThemeEntry {
     fn load_uncached(&self) -> anyhow::Result<Theme> {
         let (mut colors, mut token_colors) = (HashMap::new(), Vec::new());
         let (mut semantic_rules, mut file_semantic_highlighting) = (Vec::new(), false);
-        read_colors(&self.path, &mut colors, &mut token_colors, &mut semantic_rules, &mut file_semantic_highlighting)?;
+        match &self.zed_theme {
+            Some(name) => read_zed_colors(&self.path, name, &mut colors, &mut token_colors)?,
+            None => read_colors(&self.path, &mut colors, &mut token_colors, &mut semantic_rules, &mut file_semantic_highlighting)?,
+        }
         let semantic = SemanticTheme::new(TokenClassificationRegistry::new(), self.kind, semantic_rules.clone(), Vec::new(), &[]);
         let mut theme = Theme {
             kind: self.kind,
@@ -166,15 +171,16 @@ pub fn color_themes(extensions: &[ScannedExtension]) -> anyhow::Result<Vec<Color
             let Some(path) = theme["path"].as_str() else { continue };
             let label = theme["label"].as_str().map_or_else(|| file_name(path), str::to_owned);
             let settings_id = theme["id"].as_str().map_or_else(|| label.clone(), str::to_owned);
-            let kind = match theme["uiTheme"].as_str().unwrap_or("vs-dark") {
-                "vs" => ThemeKind::Light,
-                "vs-dark" => ThemeKind::Dark,
-                "hc-black" => ThemeKind::HighContrastDark,
-                "hc-light" => ThemeKind::HighContrastLight,
-                other => bail!("theme {settings_id}: unknown ui theme {other}"),
+            // colorThemeData.ts, ColorThemeData.type: unrecognized selectors are dark.
+            let kind = match theme["uiTheme"].as_str() {
+                Some("vs") => ThemeKind::Light,
+                Some("hc-black") => ThemeKind::HighContrastDark,
+                Some("hc-light") => ThemeKind::HighContrastLight,
+                _ => ThemeKind::Dark,
             };
             let description = theme["description"].as_str().map(str::to_owned);
-            entries.push(ColorThemeEntry { settings_id, label, description, kind, extension_id: extension.id.clone(), path: extension.location.join(path), extension_colors: extension_colors.clone() });
+            let zed_theme = theme[exthost::zed_manifest::THEME_KEY].as_str().map(str::to_owned);
+            entries.push(ColorThemeEntry { settings_id, label, description, kind, extension_id: extension.id.clone(), path: extension.location.join(path), zed_theme, extension_colors: extension_colors.clone() });
         }
     }
     Ok(entries)
@@ -252,6 +258,18 @@ fn read_colors(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &m
             &[&path.display().to_string()],
         )),
     }
+    Ok(())
+}
+
+/// A theme of a Zed theme family file, converted (`crate::zed_theme::color_theme`).
+fn read_zed_colors(path: &Path, name: &str, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>) -> anyhow::Result<()> {
+    let document = crate::zed_theme::color_theme(path, name)?;
+    for (key, value) in document["colors"].as_object().into_iter().flatten() {
+        if let Some(color) = value.as_str().and_then(parse_hex) {
+            colors.insert(key.clone(), color);
+        }
+    }
+    token_colors.extend(document["tokenColors"].as_array().into_iter().flatten().cloned());
     Ok(())
 }
 
@@ -1942,6 +1960,21 @@ mod tests {
     fn builtin_theme(id: &str) -> Theme {
         let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
         load_theme(&[scan_extension(&folder, true).unwrap()], id).unwrap()
+    }
+
+    #[test]
+    fn unknown_color_theme_kind_defaults_to_dark_without_losing_other_themes() {
+        let extension = ScannedExtension {
+            id: "fixture.themes".into(),
+            location: Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"),
+            description: json!({ "contributes": { "themes": [
+                { "id": "Fixture Legacy", "uiTheme": "dark", "path": "themes/dark_plus.json" },
+                { "id": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" }
+            ] } }).into(),
+        };
+        let extensions = &[extension];
+        assert_eq!(load_theme(extensions, "Fixture Light").unwrap().kind, ThemeKind::Light);
+        assert_eq!(load_theme(extensions, "Fixture Legacy").unwrap().kind, ThemeKind::Dark);
     }
 
     /// The reference's hovered inactive tab under Dark Modern: `color(srgb 0.20651 ...)`, foreground 6% over #2B2B2B.

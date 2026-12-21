@@ -458,7 +458,7 @@ const IMPORT_SETTINGS_COMMAND: &str = "workbench.action.importSettings";
 
 /// The settings import (port feature, Artur) in the Command Palette.
 fn import_settings_palette_item() -> PaletteItem {
-    PaletteItem { id: IMPORT_SETTINGS_COMMAND.into(), title: "Import from VS Code, Cursor or VSCodium...".into(), category: Some(crate::nls::localize_key(Some("vs/platform/action/common/actionCommonCategories#preferences"), "Preferences").into_owned()), description: None, when: None, precondition: None, source: None }
+    PaletteItem { id: IMPORT_SETTINGS_COMMAND.into(), title: "Import from VS Code (Stable or Insiders), Cursor or VSCodium...".into(), category: Some(crate::nls::localize_key(Some("vs/platform/action/common/actionCommonCategories#preferences"), "Preferences").into_owned()), description: None, when: None, precondition: None, source: None }
 }
 
 /// `registerNewWindowAction`'s Command Palette item: "Open {name} Profile".

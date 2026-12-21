@@ -189,6 +189,9 @@ pub(crate) fn pattern_word_at(pattern: &onig::Regex, line: &str, column: usize) 
     let mut offsets: Vec<usize> = line.char_indices().map(|(offset, _)| offset).collect();
     offsets.push(line.len());
     let char_count = offsets.len() - 1;
+    if column > char_count {
+        return None;
+    }
     let first = if char_count > MAX_LEN { (column + 1).saturating_sub(MAX_LEN / 2) } else { 0 };
     let last = if char_count > MAX_LEN { (column + 1 + MAX_LEN / 2).min(char_count) } else { char_count };
     let text = &line[offsets[first]..offsets[last]];

@@ -21,7 +21,7 @@ use super::Workbench;
 use super::host_requests::uri_parts;
 use crate::commands::Outcome;
 use crate::extension_host_start::HostStart;
-use crate::main_thread::HostRequest;
+use crate::main_thread::{HostEvent, HostRequest};
 use crate::markers::ReadOptions;
 use crate::notifications::Severity;
 
@@ -232,6 +232,7 @@ impl Workbench {
         host.untitled_names_from_content = self.host.untitled_names_from_content;
         host.search_tabs = std::mem::take(&mut self.host.search_tabs);
         host.terminal_tabs = std::mem::take(&mut self.host.terminal_tabs);
+        host.walkthrough_tabs = std::mem::take(&mut self.host.walkthrough_tabs);
         self.host = host;
         self.send_host_changes();
         let development = self.development_without_tests();
@@ -311,9 +312,16 @@ impl Workbench {
 }
 
 /// Answers the host requests the session forwards to the workbench, each on the window's thread.
-pub fn serve_host_requests(start: u32, mut requests: UnboundedReceiver<ForwardedRequest>, reply_sender: WakingSender<(u32, Result<Value, Value>)>, window: &mut Window, cx: &mut Context<Workbench>) {
+pub fn serve_host_requests(start: u32, mut requests: UnboundedReceiver<HostEvent>, reply_sender: WakingSender<(u32, Result<Value, Value>)>, window: &mut Window, cx: &mut Context<Workbench>) {
     cx.spawn_in(window, async move |workbench, cx| {
-        while let Some(request) = requests.next().await {
+        while let Some(event) = requests.next().await {
+            let request = match event {
+                HostEvent::Request(request) => request,
+                HostEvent::CommandActivated(reply, result) => {
+                    let _ = reply.send(result);
+                    continue;
+                }
+            };
             let req = request.req;
             // A cancellation answers nothing itself; the request it cancels gets its answer. An observed call
             // was answered by the session.

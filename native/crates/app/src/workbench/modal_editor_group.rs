@@ -327,7 +327,8 @@ impl Workbench {
                 // expanded video is a custom editor's, with them.
                 if workbench.shows_webview(editor) {
                     let breadcrumbs = (breadcrumbs && workbench.custom_editor_resource(&editor.document().path).is_some()).then(|| workbench.breadcrumbs(editor, cx));
-                    return div().flex_1().min_h_0().flex().flex_col().children(breadcrumbs).child(workbench.webview_editor_body(editor));
+                    let shown = (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id);
+                    return div().flex_1().min_h_0().flex().flex_col().children(breadcrumbs).child(workbench.webview_editor_body(&shown, window, cx));
                 }
                 if let Some(diff) = workbench.editors.active_diff() {
                     return div().flex_1().min_h_0().flex().flex_col().child(workbench.diff_editor_body(diff, diff.modified_editor.as_ref().unwrap_or(editor), window, cx));

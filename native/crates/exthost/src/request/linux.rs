@@ -3,11 +3,16 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail};
 
 use super::{Request, Response, SessionProxy};
+
+/// Set to `false` once the system curl rejects `--compressed` (for example Windows 10's curl built without libz), so
+/// later requests omit the flag without paying a second spawn.
+static SUPPORTS_COMPRESSED: AtomicBool = AtomicBool::new(true);
 
 /// proxy-agent asks only when neither `http.proxy` nor the proxy variables name a proxy, the sources of the session
 /// proxy and of Chromium's Linux system proxy outside GNOME and KDE.
@@ -24,15 +29,13 @@ pub(super) fn lookup_kerberos_authorization(_spn: &str) -> anyhow::Result<String
 
 pub(super) fn send(options: &Request, proxy: Option<&SessionProxy>, proxy_authorization: Option<&str>) -> anyhow::Result<Response> {
     let headers = HeaderFile::write(options.headers, proxy_authorization)?;
-    let mut curl = command(options, proxy, headers.as_ref().map(|headers| headers.0.as_path()));
-    curl.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, _job) = crate::BackgroundJob::spawn_leaf(&mut curl).context("curl")?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    if let Some(body) = options.body {
-        stdin.write_all(body).context("curl")?;
+    let header_path = headers.as_ref().map(|headers| headers.0.as_path());
+    let compressed = SUPPORTS_COMPRESSED.load(Ordering::Relaxed);
+    let mut output = run_curl(options, proxy, header_path, compressed)?;
+    if compressed && is_unsupported_compressed(output.status.code(), &output.stderr) {
+        SUPPORTS_COMPRESSED.store(false, Ordering::Relaxed);
+        output = run_curl(options, proxy, header_path, false)?;
     }
-    drop(stdin);
-    let output = child.wait_with_output().context("curl")?;
     drop(headers);
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
@@ -43,13 +46,42 @@ pub(super) fn send(options: &Request, proxy: Option<&SessionProxy>, proxy_author
     Ok(Response { status, body })
 }
 
+fn run_curl(options: &Request, proxy: Option<&SessionProxy>, headers: Option<&Path>, compressed: bool) -> anyhow::Result<Output> {
+    let mut curl = command(options, proxy, headers, compressed);
+    curl.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, _job) = crate::BackgroundJob::spawn_leaf(&mut curl).context("curl")?;
+    finish_curl(child, options.body, compressed).context("curl")
+}
+
+fn finish_curl(mut child: std::process::Child, body: Option<&[u8]>, compressed: bool) -> std::io::Result<Output> {
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // curl can reject --compressed before reading @-. A large POST then fills the pipe and the write fails.
+    let write = body.map_or(Ok(()), |body| stdin.write_all(body));
+    drop(stdin);
+    let output = child.wait_with_output();
+    if !compressed || !output.as_ref().is_ok_and(|out| is_unsupported_compressed(out.status.code(), &out.stderr)) {
+        write?;
+    }
+    output
+}
+
+/// Exit code 2 is curl's `CURLE_FAILED_INIT`, emitted when an option is not compiled into libcurl
+/// (`curl: option --compressed: the installed libcurl version doesn't support this`).
+fn is_unsupported_compressed(code: Option<i32>, stderr: &[u8]) -> bool {
+    code == Some(2) && String::from_utf8_lossy(stderr).contains("option --compressed:")
+}
+
 /// curl's command line. The headers come from the config file `headers`: a command line is visible to every user of
 /// the machine, and a header may carry a token.
-fn command(options: &Request, proxy: Option<&SessionProxy>, headers: Option<&Path>) -> Command {
+fn command(options: &Request, proxy: Option<&SessionProxy>, headers: Option<&Path>, compressed: bool) -> Command {
     let mut curl = crate::background_command("curl");
     // NSURLSession's timeout is an idle timeout: give up when no byte arrived for that long.
     let idle = options.timeout.as_secs().max(1).to_string();
-    curl.args(["--silent", "--show-error", "--location", "--compressed", "--connect-timeout", &idle, "--speed-limit", "1", "--speed-time", &idle]);
+    curl.args(["--silent", "--show-error", "--location"]);
+    if compressed {
+        curl.arg("--compressed");
+    }
+    curl.args(["--connect-timeout", &idle, "--speed-limit", "1", "--speed-time", &idle]);
     // requestService.ts follows a redirect over http or https only; an https request never drops to http.
     curl.args(["--proto-redir", if options.url.starts_with("https://") { "=https" } else { "=http,https" }]);
     curl.args(["--request", options.method, "--write-out", "%{http_code}"]);
@@ -133,7 +165,7 @@ fn url_host(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderFile, Request, SessionProxy, command, no_proxy};
+    use super::{HeaderFile, Request, SessionProxy, command, is_unsupported_compressed, no_proxy};
 
     /// requestService.test.ts "aborts the transfer when cancelled while reading a body".
     /// Kill the process doing a gallery request while its curl waits for the rest of the response.
@@ -199,7 +231,7 @@ mod tests {
         let request = Request { headers: &headers, ..Request::get("https://example.com/") };
         let file = HeaderFile::write(request.headers, Some("Basic proxy-secret")).unwrap().unwrap();
         let proxy = SessionProxy { rules: "http://proxy:8080".into(), bypass_rules: String::new() };
-        let curl = command(&request, Some(&proxy), Some(&file.0));
+        let curl = command(&request, Some(&proxy), Some(&file.0), true);
         let arguments = arguments(&curl);
         assert!(!arguments.iter().any(|argument| argument.contains("secret") || argument.contains("Quote")), "{arguments:?}");
         let name = file.0.file_name().unwrap().to_string_lossy();
@@ -226,9 +258,55 @@ mod tests {
 
     #[test]
     fn a_redirect_of_an_https_request_stays_on_https() {
-        let redirect = |url| arguments(&command(&Request::get(url), None, None)).windows(2).find(|pair| pair[0] == "--proto-redir").map(|pair| pair[1].clone());
+        let redirect = |url| arguments(&command(&Request::get(url), None, None, true)).windows(2).find(|pair| pair[0] == "--proto-redir").map(|pair| pair[1].clone());
         assert_eq!(redirect("https://example.com/"), Some("=https".to_owned()));
         assert_eq!(redirect("http://example.com/"), Some("=http,https".to_owned()));
+    }
+
+    #[test]
+    fn command_omits_compressed_when_disabled() {
+        let request = Request::get("https://example.com/");
+        assert!(arguments(&command(&request, None, None, true)).iter().any(|arg| arg == "--compressed"));
+        assert!(!arguments(&command(&request, None, None, false)).iter().any(|arg| arg == "--compressed"));
+    }
+
+    fn early_exit(option: &str, compressed: bool) -> std::io::Result<std::process::Output> {
+        use std::process::{Command, Stdio};
+
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/d", "/c", "echo", "curl:", "option", &format!("{option}:"), "unsupported", "1>&2", "&", "exit", "/b", "2"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("echo 'curl: option {option}: unsupported' >&2; exit 2")]);
+            command
+        };
+        let child = command.stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        super::finish_curl(child, Some(&vec![0; 4 * 1024 * 1024]), compressed)
+    }
+
+    #[test]
+    fn large_post_keeps_the_compressed_rejection_for_retry() {
+        let output = early_exit("--compressed", true).unwrap();
+        assert!(is_unsupported_compressed(output.status.code(), &output.stderr));
+    }
+
+    #[test]
+    fn large_post_preserves_other_write_errors() {
+        assert!(early_exit("--unknown", true).is_err());
+        assert!(early_exit("--compressed", false).is_err());
+    }
+
+    #[test]
+    fn unsupported_compressed_detection_matches_only_curl_exit_code_2() {
+        let stderr = b"curl: option --compressed: the installed libcurl version doesn't support this\n";
+        assert!(is_unsupported_compressed(Some(2), stderr));
+        assert!(!is_unsupported_compressed(Some(6), stderr));
+        assert!(!is_unsupported_compressed(Some(0), stderr));
+        assert!(!is_unsupported_compressed(None, stderr));
+        assert!(!is_unsupported_compressed(Some(2), b"curl: option --unknown: is unknown\n"));
+        assert!(!is_unsupported_compressed(Some(2), b"curl: option --compressed-ssh: is unknown\n"));
     }
 
     #[test]

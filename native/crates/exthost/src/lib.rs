@@ -27,7 +27,9 @@ pub mod session;
 pub mod settings_file_system;
 pub mod sign;
 pub mod stores;
+pub mod targz;
 pub mod utc;
+pub mod zed_manifest;
 pub mod zip;
 #[cfg(windows)]
 pub mod pipe;
@@ -169,7 +171,7 @@ impl Runtime {
 
     fn runtime_args(self) -> &'static [&'static str] {
         match self {
-            // Node 22.10+ resolves require() of ESM-only packages through "module-sync" (git needs file-type); Bun 1.4.5 only with the flag.
+            // Git needs the "module-sync" export of file-type. Bun 1.4.5 needs the flag to resolve it.
             // Bun loads `.env` from its working directory, which is wherever the app was started: a project's
             // ANTHROPIC_*/OPENAI_*/AWS_* keys would reach every extension's process.env. Node and VS Code load none.
             Runtime::Bun => &["--conditions=module-sync", "--no-env-file"],
@@ -196,8 +198,20 @@ fn bun_supported(version_output: &str) -> bool {
     parse_version(version_output).is_some_and(|version| version >= MIN_BUN_VERSION)
 }
 
-/// Why `exe` cannot run the extension host, or None when it can. Only Bun is checked: Node is the control.
-fn bun_version_error(exe: &Path) -> Option<String> {
+/// Node 22.12 enables `require(esm)` by default, which Git needs for `file-type` (see `runtime_args`).
+const MIN_NODE_VERSION: (u32, u32, u32) = (22, 12, 0);
+
+/// What `bun --version` says about a Bun.
+enum BunCheck {
+    Supported,
+    /// It runs, but is older than `MIN_BUN_VERSION`.
+    TooOld(String),
+    /// It does not run: missing, or killed before it prints, as a build for a newer x86-64 level is by SIGILL on an
+    /// older CPU (rscode#1086).
+    CannotRun(String),
+}
+
+fn check_bun(exe: &Path) -> BunCheck {
     let (major, minor, patch) = MIN_BUN_VERSION;
     let needs = format!("the extension host needs Bun {major}.{minor}.{patch} or newer");
     let remedy = format!("the packaged app bundles Bun {major}.{minor}.{patch}, or put a newer Bun first on PATH");
@@ -209,31 +223,66 @@ fn bun_version_error(exe: &Path) -> Option<String> {
             let found = String::from_utf8_lossy(&output.stdout);
             let found = found.trim();
             if bun_supported(found) {
-                None
+                BunCheck::Supported
             } else {
-                Some(format!("{needs} (found {found} at {}); {remedy}", exe.display()))
+                BunCheck::TooOld(format!("{needs} (found {found} at {}); {remedy}", exe.display()))
             }
         }
-        Ok(_) => Some(format!("{needs}: `{} --version` failed; {remedy}", exe.display())),
-        Err(error) => Some(format!("{needs} (no Bun runs at {}: {error}); {remedy}", exe.display())),
+        Ok(output) => BunCheck::CannotRun(format!("{needs}: `{} --version` failed ({}); {remedy}", exe.display(), output.status)),
+        Err(error) => BunCheck::CannotRun(format!("{needs} (no Bun runs at {}: {error}); {remedy}", exe.display())),
     }
 }
 
-/// Refuses an unsupported Bun before spawning the host. Only a passed check is cached (every window starts a
-/// host), so upgrading Bun in place and restarting the extension host needs no app restart.
-fn check_bun_version(runtime: Runtime) -> anyhow::Result<()> {
+/// Why `exe` cannot run the extension host, or None when it can. Only Bun is checked: Node is the control.
+#[cfg(test)]
+fn bun_version_error(exe: &Path) -> Option<String> {
+    match check_bun(exe) {
+        BunCheck::Supported => None,
+        BunCheck::TooOld(message) | BunCheck::CannotRun(message) => Some(message),
+    }
+}
+
+/// Whether `exe` is a Node the extension host runs on.
+fn node_runs(exe: &Path) -> bool {
+    let mut version = Command::new(exe);
+    version.arg("--version");
+    hide_console(&mut version);
+    version.output().is_ok_and(|output| output.status.success() && parse_version(&String::from_utf8_lossy(&output.stdout)).is_some_and(|version| version >= MIN_NODE_VERSION))
+}
+
+/// The runtime the host starts on. A Bun that does not run at all falls back to a Node that does, as `--node` would
+/// (rscode#1086): even Bun's baseline build needs x86-64-v2. A Bun that runs but is too old is refused by name.
+fn pick_runtime(runtime: Runtime, bun: &Path, node: &Path) -> anyhow::Result<Runtime> {
+    if runtime != Runtime::Bun {
+        return Ok(runtime);
+    }
+    match check_bun(bun) {
+        BunCheck::Supported => Ok(Runtime::Bun),
+        BunCheck::TooOld(message) => Err(anyhow::anyhow!(message)),
+        BunCheck::CannotRun(message) if node_runs(node) => {
+            eprintln!("[Extension Host] {message}; starting the extension host on Node at {}", node.display());
+            Ok(Runtime::Node)
+        }
+        BunCheck::CannotRun(message) => {
+            let (major, minor, _) = MIN_NODE_VERSION;
+            Err(anyhow::anyhow!("{message}. If this CPU cannot run Bun (it needs x86-64-v2), put Node {major}.{minor} or newer on PATH, which RSCode then uses, or start RSCode with --node"))
+        }
+    }
+}
+
+/// Picks the runtime before spawning the host. Only a supported Bun is cached (every window starts a host), so
+/// upgrading Bun in place and restarting the extension host needs no app restart.
+fn check_bun_version(runtime: Runtime) -> anyhow::Result<Runtime> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SUPPORTED: AtomicBool = AtomicBool::new(false);
     if runtime != Runtime::Bun || SUPPORTED.load(Ordering::Relaxed) {
-        return Ok(());
+        return Ok(runtime);
     }
-    match bun_version_error(&runtime.executable()) {
-        None => {
-            SUPPORTED.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-        Some(message) => Err(anyhow::anyhow!(message)),
+    let picked = pick_runtime(runtime, &Runtime::Bun.executable(), &Runtime::Node.executable())?;
+    if picked == Runtime::Bun {
+        SUPPORTED.store(true, Ordering::Relaxed);
     }
+    Ok(picked)
 }
 
 /// One-byte messages of extensionHostProtocol.ts.
@@ -675,7 +724,7 @@ impl ExtensionHost {
     /// Starts the host and completes the handshake with `init_data` (an `IExtensionHostInitData`).
     pub fn start(options: HostOptions, init_data: &impl serde::Serialize) -> anyhow::Result<Self> {
         anyhow::ensure!(!options.inbox.shutdown.is_closed(), "extension host session closed");
-        check_bun_version(options.runtime)?;
+        let runtime = check_bun_version(options.runtime)?;
         let mut lifetime = Some(HostLifetime::register()?);
         #[cfg(unix)]
         let socket_path = std::env::temp_dir().join(format!("vscode-gpui-exthost-{}-{}.sock", std::process::id(), unique()));
@@ -686,12 +735,13 @@ impl ExtensionHost {
         let socket_path = PathBuf::from(pipe::random_ipc_handle());
         let mut listener = Listener::bind(&socket_path)?;
 
-        let mut command = background_command(options.runtime.executable());
+        let mut command = background_command(runtime.executable());
         command
-            .args(options.runtime.runtime_args())
+            .args(runtime.runtime_args())
             .args(options.extra_args)
             .arg(options.entry)
             .arg("--skipWorkspaceStorageLock")
+            .env("VSCODE_PID", std::process::id().to_string())
             .env("VSCODE_EXTHOST_IPC_HOOK", &socket_path)
             .env("VSCODE_HANDLES_UNCAUGHT_ERRORS", "true")
             // Bun uploads crash reports to bun.report unless DO_NOT_TRACK is set; the port sends nothing.
@@ -967,6 +1017,40 @@ mod tests {
             assert!(!bun_supported(unsupported), "{unsupported:?}");
         }
         assert_eq!(parse_version("1.42.7"), Some((1, 42, 7)));
+    }
+
+    /// rscode#1086: a Bun killed by SIGILL on a CPU older than its build falls back to a Node that runs, and names
+    /// `--node` and Node's version when none does. A Bun that runs but is too old is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_bun_that_cannot_run_falls_back_to_node() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rscode-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let crashing_bun = script("bun-sigill", "kill -ILL $$");
+        let old_bun = script("bun-old", "echo 1.3.0");
+        let node = script("node", "echo v22.12.0");
+        let node_22_11 = script("node-22-11", "echo v22.11.0");
+        let old_node = script("node-old", "echo v20.0.0");
+        let missing = dir.join("missing");
+        let picked = pick_runtime(Runtime::Bun, &crashing_bun, &node);
+        let rejected = pick_runtime(Runtime::Bun, &crashing_bun, &node_22_11);
+        let no_node = pick_runtime(Runtime::Bun, &crashing_bun, &old_node).unwrap_err().to_string();
+        let no_bun = pick_runtime(Runtime::Bun, &missing, &missing).unwrap_err().to_string();
+        let too_old = pick_runtime(Runtime::Bun, &old_bun, &node).unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(picked.unwrap(), Runtime::Node);
+        assert!(rejected.is_err(), "{rejected:?}");
+        assert!(no_node.contains("--node") && no_node.contains("Node 22.12"), "{no_node}");
+        assert!(no_bun.contains("--node"), "{no_bun}");
+        assert!(too_old.contains("found 1.3.0") && !too_old.contains("--node"), "{too_old}");
+        assert_eq!(pick_runtime(Runtime::Node, &missing, &missing).unwrap(), Runtime::Node);
     }
 
     #[test]

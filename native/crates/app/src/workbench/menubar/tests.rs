@@ -522,7 +522,7 @@ fn the_pointer_switches_between_open_menus(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_toggle_menu_bar_shows_on_alt(cx: &mut TestAppContext) {
     let (workbench, cx) = workbench_with_settings(None, r#"{ "window.menuBarVisibility": "toggle" }"#, cx);
-    let drawn = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| workbench.update(cx, |workbench, cx| workbench.custom_menubar(gpui::rgba(0xffffffff), None, window, cx).is_some()));
+    let drawn = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| workbench.update(cx, |workbench, cx| workbench.custom_menubar(gpui::rgba(0xffffffff), None, None, window, cx).is_some()));
     assert!(!drawn(cx));
     press_alt(cx);
     assert!(drawn(cx));

@@ -1,4 +1,5 @@
-//! navigationActions.ts `workbench.action.focusNextPart` and `focusPreviousPart` (F6 and Shift+F6).
+//! navigationActions.ts `workbench.action.focusNextPart` and `focusPreviousPart` (F6 and Shift+F6), and
+//! sidebarActions.ts `workbench.action.focusSideBar` (Ctrl+0).
 
 use gpui::{App, Context, Window};
 
@@ -37,6 +38,16 @@ impl Workbench {
             workbench.focus_next_or_previous_part(false, window, cx);
             Outcome::done()
         });
+        // sidebarActions.ts `FocusSideBarAction` (Ctrl+0): a hidden side bar shows, then its active view container
+        // takes the focus.
+        self.commands.register("workbench.action.focusSideBar", |workbench, _, window, cx| {
+            if !workbench.is_part_visible(Part::SideBar) {
+                workbench.set_part_hidden(Part::SideBar, false, cx);
+            }
+            workbench.focus_pane_composite(Part::SideBar, window, cx);
+            cx.notify();
+            Outcome::done()
+        });
     }
 
     fn focus_next_or_previous_part(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -49,26 +60,40 @@ impl Workbench {
 
     /// `getCurrentlyFocusedPart`: the part holding the focus, none when it is nowhere in the workbench.
     pub(super) fn focused_part(&self, window: &Window, cx: &App) -> Option<FocusPart> {
+        match self.focused_part_but_editor(self.focused_movable_view(window), window) {
+            Some(part) => part,
+            None => window.focused(cx).map(|_| FocusPart::Editor),
+        }
+    }
+
+    /// `getCurrentlyFocusedPart` short of the editor: `Some` when an action bar, the status bar or a view has the
+    /// focus, with its part (none for a view the port cannot place); `None` when the focus is elsewhere. `view` is
+    /// `focused_movable_view`, which `key_context` reads anyway.
+    pub(super) fn focused_part_but_editor(&self, view: Option<&'static str>, window: &Window) -> Option<Option<FocusPart>> {
         let bar = self.focused_action_bar(window);
         match bar {
-            Some("activity" | "global-activity") => return Some(FocusPart::ActivityBar),
-            Some(super::side_bar::COMPACT_ACTIVITY_BAR) => return Some(FocusPart::SideBar),
-            Some(bar) if super::panel::PANEL_TITLE_BARS.contains(&bar) => return Some(FocusPart::Panel),
-            Some(bar) if super::panel::AUXILIARY_BAR_TITLE_BARS.contains(&bar) => return Some(FocusPart::AuxiliaryBar),
+            Some("activity" | "global-activity") => return Some(Some(FocusPart::ActivityBar)),
+            Some(super::side_bar::COMPACT_ACTIVITY_BAR) => return Some(Some(FocusPart::SideBar)),
+            Some(bar) if super::panel::PANEL_TITLE_BARS.contains(&bar) => return Some(Some(FocusPart::Panel)),
+            Some(bar) if super::panel::AUXILIARY_BAR_TITLE_BARS.contains(&bar) => return Some(Some(FocusPart::AuxiliaryBar)),
             _ => {}
         }
         if self.status_bar_focus.is_focused(window) {
-            return Some(FocusPart::StatusBar);
+            return Some(Some(FocusPart::StatusBar));
         }
         // The other bars are views' title actions, named by their view.
-        if let Some(view) = bar.or_else(|| self.focused_movable_view(window)) {
-            return Some(match self.container_location(self.view_container(&self.movable_view(view)?)) {
-                Part::SideBar => FocusPart::SideBar,
-                Part::AuxiliaryBar => FocusPart::AuxiliaryBar,
-                _ => FocusPart::Panel,
-            });
-        }
-        window.focused(cx).map(|_| FocusPart::Editor)
+        let view = bar.or(view)?;
+        Some(self.movable_view(view).map(|view| match self.container_location(self.view_container(&view)) {
+            Part::SideBar => FocusPart::SideBar,
+            Part::AuxiliaryBar => FocusPart::AuxiliaryBar,
+            _ => FocusPart::Panel,
+        }))
+    }
+
+    /// `layoutService.hasFocus(Parts.EDITOR_PART)` or the focus on the document's body: an editor group may take the
+    /// focus, which no other part holds.
+    pub(super) fn focus_is_in_editor_part_or_nowhere(&self, window: &Window, cx: &App) -> bool {
+        matches!(self.focused_part(window, cx), None | Some(FocusPart::Editor))
     }
 
     /// navigationActions.ts `findVisibleNeighbour`: the part after `part` in F6's order, skipping the hidden ones; an

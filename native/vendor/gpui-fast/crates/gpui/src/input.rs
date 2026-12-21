@@ -1,6 +1,6 @@
 use crate::{
-    App, Bounds, ClipboardItem, Context, Entity, InputHandler, Pixels, TextInputConfiguration,
-    UTF16Selection, Window,
+    App, Bounds, ClipboardItem, Context, Entity, InputHandler, Keystroke, Pixels,
+    TextInputConfiguration, UTF16Selection, Window,
 };
 use std::ops::Range;
 
@@ -126,6 +126,16 @@ pub trait EntityInputHandler: 'static + Sized {
     /// See [`InputHandler::accepts_text_input`] for details
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         true
+    }
+
+    /// See [`InputHandler::dispatches_key_ending_composition`] for details
+    fn dispatches_key_ending_composition(
+        &mut self,
+        keystroke: &Keystroke,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        keystroke.key != "enter"
     }
 
     /// See [`InputHandler::text_input_configuration`] for details
@@ -300,6 +310,17 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
     fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
         crate::fast::dependencies::query(&self.view, cx, |view, cx| {
             view.accepts_text_input(window, cx)
+        })
+    }
+
+    fn dispatches_key_ending_composition(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        crate::fast::dependencies::query(&self.view, cx, |view, cx| {
+            view.dispatches_key_ending_composition(keystroke, window, cx)
         })
     }
 

@@ -162,6 +162,19 @@ impl Workbench {
 
     /// `_handleMissingNotInstalledDependency`: the store lookup runs off the UI thread; a failed lookup finds nothing.
     fn missing_not_installed_dependency(&mut self, name: String, dependency: String, cx: &mut Context<Self>) {
+        let delay = self.registry_startup_delay(cx);
+        if !delay.is_zero() {
+            cx.spawn(async move |workbench, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = workbench.update(cx, |workbench, cx| {
+                    if !workbench.extensions_viewlet.installed.iter().any(|local| local.id.eq_ignore_ascii_case(&dependency)) {
+                        workbench.missing_not_installed_dependency(name, dependency, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let info = ExtensionInfo { id: dependency.clone(), uuid: None, version: None, pre_release: false };
         let stores = self.stores.clone();
         let lookup = cx.background_executor().spawn(async move { stores.get_extensions(&[info], false).ok().and_then(|found| found.into_iter().next()) });

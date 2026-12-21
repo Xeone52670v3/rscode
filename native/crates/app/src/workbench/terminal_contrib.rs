@@ -13,8 +13,8 @@ use crate::main_thread_status_bar::StatusEntry;
 use crate::quick_input::{Entry, Event, Item, Kind, QuickInput};
 use crate::terminal::Recording;
 
-/// terminal.ts `defaultTerminalFontSize` on macOS.
-const DEFAULT_FONT_SIZE: f64 = 12.;
+/// terminalConfiguration.ts `defaultTerminalFontSize`.
+const DEFAULT_FONT_SIZE: f64 = if cfg!(target_os = "macos") { 12. } else { 14. };
 /// `RecordSession`'s `Delayer(5000)`.
 const RECORDING_IDLE: Duration = Duration::from_millis(5000);
 /// terminal.sendSignal.contribution.ts: the signals the picker offers, with their descriptions.

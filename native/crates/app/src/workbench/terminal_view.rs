@@ -168,6 +168,12 @@ pub(super) struct HostTerminals {
     /// `$startSendingCommandEvents`: finished commands go to the host (`onDidExecuteTerminalCommand`).
     pub command_events: bool,
     pub environment_collections: EnvironmentCollections,
+    /// `_persistCollectionsEventually`: the write at the end of the second after the last one, when one waits.
+    pub persist_collections: Option<gpui::Task<()>>,
+    /// When the collections were last handed to a write.
+    pub collections_persisted: Option<std::time::Instant>,
+    /// The serialized collections a background write has yet to store.
+    pub collections_to_write: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub reported: HashMap<u32, super::terminal_host::Reported>,
     /// `$registerProfileProvider`: the extension and profile id of each provider.
     pub profile_providers: Vec<(String, String)>,
@@ -1618,8 +1624,16 @@ impl Workbench {
         context.insert("terminalTextSelected".into(), json!(selected));
         context.insert("terminalTextSelectedInFocused".into(), json!(focused && selected));
         context.insert("terminalSplitPaneActive".into(), json!(focused && view.groups.get(view.active_group).is_some_and(|group| group.instances.len() > 1)));
-        let alt_buffer = view.active_instance_id().and_then(|id| view.instance(id)).is_some_and(|instance| instance.term.mode().contains(TermMode::ALT_SCREEN));
+        let active = view.active_instance_id().and_then(|id| view.instance(id));
+        let alt_buffer = active.is_some_and(|instance| instance.term.mode().contains(TermMode::ALT_SCREEN));
         context.insert("terminalAltBufferActive".into(), json!(alt_buffer));
+        // terminalInstance.ts `_setShellIntegrationContextKey`, reset on blur: the focused terminal's shell
+        // integration status is `VSCode`.
+        context.insert("terminalShellIntegrationEnabled".into(), json!(focused && active.is_some_and(|instance| instance.shell_integration.vscode)));
+        // terminalInstance.ts `setShellType`: the detected shell, reset while unknown; the port's is the active terminal's.
+        if let Some(shell_type) = active.and_then(|instance| instance.shell_type) {
+            context.insert("terminalShellType".into(), json!(shell_type));
+        }
         context.insert("terminal.active".into(), json!(true));
         self.terminal_suggest_context(context);
         if self.terminal_view_visible() {
@@ -2181,7 +2195,6 @@ impl Workbench {
             .min_w_0()
             .h_full()
             .relative()
-            .cursor_text()
             .when(border_left, |pane| pane.border_l_1().border_color(border))
             .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| entity.update(cx, |workbench, cx| workbench.paint_terminal_pane(id, bounds, window, cx))).size_full())
             .child(self.terminal_scrollbar(id, cx))

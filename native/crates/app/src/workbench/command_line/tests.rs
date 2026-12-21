@@ -117,6 +117,20 @@ fn the_command_line_sorts_folders_files_and_the_wait_marker() {
     let added = command_line(&["-a", "folder"], &dir);
     assert_eq!((added.workspaces, added.folders_to_add), (Vec::new(), vec![dir.join("folder")]));
 
+    let removed = command_line(&["--remove", "folder"], &dir);
+    assert_eq!((removed.workspaces, removed.folders_to_add, removed.folders_to_remove), (Vec::new(), Vec::new(), vec![dir.join("folder")]));
+
+    // No window to remove from (first start, or the last one closed): the folders open as workspaces, none are removed.
+    let mut first_start = command_line(&["--remove", "folder"], &dir);
+    first_start.without_window();
+    assert_eq!((first_start.workspaces, first_start.folders_to_remove), (vec![dir.join("folder")], Vec::new()));
+
+    // `--remove --folder-uri` leaves the window's folder; with no window it opens like a plain `--folder-uri`.
+    let mut by_uri = command_line(&["--remove", "--folder-uri", "vscode-vfs://github/a/b"], &dir);
+    assert_eq!((by_uri.folder_uris.len(), by_uri.folder_uris_to_remove.len()), (0, 1));
+    by_uri.without_window();
+    assert_eq!((by_uri.folder_uris.len(), by_uri.folder_uris_to_remove.len()), (1, 0));
+
     let diffed = command_line(&["-d", "a.txt", "b.txt"], &dir);
     assert_eq!((diffed.files.diff, diffed.files.open), (vec![dir.join("a.txt"), dir.join("b.txt")], Vec::new()));
 

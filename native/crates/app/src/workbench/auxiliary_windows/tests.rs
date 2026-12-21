@@ -272,3 +272,32 @@ fn an_editor_windows_title_bar_shows_the_global_actions_until_compact(cx: &mut T
     window_cx.run_until_parked();
     assert_eq!(drawn(&mut window_cx), [false; 2]);
 }
+
+/// titlebarPart.ts `IsCompactTitleBarContext`: an editor window's title bar is compact while the window is, which hides
+/// the Command Center and Navigation Controls toggles of its context menu (`!isCompactTitleBar`); the main window's
+/// title bar is never compact.
+#[gpui::test]
+fn a_compact_editor_window_has_a_compact_title_bar(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = workbench_with("compact-title", &["a.txt", "b.txt"], cx);
+    let main = cx.update(|window, _| window.window_handle());
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    // The compact key and whether the title bar's context menu offers the Command Center toggle.
+    let title_bar_in = |handle: AnyWindowHandle, cx: &mut VisualTestContext| {
+        handle
+            .update(cx, |_, window, cx| {
+                let workbench = workbench.read(cx);
+                let context = workbench.key_context(window);
+                let actions = crate::menus::menu_actions(&workbench.menus, MenuId::TitleBarContext, &context);
+                let command_center = actions.iter().any(|action| matches!(action, crate::menus::MenuAction::Command { id, .. } if id == "toggle.window.commandCenter"));
+                (context.get("isCompactTitleBar").cloned(), command_center)
+            })
+            .unwrap()
+    };
+    assert_eq!(title_bar_in(handle, cx), (Some(serde_json::json!(false)), true));
+    run_in(handle, &workbench, "workbench.action.toggleCompactAuxiliaryWindow", cx);
+    assert_eq!(title_bar_in(handle, cx), (Some(serde_json::json!(true)), false));
+    // Read in the main window by its handle: `update_in` runs in the window that drew the workbench last, which is
+    // the editor window now.
+    assert_eq!(title_bar_in(main, cx), (Some(serde_json::json!(false)), true));
+}

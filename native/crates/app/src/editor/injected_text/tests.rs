@@ -117,18 +117,18 @@ fn cursor_moves_stop_after_an_inlay_hint() {
     assert_eq!(editor.line_layout(1).cursor_x(2, 1), 5.);
     // Down onto the hint's column lands after it, up before it.
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(0, 2))]);
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(head(&editor), (2, 1));
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(2, 2))]);
-    editor.move_vertically(false, false);
+    editor.move_vertically(false, false, 1);
     assert_eq!(head(&editor), (2, 0));
     // `MoveOperations.vertical` counts the hint's chars of the view line "f(abc1);abc": down from "f(1|" keeps visible
     // column 6, up from "abcd|" lands in the hint and goes before it.
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(1, 3))]);
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(editor.selection().head, Position::new(2, 4));
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(2, 4))]);
-    editor.move_vertically(false, false);
+    editor.move_vertically(false, false, 1);
     assert_eq!(head(&editor), (2, 0));
     // End goes to the view line's max column, after a hint at the line's end.
     editor.move_to_line_edge(true, false);
@@ -230,4 +230,88 @@ fn wrapping_a_padded_inlay_hint_skips_its_padding_box() {
     let breaks = line_breaks(&classifier, "ab xy", &wrap_options(), &[hint(5, 5)]).unwrap();
     assert!((breaks.injected[0] - 7.).abs() < 1e-4, "{:?}", breaks.injected);
     assert_eq!(breaks.hint_splits, []);
+}
+
+#[test]
+fn shaped_layout_aligns_thai_clusters_with_injections_and_clicks() {
+    let shaped: Rc<[f32]> = Rc::from([0., 1., 2., 2., 2., 3., 3., 3.]);
+    let layout = LineLayout::with_text_x("aที่นี่", 4, Some(shaped), [(4, 2., "in")]);
+    assert_eq!(layout.cluster_bounds(0), 0..1);
+    assert_eq!(layout.cluster_bounds(1), 1..4);
+    assert_eq!(layout.cluster_bounds(2), 1..4);
+    assert_eq!(layout.cluster_bounds(3), 1..4);
+    assert_eq!(layout.cluster_bounds(4), 4..7);
+    assert_eq!(layout.cluster_bounds(7), 7..7);
+
+    assert_eq!((layout.x(0), layout.x(1), layout.x(4), layout.char_x(4), layout.x(7)), (0., 1., 2., 4., 5.));
+    // Clicks snap to grapheme cluster boundaries and injections, never inside combining marks.
+    assert_eq!(layout.column_at(0.4), 0);
+    assert_eq!(layout.column_at(1.2), 1);
+    assert_eq!(layout.column_at(1.6), 4);
+    assert_eq!(layout.position_at(2.5), (4, 0));
+    assert_eq!(layout.position_at(3.6), (4, 1));
+    assert_eq!(layout.column_at(4.6), 7);
+
+    // Zero-width format characters keep a click stop before them (#886 / #932), while ZWJ emoji stay one cluster.
+    for c in ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}'] {
+        let text = format!("می{c}روم");
+        assert_eq!(LineLayout::new(&text, 4, []).column_at(1.6), 2, "{c:?}");
+    }
+    let thai_zwnj = LineLayout::new("ที่\u{200C}นี่", 4, []);
+    assert_eq!((thai_zwnj.cluster_bounds(0), thai_zwnj.cluster_bounds(3), thai_zwnj.cluster_bounds(4)), (0..3, 3..4, 4..7));
+    let zwj_emoji = LineLayout::new("👨\u{200D}👩\u{200D}👧", 4, []);
+    assert_eq!(zwj_emoji.cluster_bounds(0), 0..5);
+}
+
+#[test]
+fn open_editor_shaped_line_cache_aligns_columns_and_vertical_cursor_moves() {
+    let mut editor = crate::editor::edit::tests::editor("ที่นี่มีน้ำ\nabcdef\nabcdef", "\n");
+    let shaped: Rc<[f32]> = Rc::from([0., 1., 1., 1., 2., 2., 2., 3., 3., 5., 5., 5.]);
+    editor.set_shaped_context(7, None);
+    editor.store_shaped_line(0, shaped);
+    assert!(!editor.needs_shaping(0));
+
+    assert_eq!(editor.column_x_of(0, 6), 2.);
+    assert_eq!(editor.column_x_of(0, 8), 3.);
+    assert_eq!(editor.column_x_of(0, 11), 5.);
+    assert_eq!(editor.column_at_x(0, 2.2), 6);
+    assert_eq!(editor.column_at_x(0, 4.8), 11);
+
+    editor.set_selections(vec![crate::editor::Selection::caret(Position::new(1, 3))]);
+    editor.move_vertically(false, false, 1);
+    assert_eq!(editor.selection().head, Position::new(0, 8));
+    editor.move_vertically(true, false, 1);
+    assert_eq!(editor.selection().head, Position::new(1, 3));
+
+    editor.set_selections(vec![crate::editor::Selection::caret(Position::new(2, 3))]);
+    editor.move_vertically(false, false, 2);
+    assert_eq!(editor.selection().head, Position::new(0, 8));
+    editor.move_vertically(true, false, 2);
+    assert_eq!(editor.selection().head, Position::new(2, 3));
+
+    editor.set_selections(vec![crate::editor::Selection::caret(Position::new(0, 0))]);
+    editor.type_text("x");
+    assert!(editor.needs_shaping(0));
+}
+
+#[test]
+fn injection_inside_a_combining_cluster_only_takes_clicks_within_its_bounds() {
+    let layout = LineLayout::with_text_x("a\u{301}", 4, Some(Rc::from([0., 1., 1.])), [(1, 2., "in")]);
+    assert_eq!(layout.position_at(0.), (0, 0));
+    assert_eq!(layout.position_at(1.), (1, 0));
+    assert_eq!(layout.position_at(2.9), (1, 1));
+    assert_eq!(layout.position_at(3.), (2, 0));
+}
+
+#[test]
+fn moving_down_twice_at_a_shaped_document_end_resets_the_preferred_column() {
+    let mut editor = crate::editor::edit::tests::editor("abcdef\na\u{301}", "\n");
+    editor.set_shaped_context(7, None);
+    editor.store_shaped_line(1, Rc::from([0., 1., 1.]));
+    editor.set_selections(vec![crate::editor::Selection::caret(Position::new(0, 5))]);
+    editor.move_vertically(true, false, 1);
+    assert_eq!(editor.selection().head, Position::new(1, 2));
+    editor.move_vertically(true, false, 1);
+    editor.move_vertically(false, false, 1);
+    assert_eq!(editor.selection().head, Position::new(0, 1));
 }

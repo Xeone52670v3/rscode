@@ -88,6 +88,47 @@ fn a_dirty_file_is_backed_up_after_a_second_and_saving_discards_it(cx: &mut Test
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[gpui::test]
+fn saving_a_file_during_a_backup_discards_the_in_flight_write(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, cx) = open(cx, &dir, "{}");
+    type_x(&workbench, cx);
+    let key = ("file".to_owned(), dir.join("folder").join("a.txt"));
+    // Pause after the snapshot is taken so saving can finish before the writer publishes it.
+    let (snapshot, operation) = workbench.update(cx, |workbench, _| workbench.start_text_backup(&key).unwrap());
+    backups::write(&snapshot.home, &snapshot.resource, "", None, b"previous").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("workbench.action.files.save", vec![], window, cx));
+    cx.run_until_parked();
+    assert!(backups_of(&workbench, cx).is_empty(), "saving removes the previous backup immediately");
+    let written = snapshot.write(&key.1);
+    assert!(backups_of(&workbench, cx).is_empty(), "a cancelled snapshot must never become restorable");
+    assert!(!written);
+    workbench.update(cx, |workbench, cx| workbench.finish_text_backup(key, snapshot.version, written, cx));
+    drop(operation);
+    assert!(backups_of(&workbench, cx).is_empty());
+    assert_eq!(std::fs::read(dir.join("folder/a.txt")).unwrap(), b"xa");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[gpui::test]
+fn saving_after_backup_publication_discards_it_before_completion(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, cx) = open(cx, &dir, "{}");
+    type_x(&workbench, cx);
+    let key = ("file".to_owned(), dir.join("folder").join("a.txt"));
+    let (snapshot, operation) = workbench.update(cx, |workbench, _| workbench.start_text_backup(&key).unwrap());
+    assert!(snapshot.write(&key.1));
+    let backup = backups::resolve(&backups_of(&workbench, cx)[0]).unwrap();
+    assert_eq!(backup.meta.unwrap()["size"], 1);
+    workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("workbench.action.files.save", vec![], window, cx));
+    cx.run_until_parked();
+    assert!(backups_of(&workbench, cx).is_empty());
+    workbench.update(cx, |workbench, cx| workbench.finish_text_backup(key, snapshot.version, true, cx));
+    drop(operation);
+    assert!(backups_of(&workbench, cx).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// workingCopyBackupTracker.test.ts 'onWillShutdown - no veto and backups saved' then 'Restore backups': a quit
 /// with hot exit backs up without asking, and the next window on the folder opens the editor dirty again.
 #[gpui::test]
@@ -494,5 +535,62 @@ fn a_folder_registers_its_backups_by_its_uri(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(backups::workspaces_file(&user_data)).unwrap(), expected);
     let home = workbench.read_with(vcx, |workbench, _| workbench.lifecycle.backups.home.clone()).unwrap();
     assert_eq!(home, user_data.join("Backups").join(exthost::session::workspace_id(&config::workspace::Workspace::open_uri(vfs))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// rscode#240: windowsMainService.ts `openInBrowserWindow` picks an empty window's backup folder before the window
+/// loads, so its workspace storage is opened for it: a restored window's own, else the first empty window backup the
+/// last session left, else a new one; `start_backups` then registers that same folder.
+#[gpui::test]
+fn an_empty_window_backs_up_in_the_folder_its_storage_was_opened_for(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let user_data = dir.join("user");
+    assert_eq!(empty_window_backup_folder(&user_data, Some(&user_data.join("Backups/1791315756173")), &[]), "1791315756173");
+    let new = empty_window_backup_folder(&user_data, None, &[]);
+    assert!(new.parse::<u128>().is_ok(), "`Date.now()` plus up to a second: {new}");
+    std::fs::create_dir_all(user_data.join("Backups/1700000000000/file")).unwrap();
+    std::fs::write(user_data.join("Backups/1700000000000/file/a"), "file:///a {}\nx").unwrap();
+    backups::register(&user_data, "emptyWindows", json!({ "backupFolder": "1700000000000" }));
+    assert_eq!(empty_window_backup_folder(&user_data, None, &[]), "1700000000000", "the last session's empty window backup");
+
+    let theme = load_theme(&[scan_extension(&Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user_data.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, Path::new(env!("VSCODE_SRC")).to_path_buf(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    let folder = empty_window_backup_folder(&user_data, Some(&user_data.join("Backups/1791315756173")), &[]);
+    workbench.update_in(cx, |workbench, window, cx| workbench.start_backups(&user_data, Some(user_data.join("Backups").join(&folder)), window, cx));
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.lifecycle.backups.home, Some(user_data.join("Backups/1791315756173"))));
+    let workspaces: Value = serde_json::from_str(&std::fs::read_to_string(user_data.join("Backups/workspaces.json")).unwrap()).unwrap();
+    assert_eq!(workspaces["emptyWindows"], json!([{ "backupFolder": "1700000000000" }, { "backupFolder": "1791315756173" }]));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// rscode#240: File > New Window beside an open empty window does not take that window's backup folder, and with it
+/// its workspace storage: windowsMainService.ts `openInBrowserWindow` gives it a new `createEmptyWorkspaceIdentifier`.
+#[gpui::test]
+fn a_new_empty_window_does_not_take_an_open_windows_backup_folder(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let user_data = dir.join("user");
+    std::fs::create_dir_all(user_data.join("Backups/1700000000000/untitled")).unwrap();
+    std::fs::write(user_data.join("Backups/1700000000000/untitled/a"), "untitled:Untitled-1\nx").unwrap();
+    backups::register(&user_data, "emptyWindows", json!({ "backupFolder": "1700000000000" }));
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user_data.join("User"), None)));
+    let open_empty_window = |cx: &mut TestAppContext| {
+        let folder = cx.update(|cx| empty_window_backup_folder(&user_data, None, &backup_folders_in_use(cx)));
+        let theme = load_theme(&[scan_extension(&Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let settings = settings.clone();
+        let window = cx.add_window(|_, cx| Workbench::new(theme, Path::new(env!("VSCODE_SRC")).to_path_buf(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+        window.update(cx, |workbench, window, cx| workbench.start_backups(&user_data, Some(user_data.join("Backups").join(&folder)), window, cx)).unwrap();
+        folder
+    };
+    let first = open_empty_window(cx);
+    assert_eq!(first, "1700000000000", "the first window takes the last session's empty window backup");
+    let second = open_empty_window(cx);
+    assert_ne!(second, first, "the second window gets a folder of its own");
+    assert!(second.parse::<u128>().is_ok(), "`Date.now()` plus up to a second: {second}");
+    let mut in_use = cx.update(|cx| backup_folders_in_use(cx));
+    in_use.sort();
+    let mut expected = vec![first, second];
+    expected.sort();
+    assert_eq!(in_use, expected);
     std::fs::remove_dir_all(&dir).unwrap();
 }

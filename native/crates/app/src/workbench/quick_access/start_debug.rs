@@ -139,7 +139,7 @@ impl Workbench {
             }
             // `ADD_CONFIGURATION_ID` with the folder's launch.json.
             DebugPick::AddConfiguration(folder) => {
-                let outcome = self.open_folder_launch_json(&folder, window, cx);
+                let outcome = self.open_folder_launch_json(&folder, true, window, cx);
                 super::show_failure(crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugQuickAccess#addConfiguration"), "Add Configuration...").into_owned(), outcome, window, cx);
             }
             DebugPick::RecentDynamic { name, debug_type } => self.start_recent_dynamic(name, debug_type, window, cx),
@@ -152,7 +152,7 @@ impl Workbench {
     pub(super) fn trigger_debug_pick(&mut self, pick: DebugPick, window: &mut Window, cx: &mut Context<Self>) {
         match pick {
             DebugPick::Launch { folder, .. } => {
-                let outcome = self.open_folder_launch_json(&folder, window, cx);
+                let outcome = self.open_folder_launch_json(&folder, false, window, cx);
                 super::show_failure(crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugQuickAccess#customizeLaunchConfig"), "Configure Launch Configuration").into_owned(), outcome, window, cx);
             }
             DebugPick::RecentDynamic { name, debug_type } => self.remove_recent_dynamic_configuration(&name, &debug_type),

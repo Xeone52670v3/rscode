@@ -11,7 +11,6 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use exthost::extension_management::Job;
 use anyhow::Context as _;
-use exthost::stores::vscode::Gallery;
 use exthost::stores::{ExtensionInfo, GalleryVersion, Operation, Stores};
 use exthost::scan::ScannedExtension;
 use futures::channel::oneshot;
@@ -194,7 +193,7 @@ impl Workbench {
     /// `extensionsWorkbenchService.installExtension` with `justification`: asks "Would you like to install ..." with the
     /// gallery extension's names before installing; Cancel ends in a `CancellationError`, which no one shows.
     pub(super) fn install_with_justification(&mut self, id: String, version: Option<String>, pre_release: bool, justification: Value, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let installed = self.extensions.iter().find(|extension| extension.id.eq_ignore_ascii_case(&id));
+        let installed = self.extensions_viewlet.installed.iter().chain(&self.extensions).find(|extension| extension.id.eq_ignore_ascii_case(&id));
         let store = match self.stores.install_store(&id, installed, None) {
             Ok(store) => store,
             Err(error) => {
@@ -243,7 +242,7 @@ impl Workbench {
 
     /// `install_from_gallery` with `donotVerifySignature` as `!verify`.
     fn install_from_gallery_verifying(&mut self, id: String, version: Option<String>, pre_release: bool, store: Option<String>, verify: bool, cx: &mut Context<Self>) -> Outcome {
-        let installed = self.extensions.iter().find(|extension| extension.id.eq_ignore_ascii_case(&id));
+        let installed = self.extensions_viewlet.installed.iter().chain(&self.extensions).find(|extension| extension.id.eq_ignore_ascii_case(&id));
         let builtin = installed.is_some_and(|extension| extension.description["isBuiltin"] == true);
         let operation = if installed.is_some() { Operation::Update } else { Operation::Install };
         let store = match self.stores.install_store(&id, installed.filter(|_| !builtin), store.as_deref()) {
@@ -270,15 +269,21 @@ impl Workbench {
                 anyhow::bail!(exthost::stores::vscode::InstallError::NotFound(id, None));
             }
             let extension = stores.installable_extension(&id, version.as_deref(), pre_release, store.as_deref())?;
-            let others = super::trusted_publishers::other_untrusted_publishers(&stores, &extension, &trusted);
-            Ok((extension, others))
+            // Resolve the complete signed selection before consent, including transitive publishers.
+            let (mut selection, others) = if extension.store_kind == exthost::stores::StoreKind::Static {
+                (stores.dependencies_and_packs(Some(&extension.store), &extension.id, &extension.dependencies, &extension.extension_pack, &installed_extensions, pre_release)?, Vec::new())
+            } else {
+                (Vec::new(), super::trusted_publishers::other_untrusted_publishers(&stores, &extension, &trusted))
+            };
+            selection.push(extension);
+            Ok((selection, others, installed_extensions))
         });
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             // `installFromGallery`: `checkForTrustedPublishers` runs before the download.
             let download = async {
-                let (extension, others) = lookup.await?;
-                let trust = workbench.update(cx, |workbench, cx| workbench.check_trusted_publishers(std::slice::from_ref(&extension), others, cx))??;
+                let (mut selection, others, installed_extensions) = lookup.await?;
+                let trust = workbench.update(cx, |workbench, cx| workbench.check_trusted_publishers(&selection, others, cx))??;
                 if let Some(trust) = trust
                     && !trust.await.unwrap_or(false)
                 {
@@ -289,7 +294,11 @@ impl Workbench {
                     .spawn(async move {
                         // `installExtensions`: the dependencies and pack members install before the extension.
                         let mut jobs = Vec::new();
-                        for other in stores.dependencies_and_packs(Some(&extension.store), &extension.id, &extension.dependencies, &extension.extension_pack, &installed_extensions, pre_release)? {
+                        let extension = selection.pop().expect("lookup always includes the requested extension");
+                        if extension.store_kind != exthost::stores::StoreKind::Static {
+                            selection = stores.dependencies_and_packs(Some(&extension.store), &extension.id, &extension.dependencies, &extension.extension_pack, &installed_extensions, pre_release)?;
+                        }
+                        for other in selection {
                             jobs.push(Job::InstallGallery(stores.download(&other, Operation::Install, &downloads, verify_signature)?, Box::new(other)));
                         }
                         let publisher = (extension.publisher_trust_key(), extension.publisher_display_name.clone());
@@ -300,6 +309,16 @@ impl Workbench {
             };
             let installed = match download.await {
                 Ok((jobs, publisher)) => workbench.update(cx, |workbench, cx| {
+                    for job in &jobs {
+                        if let Job::InstallGallery(_, extension) = job
+                            && extension.store_kind == exthost::stores::StoreKind::Static
+                            && !workbench.stores.get(&extension.store).is_some_and(|store| store.enabled && store.kind == extension.store_kind && store.publisher_authority() == extension.publisher_authority)
+                        {
+                            let error = "The registry changed while installing. Select the extension again.";
+                            workbench.notify_error(error.to_owned());
+                            return Outcome::Ready(Err(serialized_error(error)));
+                        }
+                    }
                     // `onProfileAwareDidInstallExtensions`: a gallery install trusts its publisher.
                     workbench.trust_publishers(&[publisher]);
                     workbench.run_extension_jobs(jobs, None, cx, |error| error)
@@ -386,22 +405,20 @@ impl Workbench {
 
     /// extensionsWorkbenchService.ts `downloadVSIX`: `any` picks the version first (`pickVersionToDownload`), more
     /// than one platform asks for one, then the VSIX goes into the picked folder with the progress in a notification.
-    pub(super) fn download_vsix(&mut self, id: String, version_kind: VersionKind, window: &mut Window, cx: &mut Context<Self>) {
-        let store = self.find_extension(&id).and_then(|extension| extension.store().map(str::to_owned));
+    pub(super) fn download_vsix(&mut self, id: String, store: Option<String>, version_kind: VersionKind, window: &mut Window, cx: &mut Context<Self>) {
         let stores = match store {
             Some(store) => self.stores.only(&store),
             None => self.stores.clone(),
         };
-        let galleries: Vec<Gallery> = stores.galleries().collect();
         cx.spawn_in(window, async move |workbench, cx| {
-            let gallery = match first_gallery_with(galleries, &id, cx.background_executor()).await {
+            let gallery = match first_vsix_store(stores, &id, cx.background_executor()).await {
                 Ok(gallery) => gallery,
                 Err(error) => return workbench.update(cx, |workbench, cx| notify_failure(workbench, format!("{error:#}"), cx)),
             };
             let mut version = None;
             if version_kind == VersionKind::Any {
                 let (all_gallery, all_id) = (gallery.clone(), id.clone());
-                let versions = match cx.background_executor().spawn(async move { all_gallery.get_all_versions(&all_id) }).await {
+                let versions = match cx.background_executor().spawn(async move { all_gallery.vsix_versions(&all_id) }).await {
                     Ok(versions) => versions,
                     Err(error) => return workbench.update(cx, |workbench, cx| notify_failure(workbench, format!("{error:#}"), cx)),
                 };
@@ -419,7 +436,7 @@ impl Workbench {
             let lookup = |target_platform| {
                 let (gallery, info) = (gallery.clone(), info.clone());
                 executor.spawn(async move {
-                    let found = gallery.get_extensions_for_platform(std::slice::from_ref(&info), compatible, target_platform)?;
+                    let found = gallery.vsix_for_platform(&info, compatible, target_platform)?;
                     found.into_iter().next().with_context(|| crate::nls::localize_args("vs/workbench/contrib/extensions/browser/extensionsWorkbenchService#extension not found", "Extension '{0}' not found.", &[&info.id]))
                 })
             };
@@ -467,7 +484,7 @@ impl Workbench {
                 cx.notify();
                 workbench.notify(progress)
             })?;
-            let downloaded = cx.background_executor().spawn(async move { gallery.download_to(&found, &location) }).await;
+            let downloaded = cx.background_executor().spawn(async move { gallery.save_vsix(&found, &location) }).await;
             workbench.update_in(cx, |workbench, window, cx| {
                 if let Some(key) = key {
                     workbench.close_notification(key, window, cx);
@@ -559,7 +576,11 @@ impl Workbench {
         if !part("fragment").is_empty() {
             url += &format!("#{}", part("fragment"));
         }
-        let source = PathBuf::from(part("path"));
+        let source = PathBuf::from(match part("path") {
+            path if cfg!(windows) && scheme == "file" && part("authority").is_empty()
+                && matches!(path.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) => crate::uri::fs_path("file", "", &path),
+            path => path,
+        });
         let download = cx.background_executor().spawn(async move {
             if scheme != "file" {
                 return exthost::request::download(&url, &target).map_err(|error| format!("{error:#}"));
@@ -700,17 +721,25 @@ impl Workbench {
     }
 
     /// The extension points the workbench reads, after `_doHandleExtensionPoints` with the running extensions.
-    pub(super) fn set_running_extensions(&mut self, running: Vec<ScannedExtension>, cx: &mut Context<Self>) {
+    pub(super) fn set_running_extensions(&mut self, mut running: Vec<ScannedExtension>, cx: &mut Context<Self>) {
+        exthost::zed_manifest::resolve_language_ids(&mut running, &[]);
         self.languages = crate::languages::Languages::new(&running);
+        if self.extensions.iter().chain(&running).any(|extension| extension.description.get(exthost::zed_manifest::MANIFEST_KEY).is_some()) {
+            self.refresh_tokenizations(cx);
+        }
         self.menus = crate::menus::workbench_menus();
         self.menus.extend(crate::menus::extension_menus(&running));
         self.command_icons = crate::menus::command_icons(&running);
         self.submenu_icons = crate::menus::submenu_icons(&running);
+        self.submenu_ids = crate::menus::submenu_ids(&running);
         self.set_default_keybindings(crate::keybindings::default_keybindings(&running));
         if let Some(file) = self.keybindings.user_file.clone() {
             self.set_user_keybindings(crate::keybindings::user_keybindings(&file));
         }
         self.set_command_palette_menu(crate::command_palette::menu(&running));
+        // The rebuild above drops the items `profiles_changed` adds on top of the core and extension
+        // contributions: the Profiles menus, each profile's palette item and the settings import item.
+        self.profiles_changed(cx);
         match crate::theme::color_themes(&running) {
             Ok(themes) => self.color_themes = themes,
             Err(error) => eprintln!("[extensions] reading color themes: {error:#}"),
@@ -719,6 +748,8 @@ impl Workbench {
         self.set_tree_views(&running, cx);
         crate::extension_point_messages::report(&running);
         self.host.set_running_extensions(&running);
+        self.set_running_rscode_extensions(&running);
+        self.set_running_zed_extensions(&running);
         self.extensions = running;
         // workbenchThemeService.ts: a theme registry change restores the themes the settings name, which an install may have brought.
         let previous_theme = self.theme.settings_id.clone();
@@ -781,14 +812,17 @@ fn version_pick(versions: &[GalleryVersion], current: Option<&str>, placeholder:
     input
 }
 
-/// The VSIX downloads of `id` come from its own store, else from the first vscode store that has it; with one store,
-/// that store.
-async fn first_gallery_with(mut galleries: Vec<Gallery>, id: &str, executor: &gpui::BackgroundExecutor) -> anyhow::Result<Gallery> {
-    if galleries.len() <= 1 {
-        return galleries.pop().with_context(|| crate::nls::localize_args("vs/workbench/contrib/extensions/browser/extensionsWorkbenchService#extension not found", "Extension '{0}' not found.", &[id]));
-    }
+/// Keep the same source through the version and platform pickers.
+async fn first_vsix_store(stores: Stores, id: &str, executor: &gpui::BackgroundExecutor) -> anyhow::Result<Stores> {
     let info = ExtensionInfo { id: id.into(), ..ExtensionInfo::default() };
-    let found = executor.spawn(async move { galleries.into_iter().find(|gallery| gallery.get_extensions(std::slice::from_ref(&info), false).is_ok_and(|found| !found.is_empty())) }).await;
+    let found = executor.spawn(async move {
+        let mut sources = stores.enabled().filter(|store| store.kind != exthost::stores::StoreKind::Zed).map(|store| stores.only(&store.id)).peekable();
+        let first = sources.next()?;
+        if sources.peek().is_none() {
+            return Some(first);
+        }
+        std::iter::once(first).chain(sources).find(|source| source.get_extensions(std::slice::from_ref(&info), false).is_ok_and(|found| !found.is_empty()))
+    }).await;
     found.with_context(|| crate::nls::localize_args("vs/workbench/contrib/extensions/browser/extensionsWorkbenchService#extension not found", "Extension '{0}' not found.", &[id]))
 }
 

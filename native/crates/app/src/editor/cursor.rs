@@ -132,21 +132,21 @@ pub fn right(lines: &[String], position: Position) -> Position {
 /// (`leftover`, negative after a jump to the end of the last line), and moves to the document's
 /// edge when there is no line to go to. Lines in `hidden` are folded away and skipped.
 pub fn vertical(lines: &[String], hidden: &[Range<usize>], position: Position, leftover: isize, down: bool, tab_size: usize) -> (Position, isize) {
-    vertical_over_injections(lines, &[], hidden, position, 0, leftover, down, tab_size)
+    let target = folding::shown_neighbour(lines.len(), hidden, position.line, down);
+    vertical_over_injections(lines, &[], hidden, position, 0, leftover, down, target, tab_size)
 }
 
-/// `vertical` where the visible columns count the `injected` chars of the view line (`position` is `past` of the
-/// ones at its column); a column touching injections goes after them down, before them up (`RightOfInjectedText`,
-/// `LeftOfInjectedText`).
-pub fn vertical_over_injections(lines: &[String], injected: &[InjectedText], hidden: &[Range<usize>], position: Position, past: usize, leftover: isize, down: bool, tab_size: usize) -> (Position, isize) {
+/// `vertical` to the shown `target` line or the document edge, where the visible columns count the `injected` chars of the view line
+/// (`position` is `past` of the ones at its column); a column touching injections goes after them down, before them
+/// up (`RightOfInjectedText`, `LeftOfInjectedText`).
+pub fn vertical_over_injections(lines: &[String], injected: &[InjectedText], hidden: &[Range<usize>], position: Position, past: usize, leftover: isize, down: bool, target: Option<usize>, tab_size: usize) -> (Position, isize) {
     let from = ViewLine::new(lines, injected, position.line);
     let visible = from.visible(from.view_column(position.column, past), tab_size) + leftover;
-    let last_line = folding::last_shown_line(lines.len(), hidden);
-    let last = Position::new(last_line, line_len(lines, last_line));
-    let was_at_edge = if down { position == last } else { position == Position::default() };
     // (position, its visible column before the normalization, how many view columns the normalization moved it back)
-    let (moved, moved_visible, normalized_back) = match folding::shown_neighbour(lines.len(), hidden, position.line, down) {
+    let (moved, moved_visible, normalized_back) = match target {
         None if down => {
+            let last_line = folding::last_shown_line(lines.len(), hidden);
+            let last = Position::new(last_line, line_len(lines, last_line));
             let to = ViewLine::new(lines, injected, last_line);
             (last, to.visible(to.view_column(last.column, usize::MAX), tab_size), 0)
         }
@@ -158,7 +158,7 @@ pub fn vertical_over_injections(lines: &[String], injected: &[InjectedText], hid
             (Position::new(line, column), to.visible(view_column, tab_size), view_column as isize - normalized as isize)
         }
     };
-    let leftover = if was_at_edge { 0 } else { visible - moved_visible };
+    let leftover = if moved == position { 0 } else { visible - moved_visible };
     (moved, leftover + normalized_back)
 }
 
@@ -228,8 +228,8 @@ pub fn translate(lines: &[String], hidden: &[Range<usize>], position: Position, 
 /// `CursorColumns.visibleColumnFromColumn`: over graphemes, a tab to the next tab stop, a full-width char or emoji
 /// two columns.
 pub fn visible_column_from_column(line: &str, column: usize, tab_size: usize) -> usize {
-    let text: String = line.chars().take(column).collect();
-    grapheme_columns(&text).into_iter().fold(0, |visible, (_, c)| next_visible_column(c, visible, tab_size))
+    let end = line.char_indices().nth(column).map_or(line.len(), |(byte, _)| byte);
+    grapheme_columns(&line[..end]).fold(0, |visible, (_, c)| next_visible_column(c, visible, tab_size))
 }
 
 /// `CursorColumns.columnFromVisibleColumn`: the grapheme edge nearest `visible`, the earlier one on a tie.
@@ -245,13 +245,17 @@ pub fn column_from_visible(line: &str, visible: usize, tab_size: usize) -> usize
         }
         (before_visible, before_column) = (after_visible, after_column);
     }
-    line.chars().count()
+    before_column
 }
 
 /// The graphemes of `line` as (char column after it, its first code point).
-fn grapheme_columns(line: &str) -> Vec<(usize, char)> {
-    let breaks: Vec<usize> = icu_segmenter::GraphemeClusterSegmenter::new().segment_str(line).collect();
-    breaks.windows(2).map(|pair| (line[..pair[1]].chars().count(), line[pair[0]..].chars().next().expect("a grapheme has a char"))).collect()
+fn grapheme_columns(line: &str) -> impl Iterator<Item = (usize, char)> {
+    icu_segmenter::GraphemeClusterSegmenter::new().segment_str(line).skip(1).scan((0, 0), move |(start, column), end| {
+        let mut chars = line[*start..end].chars();
+        let first = chars.next().expect("a grapheme has a char");
+        (*start, *column) = (end, *column + 1 + chars.count());
+        Some((*column, first))
+    })
 }
 
 /// `CursorColumns._nextVisibleColumn`.

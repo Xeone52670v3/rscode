@@ -38,6 +38,8 @@ pub struct ScmGraph {
     /// Bumped on every reload, so answers to an older one are dropped.
     generation: u64,
     loading: bool,
+    /// Set once a page returns no items so `scm.graph.pageOnScroll` does not keep requesting past the end.
+    exhausted: bool,
     pub(super) refs: CurrentRefs,
     history_items: Vec<HistoryItem>,
     pub(super) merge_base: Option<String>,
@@ -258,7 +260,12 @@ impl Workbench {
         let show_outgoing = self.setting("scm.graph.showOutgoingChanges") != json!(false);
         let graph = &mut self.scm_graph;
         graph.loading = false;
-        graph.history_items.extend(page.as_array().into_iter().flatten().filter_map(HistoryItem::from_dto));
+        let added: Vec<HistoryItem> = page.as_array().into_iter().flatten().filter_map(HistoryItem::from_dto).collect();
+        if added.is_empty() {
+            graph.exhausted = true;
+            return;
+        }
+        graph.history_items.extend(added);
         if merge_base.is_some() {
             graph.merge_base = merge_base;
         }
@@ -319,25 +326,52 @@ impl Workbench {
         }
     }
 
-    /// The Graph pane: the history items with their expanded changes and "Load More".
+    /// The Graph pane: the history items with their expanded changes and "Load More", virtualizing offscreen rows so
+    /// scrolling through auto-loaded pages stays O(viewport).
     pub(super) fn scm_graph_pane(&self, provider: &Provider, window: &Window, cx: &mut Context<Self>) -> ViewPane {
         let graph = &self.scm_graph;
         let handle = provider.handle;
+        let scroll_top = -f32::from(graph.scroll.offset().y);
+        let view = scroll_top - 110.0..scroll_top + f32::from(window.viewport_size().height);
+        let space = |height: f32| div().h(px(height)).flex_none().into_any_element();
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut top = 0.;
+        let mut out_of_view = 0.;
+        let mut has_items = false;
         for (index, view_model) in graph.view_models.iter().enumerate() {
+            has_items = true;
             let changes = graph.changes.get(&view_model.history_item.id);
-            rows.push(self.scm_history_item_row(handle, index, view_model, changes.is_some(), cx).into_any_element());
+            if top + ROW_HEIGHT > view.start && top < view.end {
+                if out_of_view > 0. {
+                    rows.push(space(std::mem::take(&mut out_of_view)));
+                }
+                rows.push(self.scm_history_item_row(handle, index, view_model, changes.is_some(), cx).into_any_element());
+            } else {
+                out_of_view += ROW_HEIGHT;
+            }
+            top += ROW_HEIGHT;
             for (change_index, change) in changes.into_iter().flatten().flatten().enumerate() {
-                rows.push(self.scm_history_change_row(provider, view_model, change_index, change, cx).into_any_element());
+                if top + ROW_HEIGHT > view.start && top < view.end {
+                    if out_of_view > 0. {
+                        rows.push(space(std::mem::take(&mut out_of_view)));
+                    }
+                    rows.push(self.scm_history_change_row(provider, view_model, change_index, change, cx).into_any_element());
+                } else {
+                    out_of_view += ROW_HEIGHT;
+                }
+                top += ROW_HEIGHT;
             }
         }
-        if let Some(last) = graph.view_models.last().filter(|_| has_more(&graph.view_models)) {
+        if out_of_view > 0. {
+            rows.push(space(out_of_view));
+        }
+        if let Some(last) = graph.view_models.last().filter(|_| !graph.exhausted && has_more(&graph.view_models)) {
             rows.push(self.scm_graph_load_more_row(handle, last, cx).into_any_element());
         }
-        if rows.is_empty() && !graph.loading {
+        if !has_items && !graph.loading {
             rows.extend(self.view_welcome(SCM_HISTORY_VIEW, window, cx).map(IntoElement::into_any_element));
         }
-        let body = self.scrollable("scm-graph-list", Some(&graph.scroll), div().id("scm-graph-list").children(rows), cx).flex_1().into_any_element();
+        let body = self.scrollable("scm-graph-list", Some(&graph.scroll), div().id("scm-graph-list").debug_selector(|| "scm-graph-list".into()).children(rows), cx).flex_1().into_any_element();
         // scmHistoryViewPane.ts `ViewPaneShowActions.WhenExpanded`: the actions show while the pane is expanded.
         ViewPane { id: SCM_HISTORY_VIEW, title: "Graph".into(), description: None, actions: Some(self.scm_graph_title_actions(provider, window, cx).into_any_element()), draws_more: true, show_actions: true, body }
     }
@@ -446,19 +480,46 @@ impl Workbench {
             .child(div().flex_1().min_w_0().ml(px(6.)).overflow_hidden().whitespace_nowrap().text_size(px(12.)).opacity(0.7).child(folder))
     }
 
-    /// `HistoryItemLoadMoreRenderer` with `scm.graph.pageOnScroll` off: the last item's columns and "Load More...".
+    /// `HistoryItemLoadMoreRenderer`: with `scm.graph.pageOnScroll` on (the default), paints the shimmer placeholder
+    /// and loads the next page as soon as the row enters the viewport; with it off, shows "Load More..." and loads on click.
     fn scm_graph_load_more_row(&self, handle: u64, last: &HistoryItemViewModel, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let foreground = self.foreground_or("sideBar.foreground");
+        let page_on_scroll = self.setting("scm.graph.pageOnScroll") != json!(false);
         let columns = &last.output_swimlanes;
         let placeholder = graph_canvas(self.resolve_paths(&placeholder_paths(columns, None)), None, SWIMLANE_WIDTH * (columns.len() + 1) as f32);
+        let row = div().id("scm-graph-load-more").debug_selector(|| "scm-graph-load-more".into()).relative().h(px(ROW_HEIGHT)).flex().items_center().child(placeholder);
+        if page_on_scroll {
+            let entity = cx.entity().downgrade();
+            let scrolled_to_end = canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    if window.content_mask().bounds.intersects(&bounds) {
+                        let entity = entity.clone();
+                        cx.defer(move |cx| {
+                            let _ = entity.update(cx, |workbench, cx| {
+                                if !workbench.scm_graph.loading
+                                    && !workbench.scm_graph.exhausted
+                                    && workbench.scm_graph.loaded_for.as_ref().map(|(loaded, _)| *loaded) == Some(handle)
+                                    && has_more(&workbench.scm_graph.view_models)
+                                {
+                                    workbench.load_scm_graph_page(handle, cx);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                },
+            )
+            .absolute()
+            .size_full();
+            // scm.css `.history-item-placeholder.shimmer .monaco-icon-label-container`: 18px bar in the default badge background at 0.5 opacity.
+            return row
+                .child(div().flex_1().py(px(2.)).pr(px(12.)).child(div().h(px(18.)).rounded(px(2.)).bg(self.color("scmGraph.historyItemHoverDefaultLabelBackground")).opacity(0.5)))
+                .when(!self.scm_graph.loading && !self.scm_graph.exhausted, |row| row.child(scrolled_to_end));
+        }
+        let foreground = self.color("textLink.foreground");
         let icon = if self.scm_graph.loading { "$(loading~spin)" } else { "$(fold-down)" };
         let label = crate::nls::localize_args("vs/workbench/contrib/scm/browser/scmHistoryViewPane#loadMore", "{0} Load More...", &[icon]);
-        div()
-            .id("scm-graph-load-more")
-            .h(px(ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .cursor_pointer()
+        row.cursor_pointer()
             .hover(|row| row.bg(self.color("list.hoverBackground")))
             .on_click(cx.listener(move |workbench, _: &ClickEvent, _, cx| {
                 if !workbench.scm_graph.loading {
@@ -466,8 +527,7 @@ impl Workbench {
                     cx.notify();
                 }
             }))
-            .child(placeholder)
-            .child(self.button_label(&label, foreground))
+            .child(div().flex_1().flex().items_center().justify_center().text_color(foreground).child(self.button_label(&label, foreground)))
     }
 
     fn resolve_paths(&self, paths: &[GraphPath]) -> Vec<(Rgba, f32, Vec<Segment>)> {

@@ -67,9 +67,16 @@ fn early_user_data_dir_matches_the_cli_parser() {
         (&["--user-data-dir=first", "--user-data-dir", "second"], Some("second")),
         (&["--", "--user-data-dir", "not an option"], None),
         (&["--user-data-dir", "--version"], None),
+        (&["--list-extensions", "--user-data-dir=first", "--user-data-dir="], None),
     ];
     for &(args, expected) in cases {
-        assert_eq!(user_data_dir(&strings(args)).as_deref(), expected, "{args:?}");
+        let args = strings(args);
+        assert_eq!(user_data_dir(&args).as_deref(), expected, "{args:?}");
+        assert_eq!(parse_and_validate(&args).unwrap().0.non_empty_string("user-data-dir"), expected, "{args:?}");
+    }
+    for id in ["extensions-dir", "shared-data-dir"] {
+        let args = [format!("--{id}=first"), format!("--{id}=")];
+        assert_eq!(parse_and_validate(&args).unwrap().0.non_empty_string(id), None, "{args:?}");
     }
 }
 

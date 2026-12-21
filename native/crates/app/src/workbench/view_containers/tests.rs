@@ -767,3 +767,26 @@ fn a_contributed_container_icon_loads_its_font_and_is_removed_on_reload(cx: &mut
     cx.run_until_parked();
     workbench.read_with(cx, |workbench, _| assert!(workbench.icon_glyph(&["sample-logo"], 24.).is_none()));
 }
+
+#[gpui::test]
+fn a_moved_contributed_container_in_side_bar_is_laid_out(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/contributed-panes");
+    let extension = scan_extension(&fixture, false).unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.set_tree_views(std::slice::from_ref(&extension), cx);
+        workbench
+    });
+    let moved_id = "workbench.view.extension.portPanel";
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.move_view_container(moved_id, Part::SideBar, window, cx);
+        workbench.layout_view_panes(700., cx);
+        let container = PaneContainer::Contributed(moved_id);
+        assert!(workbench.panes_laid_out(container));
+        assert!(workbench.panes(container).view.is_some());
+        assert!(!workbench.pane_hovered(container, "x", window));
+    });
+}

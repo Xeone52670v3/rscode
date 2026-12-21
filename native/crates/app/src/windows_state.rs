@@ -199,9 +199,9 @@ pub fn to_restore(setting: &str, last_active: Option<WindowState>, opened: Vec<W
     restore
 }
 
-/// `serializeWindowState` of an open window.
+/// `serializeWindowState` of an open window; simple full screen is the full screen mode over the bounds it restores.
 pub fn ui_state(window: &Window, cx: &App) -> UiState {
-    let (mode, bounds) = match window.window_bounds() {
+    let (mode, bounds) = match crate::full_screen::window_bounds(window) {
         WindowBounds::Fullscreen(bounds) => (FULLSCREEN, bounds),
         WindowBounds::Maximized(bounds) => (MAXIMIZED, bounds),
         WindowBounds::Windowed(bounds) => (if window.is_maximized() { MAXIMIZED } else { NORMAL }, bounds),

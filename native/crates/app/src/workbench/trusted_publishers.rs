@@ -137,7 +137,9 @@ impl Workbench {
         let dialog = CustomDialog {
             icon: "warning",
             message: title(&publishers),
-            detail: None,
+            detail: extensions.iter().find(|extension| extension.store_kind == exthost::stores::StoreKind::Static).map(|extension| {
+                format!("Registry '{}' signed the catalog. Review the publishers separately.", extension.store)
+            }),
             details: details(&untrusted, &others, &publishers),
             inputs: Vec::new(),
             checkbox: None,

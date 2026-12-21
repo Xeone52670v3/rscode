@@ -592,3 +592,25 @@ fn toggling_the_activity_bar_restores_its_location(cx: &mut TestAppContext) {
     assert_eq!(locations, ["top", "hidden", "top"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// layout.ts `isSecondarySideBarVisible` behind `SecondarySideBarVisibleContext` (browser/contextkeys.ts): View >
+/// Appearance > Secondary Side Bar is checked while the auxiliary bar shows, as its `toggled` reads that key.
+#[gpui::test]
+fn the_appearance_menu_checks_secondary_side_bar_while_the_auxiliary_bar_shows(cx: &mut TestAppContext) {
+    let stores = stores();
+    let (workbench, window_cx) = open(None, &stores, cx);
+    let checked = |cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, _| {
+            let context = workbench.key_context(window);
+            let actions = crate::menus::menu_actions(&workbench.menus, crate::menus::MenuId::MenubarAppearanceMenu, &context);
+            actions.into_iter().find_map(|action| match action {
+                crate::menus::MenuAction::Command { id, checked, .. } if id == "workbench.action.toggleAuxiliaryBar" => Some(checked),
+                _ => None,
+            })
+        })
+    };
+    assert_eq!(checked(window_cx), Some(false));
+    window_cx.simulate_keystrokes(&crate::keybindings::primary_keys("alt-secondary-b"));
+    assert!(workbench.read_with(window_cx, |workbench, _| workbench.is_part_visible(Part::AuxiliaryBar)));
+    assert_eq!(checked(window_cx), Some(true));
+}

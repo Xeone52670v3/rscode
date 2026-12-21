@@ -54,6 +54,20 @@ fn character_bounds_follow_the_text(cx: &mut TestAppContext) {
     assert!(both.origin == first.origin && close(both.size.width, first.size.width * 2.));
 }
 
+/// AppKit commits the composition, then calls `doCommandBySelector:` for the key that ended it; the key goes on, as in
+/// VS Code 1.151.0 on macOS: Korean 2-Set (Gureum), Telex and the U.S. dead keys give `한⏎` in the editor, and the
+/// Return of the Find widget goes to the next match.
+#[gpui::test]
+fn a_key_ending_a_composition_reaches_the_workbench(cx: &mut TestAppContext) {
+    let (workbench, cx, _, _) = open(cx, "input-ending", "");
+    let mut handler = gpui::ElementInputHandler::new(Bounds::default(), workbench.clone());
+    for key in ["enter", "shift-enter", "escape", "backspace", "left"] {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        let dispatched = cx.update(|window, cx| gpui::InputHandler::dispatches_key_ending_composition(&mut handler, &keystroke, window, cx));
+        assert!(dispatched, "{key}");
+    }
+}
+
 #[test]
 fn utf16_offsets_cross_lines() {
     let lines = ["a\u{1F600}".to_owned(), "bc".to_owned()];

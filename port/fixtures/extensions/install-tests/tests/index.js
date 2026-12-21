@@ -28,7 +28,7 @@ const checks = {
 		assert.strictEqual(vscode.extensions.getExtension('port.vsix-cjs'), undefined);
 	},
 	async 'the CLI installs into the running window and uninstalls from it'() {
-		const cli = (...args) => execFileSync(process.env.PORT_CLI, ['--user-data-dir', process.env.PORT_USER_DATA, ...args]);
+		const cli = (...args) => execFileSync(process.env.PORT_CLI, ['app/out/cli.js', '--user-data-dir', process.env.PORT_USER_DATA, ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
 		cli('--install-extension', vsix('vsix-cjs.vsix').fsPath);
 		await until(() => vscode.extensions.getExtension('port.vsix-cjs'));
 		assert.ok(vscode.extensions.getExtension('port.vsix-cjs'));

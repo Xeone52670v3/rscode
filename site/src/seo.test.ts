@@ -28,9 +28,11 @@ test("the sitemap lists each canonical page once and includes its images", () =>
         expect(entry).toContain(`<image:loc>${image}</image:loc>`);
       }
     } else {
-      expect(page.breadcrumb.itemListElement.map((item: { item: string }) => item.item)).toEqual(
-        urls,
-      );
+      expect(page.mainEntity).toBeUndefined();
+      expect(page.breadcrumb.itemListElement.map((item: { item: string }) => item.item)).toEqual([
+        origin + "/",
+        url,
+      ]);
       expect(entry).toContain(`<image:loc>${page.image}</image:loc>`);
     }
   }

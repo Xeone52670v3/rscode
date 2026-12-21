@@ -12,6 +12,14 @@ use super::definitions::{TaskDefinition, create_task_identifier};
 pub const CUSTOMIZED_TASK_TYPE: &str = "$customized";
 /// tasks.ts `USER_TASKS_GROUP_KEY`: the folder id of the profile's tasks.json tasks.
 pub const USER_TASKS_GROUP_KEY: &str = "settings";
+/// `context.platform`'s section of a task: `windows`, `osx` or `linux`.
+const PLATFORM_SECTION: &str = if cfg!(windows) {
+    "windows"
+} else if cfg!(target_os = "macos") {
+    "osx"
+} else {
+    "linux"
+};
 
 /// One task the system knows: a tasks.json entry or one an extension provided.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -169,13 +177,14 @@ pub fn parse_tasks_json(config: &Value, folder: &Path, folder_uri: &Value, defin
         let task_type = external["type"].as_str();
         let custom = matches!(task_type, None | Some("shell" | "process"));
         let source = json!({ "label": "Workspace", "extensionId": "$core", "scope": folder_uri });
-        let common = common_properties(external, &globals);
+        let common = common_properties(external, &globals, custom);
         if custom {
+            let command = with_platform_command(external);
             let Some(label) = external["label"].as_str().or(external["taskName"].as_str()) else {
                 errors.push(crate::nls::localize_args("vs/workbench/contrib/tasks/common/taskConfiguration#ConfigurationParser.noTaskName", "Error: a task must provide a label property. The task will be ignored.\n{0}\n", &[&pretty(external)]));
                 continue;
             };
-            let Some(execution) = command_execution(external, task_type.unwrap_or("process")) else {
+            let Some(execution) = command_execution(&command, command["type"].as_str().unwrap_or("process")) else {
                 if external["dependsOn"].is_null() {
                     errors.push(crate::nls::localize_args("vs/workbench/contrib/tasks/common/taskConfiguration#taskConfiguration.noCommand", "Error: the task '{0}' doesn't define a command. The task will be ignored. Its definition is:\n{1}", &[label, &pretty(external)]));
                     continue;
@@ -231,15 +240,68 @@ fn custom_task(label: &str, id: String, source: Value, folder: &Path, common: Ta
     }
 }
 
+/// `CommandConfiguration.from` of a 2.0.0 custom task: `assignProperties` of the running platform's section, whose
+/// command, `shell` or `process` type and args replace the task's and whose options merge into them (`cwd`
+/// replaced, `env` by variable, `shell` by property). Its `presentation` and `problemMatcher` are
+/// `common_properties`'.
+fn with_platform_command(external: &Value) -> Value {
+    let Some(platform) = external.get(PLATFORM_SECTION).and_then(Value::as_object) else {
+        return external.clone();
+    };
+    let mut merged = external.clone();
+    if let Some(command) = platform.get("command").filter(|command| !command.is_null()) {
+        merged["command"] = command.clone();
+    }
+    if let Some(kind) = platform.get("type").filter(|kind| matches!(kind.as_str(), Some("shell" | "process"))) {
+        merged["type"] = kind.clone();
+    }
+    if let Some(args) = platform.get("args").filter(|args| args.is_array()) {
+        merged["args"] = args.clone();
+    }
+    if let Some(options) = platform.get("options").and_then(Value::as_object) {
+        let mut target = merged["options"].as_object().cloned().unwrap_or_default();
+        if let Some(cwd) = options.get("cwd").filter(|cwd| cwd.is_string()) {
+            target.insert("cwd".to_owned(), cwd.clone());
+        }
+        if let Some(Value::Object(env)) = options.get("env") {
+            let mut variables = target.get("env").and_then(Value::as_object).cloned().unwrap_or_default();
+            variables.extend(env.clone());
+            target.insert("env".to_owned(), Value::Object(variables));
+        }
+        // `ShellConfiguration.is`: an executable or string args, else the platform names no shell.
+        let shell = options.get("shell").filter(|shell| shell["executable"].is_string() || shell["args"].as_array().is_some_and(|args| args.iter().all(Value::is_string)));
+        if let Some(shell) = shell.and_then(Value::as_object) {
+            let mut properties = target.get("shell").and_then(Value::as_object).cloned().unwrap_or_default();
+            for key in ["executable", "args", "quoting"] {
+                if let Some(value) = shell.get(key).filter(|value| !value.is_null()) {
+                    properties.insert(key.to_owned(), value.clone());
+                }
+            }
+            target.insert("shell".to_owned(), Value::Object(properties));
+        }
+        merged["options"] = Value::Object(target);
+    }
+    merged
+}
+
 /// The configuration properties every kind of entry has (`ConfigurationProperties.from`), with the globals
-/// filled in where the task leaves them (`fillGlobals`).
-fn common_properties(external: &Value, globals: &Map<String, Value>) -> Task {
+/// filled in where the task leaves them (`fillGlobals`). A custom task's presentation takes its platform
+/// section's over its own (`CommandConfiguration.from`); every task's problem matcher is its platform section's
+/// when that names one (`ProblemMatcherConverter.fromWithOsConfig`).
+fn common_properties(external: &Value, globals: &Map<String, Value>, custom: bool) -> Task {
     let group = match &external["group"] {
         Value::String(kind) => Some(json!({ "_id": kind, "isDefault": false })),
         Value::Object(group) => group.get("kind").and_then(Value::as_str).map(|kind| json!({ "_id": kind, "isDefault": group.get("isDefault").filter(|value| value.is_string() || value.is_boolean()).cloned().unwrap_or(json!(false)) })),
         _ => None,
     };
-    let matchers = if external.get("problemMatcher").is_some() { &external["problemMatcher"] } else { globals.get("problemMatcher").unwrap_or(&Value::Null) };
+    let platform = external.get(PLATFORM_SECTION);
+    let platform_matchers = platform.and_then(|platform| platform.get("problemMatcher")).filter(|matchers| !matchers.is_null() && *matchers != "");
+    let matchers = match platform_matchers {
+        Some(matchers) => matchers,
+        None if external.get("problemMatcher").is_some() => &external["problemMatcher"],
+        None => globals.get("problemMatcher").unwrap_or(&Value::Null),
+    };
+    let platform_presentation = platform.filter(|_| custom).and_then(|platform| platform.get("presentation"));
     let problem_matchers = match matchers {
         Value::Array(matchers) => matchers.clone(),
         Value::Null => Vec::new(),
@@ -262,7 +324,7 @@ fn common_properties(external: &Value, globals: &Map<String, Value>) -> Task {
         detail: external["detail"].as_str().map(str::to_owned),
         hide: external["hide"] == true,
         icon: external["icon"].clone(),
-        presentation: presentation_options(&external["presentation"], globals.get("presentation")),
+        presentation: presentation_options(&[platform_presentation, external.get("presentation"), globals.get("presentation")]),
         has_defined_matchers: !matchers.is_null(),
         problem_matchers,
         depends_on,
@@ -294,11 +356,12 @@ fn command_execution(external: &Value, task_type: &str) -> Option<Value> {
     })
 }
 
-/// `PresentationOptions.from` of the task's `presentation`, then `fillProperties` from the top-level one: the
-/// enums as `RevealKind`, `RevealProblemKind` and `PanelKind` number them, as the extension host's DTO has them.
-fn presentation_options(task: &Value, globals: Option<&Value>) -> Value {
+/// `PresentationOptions.from` of each layer, the first that sets a property winning: the platform section's,
+/// the task's, then the top-level one (`assignProperties`, then `fillProperties`). The enums as `RevealKind`,
+/// `RevealProblemKind` and `PanelKind` number them, as the extension host's DTO has them.
+fn presentation_options(layers: &[Option<&Value>]) -> Value {
     let mut options = Map::new();
-    for presentation in [Some(task), globals].into_iter().flatten().filter_map(Value::as_object) {
+    for presentation in layers.iter().flatten().filter_map(|layer| layer.as_object()) {
         for (key, value) in presentation {
             let kind = value.as_str().map(str::to_lowercase);
             let value = match (key.as_str(), kind.as_deref()) {
@@ -387,7 +450,59 @@ mod tests {
     fn presentation_takes_the_enums_as_numbers_and_the_globals_for_what_the_task_leaves_out() {
         let task = json!({ "reveal": "Silent", "panel": "dedicated", "clear": true, "focus": "yes" });
         let globals = json!({ "reveal": "never", "revealProblems": "onProblem", "showReuseMessage": false, "group": "g" });
-        assert_eq!(presentation_options(&task, Some(&globals)), json!({ "reveal": 2, "panel": 2, "clear": true, "revealProblems": 2, "showReuseMessage": false, "group": "g" }));
-        assert_eq!(presentation_options(&Value::Null, None), Value::Null);
+        assert_eq!(presentation_options(&[None, Some(&task), Some(&globals)]), json!({ "reveal": 2, "panel": 2, "clear": true, "revealProblems": 2, "showReuseMessage": false, "group": "g" }));
+        assert_eq!(presentation_options(&[None, Some(&Value::Null), None]), Value::Null);
+    }
+
+    fn parse(config: &Value) -> (Vec<Task>, Vec<String>) {
+        let contributes = json!({ "taskDefinitions": [{ "type": "npm", "required": ["script"], "properties": { "script": { "type": "string" } } }] });
+        let definitions = definitions(&[("vscode.npm", &contributes)]);
+        parse_tasks_json(config, Path::new("/w"), &json!({ "scheme": "file", "path": "/w" }), &definitions, &mut |label| label.to_owned())
+    }
+
+    /// A platform section that is not the running platform's.
+    const OTHER_SECTION: &str = if cfg!(windows) { "linux" } else { "windows" };
+
+    #[test]
+    fn a_custom_task_takes_the_running_platforms_section() {
+        let mut build = json!({
+            "label": "build", "type": "shell", "command": "./build.sh", "args": ["-v"],
+            "options": { "cwd": "/w/src", "env": { "A": "1", "B": "1" }, "shell": { "executable": "bash", "args": ["-c"] } },
+            "presentation": { "reveal": "always", "echo": false },
+            "problemMatcher": "$gcc"
+        });
+        build[PLATFORM_SECTION] = json!({
+            "command": "build.cmd", "args": ["--fast"],
+            "options": { "env": { "B": "2" }, "shell": { "executable": "pwsh" } },
+            "presentation": { "reveal": "never", "echo": "yes" },
+            "problemMatcher": "$tsc"
+        });
+        build[OTHER_SECTION] = json!({ "command": "wrong", "problemMatcher": "$wrong" });
+        let mut run = json!({ "label": "run", "type": "shell", "command": "./run.sh" });
+        run[PLATFORM_SECTION] = json!({ "type": "process", "command": "run.exe" });
+        let mut test = json!({ "label": "test", "type": "shell", "command": "make test" });
+        test[OTHER_SECTION] = json!({ "command": "wrong" });
+        let mut only_elsewhere = json!({ "label": "only elsewhere", "type": "shell" });
+        only_elsewhere[OTHER_SECTION] = json!({ "command": "wrong" });
+        let (tasks, errors) = parse(&json!({ "version": "2.0.0", "tasks": [build, run, test, only_elsewhere] }));
+
+        let options = json!({ "cwd": "/w/src", "env": { "A": "1", "B": "2" }, "executable": "pwsh", "shellArgs": ["-c"] });
+        assert_eq!(tasks[0].execution, Some(json!({ "command": "build.cmd", "args": ["--fast"], "options": options })));
+        assert_eq!(tasks[0].presentation, json!({ "reveal": 3, "echo": false }));
+        assert_eq!(tasks[0].problem_matchers, [json!("$tsc")]);
+        assert_eq!(tasks[1].execution, Some(json!({ "process": "run.exe", "args": [], "options": null })));
+        assert_eq!(tasks[2].execution, Some(json!({ "commandLine": "make test", "options": null })));
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Error: the task 'only elsewhere' doesn't define a command."), "{errors:?}");
+    }
+
+    #[test]
+    fn a_configured_task_takes_only_the_problem_matcher_of_its_platform_section() {
+        let mut npm = json!({ "type": "npm", "script": "build", "presentation": { "reveal": "silent" }, "problemMatcher": "$gcc" });
+        npm[PLATFORM_SECTION] = json!({ "presentation": { "reveal": "never" }, "problemMatcher": ["$tsc"] });
+        let (tasks, _) = parse(&json!({ "version": "2.0.0", "tasks": [npm] }));
+        assert_eq!(tasks[0].problem_matchers, [json!("$tsc")]);
+        assert_eq!(tasks[0].presentation, json!({ "reveal": 2 }));
     }
 }

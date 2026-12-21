@@ -285,14 +285,21 @@ impl Workbench {
         self.webview_panels.panels.iter().any(|panel| panel.shows(editor))
     }
 
-    /// The body of a webview editor: an empty box the native view is placed over once laid out.
-    pub(super) fn webview_editor_body(&self, editor: &OpenEditor) -> Div {
+    /// The body of a webview editor: an empty box the native view is placed over once laid out. `shown` is the
+    /// shown editor's scheme, path and model id, taken before the call so the editor's borrow ends there.
+    pub(super) fn webview_editor_body(&mut self, shown: &(String, PathBuf, u32), window: &mut Window, cx: &mut Context<Self>) -> Div {
         // webviewEditor.ts `claimWebview` for its own group only: a panel the modal part shows too is the modal's.
         let modal = self.modal_active_editor().filter(|_| self.editors.id != crate::editor::MODAL_GROUP);
-        if modal.is_some_and(|modal| self.webview_panels.panels.iter().any(|panel| panel.shows(editor) && panel.shows(modal))) {
+        if modal.is_some_and(|modal| self.webview_panels.panels.iter().any(|panel| panel.covers(shown) && panel.shows(modal))) {
             return div().flex_1().min_h_0();
         }
-        self.webview_body(|panel| panel.shows(editor), self.color("editor.background"))
+        // webviewEditor.ts `claimWebview` for the group that shows the panel: its editor may have moved to another
+        // window (an auxiliary one's) since the webview was made, and a macOS element only draws in its own window.
+        let claim = self.webview_panels.panels.iter_mut().find(|panel| panel.covers(shown));
+        if claim.and_then(|panel| panel.webview.as_mut()).is_some_and(|webview| !webview.reattach(window, cx)) {
+            return div().flex_1().min_h_0();
+        }
+        self.webview_body(|panel| panel.covers(shown), self.color("editor.background"))
     }
 
     /// The box the webview of the first matching panel shows in: its element where GPUI draws the view as one, else
@@ -533,7 +540,7 @@ impl Workbench {
             return;
         }
         let events = self.webview_events(window, cx);
-        let pre = self.app_root.join("src/vs/workbench/contrib/webview/browser/pre");
+        let pre = webview::pre_dir(&self.app_root);
         let styles = self.webview_styles();
         let panel = self.webview_panel_mut(handle).expect("a shown panel");
         let mut webview = Webview::new_element(window, cx, &panel.handle, &panel.origin, &panel.extension_id, pre, local_resource_roots(&panel.content_options), events);
@@ -922,8 +929,8 @@ impl Workbench {
     /// webview.contribution.ts `overrideCommandForWebview`: Cut, Copy, Paste, Undo, Redo and Select All run in the page
     /// of the webview whose context menu ran them, else of the webview that has the keyboard (`activeWebview.isFocused`:
     /// a panel, a custom editor, a webview view, an editor inset or a notebook's back layer).
-    /// index.html prevents these keys but Select All's in the page (`handleInnerKeydown` with `onElectron`) and forwards
-    /// them as `did-keydown`, so a key reaches the page only through here.
+    /// index.html `handleInnerKeydown` prevents these keys except Select All and forwards them as `did-keydown`.
+    /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
         let webview = if args.first().is_some_and(|arg| arg.get("webview").is_some()) {

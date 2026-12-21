@@ -6,11 +6,11 @@
 use crate::nls::localize_key;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use exthost::extension_management::{Job, UserExtensions, add_user_extensions};
-use exthost::stores::{ExtensionInfo, GalleryExtension, QueryOptions};
+use exthost::stores::{ExtensionInfo, GalleryExtension, QueryOptions, StoreKind};
 use exthost::scan::ScannedExtension;
 use gpui::{App, Context, FocusHandle, Image, ImageFormat, Task, UniformListScrollHandle, Window};
 use serde_json::{Value, json};
@@ -33,6 +33,16 @@ use crate::notifications::Severity;
 pub const VIEWLET_ID: &str = "workbench.view.extensions";
 /// extensionsWorkbenchService.ts `UpdatesCheckInterval`: 12 hours.
 const UPDATES_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Static registries fetch a whole signed index. Keep automatic queries out of startup.
+pub(super) const REGISTRY_DELAY: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy)]
+enum UpdateScope {
+    All,
+    Immediate,
+    Deferred,
+}
+
 /// The gallery pager's page size (`queryGallery` `pageSize`).
 const PAGE_SIZE: usize = 50;
 /// extensionsViewlet.ts `layout`: the search box's 20px and its 21px margin.
@@ -259,6 +269,7 @@ pub const NO_STORES: &str = "No stores are enabled.";
 /// One store's share of a gallery view: the pages it answered, the results and total it reported, or its failure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StorePaging {
+    pub snapshot: Option<exthost::stores::PageSnapshot>,
     pub store: String,
     pub pages_loaded: usize,
     pub total: usize,
@@ -267,7 +278,7 @@ pub struct StorePaging {
 
 impl StorePaging {
     fn new(store: String) -> StorePaging {
-        StorePaging { store, pages_loaded: 0, total: 0, error: None }
+        StorePaging { store, snapshot: None, pages_loaded: 0, total: 0, error: None }
     }
 
     /// A store reports its total before it drops the results the port cannot use, so the pages asked, not the rows
@@ -306,6 +317,7 @@ pub struct ExtensionsViewlet {
     pub selected: Option<(usize, usize)>,
     pub(super) search_task: Option<Task<()>>,
     pub(super) update_check: Option<Task<()>>,
+    registry_ready_at: Instant,
     /// extensionsWatcher.ts: the folder of the profile's `extensions.json`, and the read 100 ms after its last change.
     pub(super) profile_watcher: Option<files::watcher::Watcher>,
     pub(super) profile_change: Option<Task<()>>,
@@ -338,6 +350,7 @@ impl ExtensionsViewlet {
             selected: None,
             search_task: None,
             update_check: None,
+            registry_ready_at: cx.background_executor().now() + REGISTRY_DELAY,
             profile_watcher: None,
             profile_change: None,
             requests: 0,
@@ -418,7 +431,7 @@ impl Workbench {
         viewlet.bisect = BisectState::read(&self.application_storage.lock().unwrap());
         self.rescan_installed_extensions();
         self.show_extension_bisect_prompt();
-        self.eventually_check_for_updates(true, cx);
+        self.eventually_check_for_updates(UpdateScope::Immediate, cx);
         self.schedule_workspace_recommendations_prompt(cx);
     }
 
@@ -432,6 +445,7 @@ impl Workbench {
             Ok(user) => add_user_extensions(&mut installed, user.unwrap_or_default()),
             Err(error) => eprintln!("[extensions] scanning the user extensions: {error:#}"),
         }
+        exthost::zed_manifest::resolve_language_ids(&mut installed, &[]);
         viewlet.installed = installed;
         self.sync_language_packs();
         scanned
@@ -472,7 +486,7 @@ impl Workbench {
     }
 
     /// The installed extensions `keep` accepts, as `local_extensions` models them.
-    fn local_extensions_where(&self, keep: impl Fn(&ScannedExtension) -> bool) -> Vec<Extension> {
+    pub(super) fn local_extensions_where(&self, keep: impl Fn(&ScannedExtension) -> bool) -> Vec<Extension> {
         let viewlet = &self.extensions_viewlet;
         let virtual_workspace = self.virtual_workspace_configuration();
         let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref());
@@ -534,7 +548,7 @@ impl Workbench {
     }
 
     /// A gallery result as the view shows it: the installed copy's state when it is installed.
-    fn gallery_extension(&self, gallery: &GalleryExtension, local: &[Extension]) -> Extension {
+    pub(super) fn gallery_extension(&self, gallery: &GalleryExtension, local: &[Extension]) -> Extension {
         let lower = gallery.id.to_lowercase();
         if let Some(installed) = local.iter().find(|extension| extension.identifier().id.eq_ignore_ascii_case(&gallery.id)) {
             return Extension { gallery: Some(gallery.clone()), ..installed.clone() };
@@ -719,7 +733,9 @@ impl Workbench {
         for (command, version_kind) in downloads {
             self.commands.register(command, move |workbench, args, window, cx| {
                 let Some(id) = args.first().and_then(Value::as_str) else { return Outcome::error(localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#id required"), "Extension id required.")) };
-                workbench.download_vsix(id.to_owned(), version_kind, window, cx);
+                let menu_store = workbench.extensions_viewlet.menu_store.take().filter(|(menu_id, _)| menu_id.eq_ignore_ascii_case(id)).map(|(_, store)| store);
+                let store = args.get(2).and_then(Value::as_str).map(str::to_owned).or(menu_store).or_else(|| workbench.find_extension(id)?.store().map(str::to_owned));
+                workbench.download_vsix(id.to_owned(), store, version_kind, window, cx);
                 Outcome::done()
             });
         }
@@ -1095,9 +1111,10 @@ impl Workbench {
         let order = merge_order(&options);
         pane.loading = true;
         let pane_query = pane.query.clone();
+        let snapshots: Vec<_> = pane.stores.iter().filter_map(|s| Some((s.store.clone(), s.snapshot.clone()?))).collect();
         let first = pages.iter().all(|(_, page)| *page == 1) && pane.gallery.is_none();
         let request = self.extensions_viewlet.start_request(index);
-        let fetch = cx.background_executor().spawn(async move { stores.search_pages(&pages, &options).into_iter().zip(pages).collect::<Vec<_>>() });
+        let fetch = cx.background_executor().spawn(async move { stores.search_pages_with_snapshots(&pages, &options, &snapshots).into_iter().zip(pages).collect::<Vec<_>>() });
         cx.spawn(async move |workbench, cx| {
             let answers = fetch.await;
             let _ = workbench.update(cx, |workbench, cx| {
@@ -1109,6 +1126,7 @@ impl Workbench {
                     let Some(paging) = pane.stores.iter_mut().find(|paging| paging.store == answer.store) else { continue };
                     match answer.result {
                         Ok((extensions, total)) => {
+                            paging.snapshot = answer.snapshot;
                             paging.pages_loaded = page;
                             paging.total = total;
                             paging.error = None;
@@ -1369,16 +1387,34 @@ impl Workbench {
         self.install_from_gallery(id, None, pre_release, None, cx)
     }
 
-    /// `eventuallyCheckForUpdates`: now, then every 12 hours while `extensions.autoCheckUpdates` is on.
-    fn eventually_check_for_updates(&mut self, immediate: bool, cx: &mut Context<Self>) {
-        let delay = if immediate { Duration::ZERO } else { UPDATES_CHECK_INTERVAL };
+    pub(crate) fn registry_startup_delay(&self, cx: &App) -> Duration {
+        if self.stores.enabled().any(|store| store.kind == StoreKind::Static) {
+            self.extensions_viewlet.registry_ready_at.saturating_duration_since(cx.background_executor().now())
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// extensionsWorkbenchService.ts eventuallyCheckForUpdates. Only the first check
+    /// splits when there is a static registry. Re-read settings and installs after the wait.
+    fn eventually_check_for_updates(&mut self, scope: UpdateScope, cx: &mut Context<Self>) {
+        let delay = match scope {
+            UpdateScope::Immediate => Duration::ZERO,
+            UpdateScope::Deferred => self.registry_startup_delay(cx),
+            UpdateScope::All => UPDATES_CHECK_INTERVAL,
+        };
         self.extensions_viewlet.update_check = Some(cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
             let _ = workbench.update(cx, |workbench, cx| {
+                let (check, next) = match scope {
+                    UpdateScope::Immediate if !workbench.registry_startup_delay(cx).is_zero() => (UpdateScope::Immediate, UpdateScope::Deferred),
+                    UpdateScope::Deferred => (UpdateScope::Deferred, UpdateScope::All),
+                    _ => (UpdateScope::All, UpdateScope::All),
+                };
                 if workbench.setting("extensions.autoCheckUpdates") != false {
-                    workbench.check_for_updates(cx);
+                    workbench.check_for_updates_task(check, cx).detach();
                 }
-                workbench.eventually_check_for_updates(false, cx);
+                workbench.eventually_check_for_updates(next, cx);
             });
         }));
     }
@@ -1386,11 +1422,25 @@ impl Workbench {
     /// `checkForUpdates`: the latest compatible version of each installed user extension in its store; then
     /// `autoUpdateExtensions` when `extensions.autoUpdate` is on.
     pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        drop(self.check_for_updates_task(cx));
+        self.check_for_updates_task(UpdateScope::All, cx).detach();
     }
 
-    fn check_for_updates_task(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        let installed: Vec<_> = self.extensions_viewlet.installed.iter().filter(|extension| extension.description["isBuiltin"] != true).map(exthost::stores::update_query).collect();
+    fn check_for_updates_task(&mut self, scope: UpdateScope, cx: &mut Context<Self>) -> Task<()> {
+        let installed: Vec<_> = self.extensions_viewlet.installed.iter()
+            .filter(|extension| extension.description["isBuiltin"] != true)
+            .filter(|extension| {
+                // A local VSIX has no recorded store. Keep the whole ordered lookup
+                // together so a later gallery cannot win by answering first.
+                let gallery = || extension.description[exthost::stores::STORE_KEY].as_str()
+                    .and_then(|id| self.stores.get(id)).is_some_and(|store| store.kind != StoreKind::Static);
+                match scope {
+                    UpdateScope::All => true,
+                    UpdateScope::Immediate => gallery(),
+                    UpdateScope::Deferred => !gallery(),
+                }
+            })
+            .map(exthost::stores::update_query)
+            .collect();
         if installed.is_empty() {
             return Task::ready(());
         }
@@ -1402,18 +1452,21 @@ impl Workbench {
                 Err(error) => return eprintln!("[extensions] checking for updates: {error:#}"),
             };
             let _ = workbench.update(cx, |workbench, cx| {
+                let mut checked = std::collections::HashSet::with_capacity(found.len());
                 for gallery in found {
-                    workbench.extensions_viewlet.gallery.insert(gallery.id.to_lowercase(), gallery);
+                    let id = gallery.id.to_lowercase();
+                    checked.insert(id.clone());
+                    workbench.extensions_viewlet.gallery.insert(id, gallery);
                 }
                 workbench.refresh_extensions_views(cx);
-                workbench.auto_update_extensions(cx);
+                workbench.auto_update_extensions(&checked, cx);
             });
         })
     }
 
     /// `CheckForUpdatesAction`: the check, then a notification of what it found.
     fn check_for_updates_and_notify(&mut self, cx: &mut Context<Self>) {
-        let check = self.check_for_updates_task(cx);
+        let check = self.check_for_updates_task(UpdateScope::All, cx);
         cx.spawn(async move |workbench, cx| {
             check.await;
             let _ = workbench.update(cx, |workbench, cx| {
@@ -1432,13 +1485,16 @@ impl Workbench {
 
     /// `autoUpdateExtensions`: `shouldAutoUpdateExtension` with `extensions.autoUpdate`, the per extension choice,
     /// and `extensions.autoUpdateDelay` hours after the gallery published the version.
-    fn auto_update_extensions(&mut self, cx: &mut Context<Self>) {
+    fn auto_update_extensions(&mut self, checked: &std::collections::HashSet<String>, cx: &mut Context<Self>) {
         let on = self.auto_update_on();
         let selected = self.auto_update_selection();
         let delay_hours = self.setting("extensions.autoUpdateDelay").as_f64().unwrap_or(12.);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |elapsed| elapsed.as_millis() as f64);
         for extension in self.outdated_extensions() {
             let id = extension.identifier().id.to_lowercase();
+            if !checked.contains(&id) || self.extensions_viewlet.installing.contains(&id) {
+                continue;
+            }
             let wanted = match on {
                 true => !selected.contains(&format!("-{id}")) && !matches!(extension.enablement, EnablementState::DisabledGlobally | EnablementState::DisabledWorkspace),
                 false => auto_updated_while_off(&selected, &extension),

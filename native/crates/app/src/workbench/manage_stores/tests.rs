@@ -109,7 +109,16 @@ fn gallery() -> String {
 
 /// The product's Open VSX moved to `open_vsx`, and the user's Mirror at `mirror`.
 fn both(open_vsx: String, mirror: String) -> serde_json::Value {
-    json!([{ "id": "open-vsx", "url": open_vsx }, { "id": "mirror", "name": "Mirror", "type": "vscode", "url": mirror }])
+    json!([{ "id": "open-vsx", "url": open_vsx }, { "id": "mirror", "name": "Mirror", "type": "vscode", "url": mirror }, { "id": "zed-community", "enabled": false }])
+}
+
+/// The bundled Zed index can be searched without a configured registry.
+#[gpui::test]
+fn public_zed_catalog_searches_without_settings(cx: &mut gpui::TestAppContext) {
+    let (_fixture, workbench, cx) = workbench_on_stores("public-zed", serde_json::Value::Null, cx);
+    search(&workbench, cx, "@store:zed-community Catppuccin");
+    assert!(rows(&workbench, cx).contains(&("zed.catppuccin".into(), "catppuccin · Zed Community".into())));
+    assert!(stores_setting(&workbench, cx).is_null());
 }
 
 /// A search lists every enabled store's results in one view, each row naming its store; `@store:` and Filter > Store
@@ -151,7 +160,7 @@ fn an_unreachable_store_has_an_error_row_and_retry_asks_it_again(cx: &mut gpui::
 /// With every store disabled a search says so and offers Manage Stores; an `@store:` of a disabled store finds nothing.
 #[gpui::test]
 fn no_enabled_store_offers_manage_stores(cx: &mut gpui::TestAppContext) {
-    let (_fixture, workbench, cx) = workbench_on_stores("none", json!([{ "id": "open-vsx", "enabled": false }]), cx);
+    let (_fixture, workbench, cx) = workbench_on_stores("none", json!([{ "id": "open-vsx", "enabled": false }, { "id": "zed-community", "enabled": false }]), cx);
     let message = |workbench: &Workbench| (workbench.extensions_viewlet.panes[0].no_stores, workbench.extensions_viewlet.panes[0].message.as_ref().map(|(_, message)| message.clone()));
     search(&workbench, cx, "toml");
     assert_eq!(workbench.read_with(cx, |workbench, _| message(workbench)), (true, Some(super::super::extensions_view::NO_STORES.to_owned())));
@@ -171,6 +180,76 @@ fn accept_manage_stores(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::Visu
     cx.run_until_parked();
 }
 
+fn move_store(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, name: &str, action: &str) {
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.with_current_quick_input(window, cx, |input| {
+            let item = &input.rows.iter().find(|row| row.item.label == name).unwrap().item;
+            let index = item.buttons.iter().position(|button| button.tooltip.as_deref() == Some(action)).expect("store priority button");
+            assert!(item.buttons[index].always_visible);
+            input.events.push(Event::TriggerItemButton(item.handle, index as i64, None));
+        }))
+    });
+    cx.run_until_parked();
+}
+
+/// Priority changes apply on acceptance, survive a later toggle and leave product URLs and verification inherited.
+#[gpui::test]
+fn product_store_priority_is_staged_and_survives_toggling(cx: &mut gpui::TestAppContext) {
+    let (_fixture, workbench, cx) = workbench_on_stores("priority", serde_json::Value::Null, cx);
+    let open = |cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(MANAGE_STORES, Vec::new(), window, cx)));
+        cx.run_until_parked();
+    };
+    open(cx);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| {
+        input.set_value("zed".into());
+        assert_eq!(input.order.len(), 1);
+    })));
+    move_store(&workbench, cx, "Zed Community", "Move Up");
+    workbench.update_in(cx, |workbench, window, cx| {
+        let input = workbench.quick_inputs.current().unwrap();
+        assert_eq!(input.order.len(), 2);
+        assert_eq!(input.rows[input.order[0]].item.label, "Zed Community");
+        assert_eq!(input.active_handles(), [input.rows[input.order[0]].item.handle]);
+        workbench.hide_quick_input_by_id(input.id, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(stores_setting(&workbench, cx).is_null());
+    open(cx);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| input.set_selected_items(&[1]))));
+    move_store(&workbench, cx, "Open VSX", "Move Down");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| input.accept_from_ui())));
+    cx.run_until_parked();
+    assert_eq!(stores_setting(&workbench, cx), json!([{ "id": "zed-community" }, { "id": "open-vsx", "enabled": false }]));
+    accept_manage_stores(&workbench, cx, &[0, 1]);
+    assert_eq!(stores_setting(&workbench, cx), json!([{ "id": "zed-community" }, { "id": "open-vsx" }]));
+    workbench.read_with(cx, |workbench, _| {
+        let stores = workbench.configured_stores();
+        assert_eq!(stores.enabled().map(|store| store.id.as_str()).collect::<Vec<_>>(), ["zed-community", "open-vsx"]);
+    });
+}
+
+/// Both stores carry the same id. Search and an unqualified install follow the new order, an explicit source wins.
+#[gpui::test]
+fn store_priority_changes_search_and_install_resolution(cx: &mut gpui::TestAppContext) {
+    let mut settings = both(gallery(), gallery());
+    settings[1]["extra"] = json!("keep");
+    let (_fixture, workbench, cx) = workbench_on_stores("priority-install", settings.clone(), cx);
+    search(&workbench, cx, "toml");
+    assert_eq!(rows(&workbench, cx)[0].1, "Red Hat · Open VSX");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(MANAGE_STORES, Vec::new(), window, cx)));
+    cx.run_until_parked();
+    move_store(&workbench, cx, "Mirror", "Move Up");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| input.accept_from_ui())));
+    cx.run_until_parked();
+    settings.as_array_mut().unwrap().swap(0, 1);
+    assert_eq!(stores_setting(&workbench, cx), settings);
+    assert_eq!(rows(&workbench, cx)[0].1, "Red Hat · Mirror");
+    let stores = workbench.read_with(cx, |workbench, _| workbench.configured_stores());
+    assert_eq!(stores.installable_extension("redhat.toml", None, false, None).unwrap().store, "mirror");
+    assert_eq!(stores.installable_extension("redhat.toml", None, false, Some("open-vsx")).unwrap().store, "open-vsx");
+}
+
 /// Manage Stores lists every store, checked while enabled, with Remove Store only on a store the user added;
 /// accepting writes `enabled`, and the shown views query the stores again.
 #[gpui::test]
@@ -186,7 +265,7 @@ fn manage_stores_enables_the_checked_stores_and_the_views_follow(cx: &mut gpui::
         let rows: Vec<_> = input.order.iter().map(|row| (input.rows[*row].item.label.clone(), input.rows[*row].item.buttons.len())).collect();
         (input.title.clone(), input.custom_label.clone(), input.selected_handles(), rows)
     });
-    assert_eq!(shown, (Some("Manage Stores".into()), Some("Add Store...".into()), vec![0, 1], vec![("Open VSX".to_owned(), 0), ("Mirror".to_owned(), 1)]));
+    assert_eq!(shown, (Some("Manage Stores".into()), Some("Add Store...".into()), vec![0, 1], vec![("Open VSX".to_owned(), 1), ("Mirror".to_owned(), 3), ("Zed Community".to_owned(), 1)]));
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.with_current_quick_input(window, cx, |input| {
             input.set_selected_items(&[0]);
@@ -207,11 +286,11 @@ fn manage_stores_keeps_an_untouched_setting_empty(cx: &mut gpui::TestAppContext)
     let settings_file = fixture.dir.join("data/User/settings.json");
     let before = std::fs::read_to_string(&settings_file).unwrap();
     assert!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.panes.is_empty()), "no view asks the product's Open VSX");
-    accept_manage_stores(&workbench, cx, &[0]);
+    accept_manage_stores(&workbench, cx, &[0, 1]);
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), before);
-    accept_manage_stores(&workbench, cx, &[]);
+    accept_manage_stores(&workbench, cx, &[1]);
     assert_eq!(stores_setting(&workbench, cx), json!([{ "id": "open-vsx", "enabled": false }]));
-    accept_manage_stores(&workbench, cx, &[0]);
+    accept_manage_stores(&workbench, cx, &[0, 1]);
     assert_eq!(stores_setting(&workbench, cx), serde_json::Value::Null);
     assert!(!std::fs::read_to_string(&settings_file).unwrap().contains(SETTING));
 }
@@ -251,7 +330,7 @@ fn removing_a_store_with_installed_extensions_asks_first(cx: &mut gpui::TestAppC
     });
     assert_eq!(dialog, ("Remove the store 'Mirror'?".into(), Some("1 extension of this profile installed from it stays installed and won't update.".into())));
     cx.run_until_parked();
-    assert_eq!(stores_setting(&workbench, cx).as_array().unwrap().iter().map(|store| store["id"].clone()).collect::<Vec<_>>(), [json!("open-vsx")]);
+    assert_eq!(stores_setting(&workbench, cx).as_array().unwrap().iter().map(|store| store["id"].clone()).collect::<Vec<_>>(), [json!("open-vsx"), json!("zed-community")]);
 }
 
 /// Add Store... with `url`: the URL step, the probe, the name step with `name` typed, and the confirmation's message
@@ -304,7 +383,7 @@ fn add_store_probes_names_and_confirms(cx: &mut gpui::TestAppContext) {
     let (message, detail, proposed) = add_store(&workbench, cx, &url, "Local");
     assert_eq!((message.as_str(), detail, proposed.as_deref()), ("Extensions from 'Local' run with your user rights. Only add stores you trust.", None, Some("127.0.0.1")));
     assert_eq!(stores_setting(&workbench, cx), json!([{ "id": "open-vsx", "enabled": false }, { "id": "127-0-0-1", "name": "Local", "type": "vscode", "url": url }]));
-    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.stores.enabled().map(|store| store.name.clone()).collect::<Vec<_>>()), ["Local"]);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.stores.enabled().map(|store| store.name.clone()).collect::<Vec<_>>()), ["Zed Community", "Local"]);
 }
 
 /// A store whose extensions carry no signature joins with `verify: "none"` only after a confirmation that names the
@@ -394,7 +473,7 @@ fn manage_stores_writes_only_a_change_of_the_listed_stores(cx: &mut gpui::TestAp
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), before);
     accept_manage_stores(&workbench, cx, &[1]);
     let written = stores_setting(&workbench, cx);
-    assert_eq!((written[0]["enabled"].clone(), written[1].get("enabled").cloned(), written[2].clone()), (json!(false), None, json!({ "id": "broken", "type": "other", "url": "https://broken.example" })));
+    assert_eq!((written[0]["enabled"].clone(), written[1].get("enabled").cloned(), written[3].clone()), (json!(false), None, json!({ "id": "broken", "type": "other", "url": "https://broken.example" })));
 }
 
 /// A view rebuilt while its query is out drops the answer to the earlier query: a store search lists its rows once,
@@ -471,4 +550,237 @@ fn install_specific_version_installs_from_the_store_of_its_row(cx: &mut gpui::Te
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(installs(&fixture.messages), [("redhat.toml".to_owned(), "mirror".to_owned())]);
+}
+
+#[gpui::test]
+fn adding_a_zed_registry_merges_search_and_installs_from_the_filtered_row(cx: &mut gpui::TestAppContext) {
+    use exthost::stores::test_support::{serve_zed, zed_package, zed_row};
+
+    let (url, _) = serve_zed(vec![zed_row("toml", "1.1.0", &["grammars"], None)], vec![(("toml".into(), "1.1.0".into()), zed_package("toml", "1.1.0"))]);
+    let (fixture, workbench, cx) = workbench_on_stores("zed-registry", json!([{ "id": "open-vsx", "url": gallery() }]), cx);
+    let (_, warning, _) = add_store(&workbench, cx, &url, "Zed Extensions");
+    assert!(warning.unwrap().contains("without a signature check"));
+    let settings = stores_setting(&workbench, cx);
+    let added = settings.as_array().unwrap().iter().find(|store| store["type"] == "zed").unwrap();
+    assert_eq!(added["verify"], "none");
+    search(&workbench, cx, "toml");
+    assert_eq!(rows(&workbench, cx), [("redhat.toml".into(), "Red Hat · Open VSX".into()), ("zed.toml".into(), "zed-extensions · Zed Extensions".into())]);
+    search(&workbench, cx, "@store:\"Zed Extensions\" toml");
+    assert_eq!(rows(&workbench, cx), [("zed.toml".into(), "zed-extensions · Zed Extensions".into())]);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("extensions.install", vec![json!("zed.toml"), json!(false), added["id"].clone()], window, cx)));
+    cx.run_until_parked();
+    assert!(installs(&fixture.messages).is_empty());
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.dialogs.first().unwrap().dialog.message.contains("zed-extensions"));
+        workbench.close_custom_dialog(0, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(installs(&fixture.messages), [("zed.toml".into(), added["id"].as_str().unwrap().to_owned())]);
+}
+
+#[gpui::test]
+fn a_static_store_requires_an_independent_key_before_probing(cx: &mut gpui::TestAppContext) {
+    let (_fixture, workbench, cx) = workbench_on_stores("static-key", json!([]), cx);
+    let before = stores_setting(&workbench, cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.ask_store_url(window, cx));
+    for text in ["https://example.org/index.json", "bad-key"] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.with_current_quick_input(window, cx, |input| {
+                input.set_value(text.into());
+                input.accept_from_ui();
+            }));
+        });
+        cx.run_until_parked();
+    }
+    workbench.update_in(cx, |workbench, window, cx| {
+        let input = workbench.quick_inputs.current().unwrap();
+        assert_eq!(input.validation_message.as_deref(), Some("Enter a 32-byte hexadecimal public key."));
+        let id = input.id;
+        workbench.hide_quick_input_by_id(id, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(stores_setting(&workbench, cx), before);
+}
+
+#[gpui::test]
+fn signed_theme_requires_separate_store_and_publisher_consent(cx: &mut gpui::TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_stores("theme-store", json!([{"id":"open-vsx","enabled":false}]), cx);
+    let (url, pin) = exthost::stores::test_support::serve_theme_registry("themes");
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), fixture.dir.join("keybindings.json"));
+        drop(workbench.execute_command(MANAGE_STORES, Vec::new(), window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_modifiers_change(gpui::Modifiers::alt());
+    cx.simulate_keystrokes("alt-enter");
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().title.clone()).as_deref(), Some("Add Store"));
+    for text in [&url, &pin] {
+        cx.simulate_input(text);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().input_box.value.clone()), *text);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+    }
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.dialogs.first().unwrap().dialog.detail.as_deref().unwrap().contains(&pin));
+        workbench.close_custom_dialog(0, cx);
+    });
+    cx.run_until_parked();
+    assert!(stores_setting(&workbench, cx).as_array().unwrap().iter().any(|entry| entry["id"] == "themes" && entry["publicKey"] == pin));
+    search(&workbench, cx, "@store:themes Graphite");
+    assert_eq!(rows(&workbench, cx)[0].0, "rscode.theme");
+    workbench.update_in(cx, |workbench, window, cx| {
+        let row = &workbench.extensions_viewlet.panes[0].extensions[0];
+        let install = workbench.extension_buttons(row, false).remove(0);
+        assert_eq!(install.command, "extensions.install");
+        drop(workbench.execute_command(install.command, install.args, window, cx));
+    });
+    cx.run_until_parked();
+    assert!(installs(&fixture.messages).is_empty());
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.dialogs.first().unwrap().dialog.detail.as_deref().unwrap().contains("themes"));
+        workbench.close_custom_dialog(0, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(installs(&fixture.messages), [("rscode.theme".into(), "themes".into())]);
+}
+
+#[gpui::test]
+fn static_registry_updates_wait_for_startup_but_a_manual_check_does_not(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let (url, pin, requests) = exthost::stores::test_support::counted_theme_registry("themes", "1.0.0");
+    let stores = json!([
+        {"id":"open-vsx","url":gallery()},
+        {"id":"zed-community","enabled":false},
+        {"id":"themes","type":"static","url":url,"publicKey":pin}
+    ]);
+    let (fixture, workbench, cx) = workbench_on_stores("theme-startup", stores, cx);
+    workbench.update(cx, |workbench, cx| {
+        let user = exthost::extension_management::UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+        let source = workbench.stores.get("themes").unwrap().publisher_authority().unwrap();
+        let installed = vec![
+            exthost::scan::ScannedExtension { id: "redhat.toml".into(), location: fixture.dir.join("toml"), description: json!({"name":"toml","publisher":"redhat","version":"99.0.0","store":"open-vsx"}).into() },
+            exthost::scan::ScannedExtension { id: "rscode.theme".into(), location: fixture.dir.join("theme"), description: json!({"name":"theme","publisher":"rscode","version":"1.0.0","store":"themes","registrySource":source}).into() },
+        ];
+        workbench.set_installed_extensions(installed, user, Vec::new(), cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(90));
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.gallery.contains_key("redhat.toml")));
+    workbench.update(cx, |workbench, cx| workbench.check_for_updates(cx));
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.gallery["rscode.theme"].store.clone()), "themes");
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+}
+
+#[gpui::test]
+fn workspace_recommendations_do_not_fetch_the_index_during_startup(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let (url, pin, requests) = exthost::stores::test_support::counted_theme_registry("themes", "1.0.0");
+    let stores = json!([
+        {"id":"open-vsx","enabled":false},
+        {"id":"zed-community","enabled":false},
+        {"id":"themes","type":"static","url":url,"publicKey":pin}
+    ]);
+    let (fixture, workbench, cx) = workbench_on_stores("theme-recommendations", stores, cx);
+    std::fs::create_dir_all(fixture.dir.join(".vscode")).unwrap();
+    std::fs::write(fixture.dir.join(".vscode/extensions.json"), r#"{"recommendations":["rscode.theme"]}"#).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().workspace = Some(config::workspace::Workspace::folder(fixture.dir.clone()));
+        workbench.schedule_workspace_recommendations_prompt(cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    cx.executor().advance_clock(super::super::extensions_view::REGISTRY_DELAY);
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert!(installs(&fixture.messages).is_empty());
+}
+
+#[gpui::test]
+fn a_local_theme_keeps_store_priority_and_updates_from_its_details(cx: &mut gpui::TestAppContext) {
+    use exthost::extension_management::{Job, UserExtensions};
+    use std::sync::atomic::Ordering;
+
+    let (url, pin, requests) = exthost::stores::test_support::counted_theme_registry("themes", "2.0.0");
+    let other = serve_gallery(vec![("rscode.theme".into(), gallery_entry("rscode.theme", &[], &[]))]);
+    let stores = json!([
+        {"id":"open-vsx","enabled":false},
+        {"id":"zed-community","enabled":false},
+        {"id":"themes","type":"static","url":url,"publicKey":pin},
+        {"id":"mirror","type":"vscode","url":other}
+    ]);
+    let (fixture, workbench, cx) = workbench_on_stores("theme-priority", stores, cx);
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    let theme = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../extensions/rscode-theme");
+    assert_eq!(user.install_folder(&theme).unwrap().description["version"], "1.0.0");
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value("extensions.autoUpdate", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        workbench.set_installed_extensions(Vec::new(), user.clone_for_profile(), Vec::new(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.gallery.is_empty()));
+    cx.executor().advance_clock(super::super::extensions_view::REGISTRY_DELAY);
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let extension = workbench.find_extension("rscode.theme").unwrap();
+        let gallery = extension.gallery.as_ref().unwrap();
+        assert_eq!(gallery.store, "themes");
+        workbench.trust_publishers(&[(gallery.publisher_trust_key(), gallery.publisher_display_name.clone())]);
+        let button = workbench.extension_buttons(&extension, true).into_iter().find(|button| button.command == "extensions.update").unwrap();
+        assert_eq!(button.label, "Update to v2.0.0");
+        drop(workbench.execute_command(button.command, button.args, window, cx));
+    });
+    cx.run_until_parked();
+    let (path, gallery) = fixture.messages.try_iter().find_map(|message| match message.extensions {
+        Some((Job::InstallGallery(path, gallery), _)) => Some((path, gallery)),
+        _ => None,
+    }).expect("the update reaches the extension host");
+    let updated = user.install_gallery(&path, &gallery).unwrap();
+    assert_eq!(updated.description["version"], "2.0.0");
+    assert_eq!(updated.description["store"], "themes");
+}
+
+#[gpui::test]
+fn an_eager_extension_does_not_probe_a_static_store_for_missing_dependencies_at_startup(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let (url, pin, requests) = exthost::stores::test_support::counted_theme_registry("themes", "1.0.0");
+    let stores = json!([
+        {"id":"open-vsx","enabled":false},
+        {"id":"zed-community","enabled":false},
+        {"id":"themes","type":"static","url":url,"publicKey":pin}
+    ]);
+    let (fixture, workbench, cx) = workbench_on_stores("theme-dependency", stores, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.extensions.push(exthost::scan::ScannedExtension {
+            id: "example.eager".into(),
+            location: fixture.dir.clone(),
+            description: json!({"name":"eager","publisher":"example","version":"1.0.0"}).into(),
+        });
+        let error = exthost::session::ForwardedRequest {
+            req: exthost::session::OBSERVED_REQ,
+            proxy: "MainThreadExtensionService",
+            method: "$onExtensionActivationError".into(),
+            args: vec![json!({"value":"example.eager"}), json!({"message":"missing"}), json!({"dependency":"rscode.theme"})],
+        };
+        drop(workbench.handle_observed_request(&error, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    cx.executor().advance_clock(super::super::extensions_view::REGISTRY_DELAY);
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().any(|item| item.message.raw.contains("RSCode Themes"))));
 }

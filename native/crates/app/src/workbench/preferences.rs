@@ -338,14 +338,7 @@ impl Workbench {
             && edit
             && let Some(value) = default_value
         {
-            let text = editor.document().lines.join("\n");
-            let indentation = editor.document().indentation;
-            let options = FormattingOptions { tab_size: indentation.tab_size, insert_spaces: indentation.insert_spaces, eol: editor.document().eol.to_string() };
-            let edits: Vec<_> = set_property(&text, &path, Some(&value), &options)
-                .into_iter()
-                .map(|edit| (position_at(&text, edit.offset), position_at(&text, edit.offset + edit.length), edit.content.replace("\r\n", "\n"), false))
-                .collect();
-            self.run_indenting(|editor, _| editor.execute_edits(edits, None, EditReason::Unknown("jsonEditing")).into_iter().collect(), cx);
+            self.edit_active_json_property(&path, &value, cx);
             setting = setting_ranges(&self.editors.active().expect("still active").document().lines, &path);
         }
         let Some(setting) = setting else { return };
@@ -383,8 +376,21 @@ impl Workbench {
         }
     }
 
-    fn set_active_position(&mut self, position: Position) {
-        self.editors.active_mut().expect("an active settings editor").set_selections(vec![Selection::caret(position)]);
+    /// JSONEditingService edits on the open model, preserving unsaved text and the editor's undo history.
+    pub(super) fn edit_active_json_property(&mut self, path: &[Segment], value: &Value, cx: &mut Context<Self>) {
+        self.run_indenting(|editor, _| {
+            let document = editor.document();
+            let text = document.lines.join("\n");
+            let options = FormattingOptions { tab_size: document.indentation.tab_size, insert_spaces: document.indentation.insert_spaces, eol: document.eol.to_string() };
+            let edits = set_property(&text, path, Some(value), &options).into_iter()
+                .map(|edit| (position_at(&text, edit.offset), position_at(&text, edit.offset + edit.length), edit.content.replace("\r\n", "\n"), false)).collect();
+            drop(document);
+            editor.execute_edits(edits, None, EditReason::Unknown("jsonEditing")).into_iter().collect()
+        }, cx);
+    }
+
+    pub(super) fn set_active_position(&mut self, position: Position) {
+        self.editors.active_mut().expect("an active editor").set_selections(vec![Selection::caret(position)]);
     }
 
     /// workspaceCommands.ts `_workbench.pickWorkspaceFolder`: the workspace folders in a quick pick with `options`

@@ -191,6 +191,18 @@ fn editor_scroll_frame_time() {
 
 #[test]
 #[ignore]
+fn non_ascii_editor_scroll_frame_time() {
+    let mut fixture = fixture("editor-thai", "{}");
+    let file = fixture.dir.join("folder/large_thai.ts");
+    let source: String = (0..20000).map(|line| format!("export function f{line}(): string {{ return \"ที่นี่มีน้ำใสๆ {line}\"; }}\n")).collect();
+    std::fs::write(&file, source).unwrap();
+    fixture.window.update(&mut fixture.cx, |workbench, window, cx| workbench.open_file(file, true, window, cx)).unwrap();
+    fixture.cx.run_until_parked();
+    fixture.measure("Editor, 20000 non-ASCII lines", point(px(900.), px(500.)), 5000., |workbench| workbench.editors.active().unwrap().scroll.top);
+}
+
+#[test]
+#[ignore]
 fn editor_among_notebook_tabs_scroll_frame_time() {
     let mut fixture = fixture("editor-notebook-tabs", "{}");
     let folder = fixture.dir.join("folder");

@@ -189,12 +189,14 @@ fn the_action_widget_takes_the_keys_and_hides_on_blur(cx: &mut TestAppContext) {
     answer(&receiver, json!([edit_action("Add a", "a"), edit_action("Remove b", "b")]), cx);
     assert!(workbench.read_with(cx, |workbench, _| workbench.scrollable_drawn("action-widget-list")), "action-widget-list sits in a ScrollableElement");
     cx.simulate_keystrokes("r");
-    workbench.update_in(cx, |workbench, window, _| {
+    workbench.update_in(cx, |workbench, window, cx| {
         assert!(workbench.action_widget_visible());
         assert_eq!(workbench.action_widget_focused_action().map(|action| action["title"].clone()), Some(json!("Remove b")));
         assert_eq!(workbench.editors.active().unwrap().document().lines[0], "let x", "the key does not reach the text");
         let context = workbench.key_context(window);
         assert_eq!((&context["editorFocus"], &context["editorTextFocus"]), (&json!(true), &json!(false)));
+        _ = workbench.execute_command("editor.action.announceCursorPosition", vec![], window, cx);
+        assert_eq!(workbench.accessibility.alert.as_ref().map(|(message, _)| message.as_str()), Some("Line 1, Column 1"));
     });
     cx.simulate_keystrokes("escape");
     workbench.update_in(cx, |workbench, window, cx| {
@@ -469,4 +471,25 @@ fn editor_localization_code_actions_preserve_requested_kind() {
     assert_eq!(none_message(Some(&json!({"kind":"refactor.{0}"})), false, "refactorings"), "Keine Refactorings für refactor.{0}");
     assert_eq!(none_message(None, true, "code actions"), "Keine bevorzugten Codeaktionen");
     assert_eq!(none_message(None, false, "source actions"), "No source actions available");
+}
+
+/// codeActionController.ts `onCode`: an automatic request for an empty selection is skipped while whitespace (or a
+/// line edge) is on both sides of the cursor, read from the chars beside it.
+#[test]
+fn on_code_skips_an_empty_selection_between_whitespace() {
+    let requested = |text: &str, column: usize| {
+        let document = crate::editor::TextDocument::untitled(Path::new("/w/a.txt"), text, None, &Languages::new(&[]), &crate::default_settings().lock().unwrap());
+        let mut group = crate::editor::EditorGroup::default();
+        group.open(document, false);
+        let editor = group.active_mut().expect("the editor just opened");
+        editor.set_selections(vec![crate::editor::Selection::caret(crate::editor::Position::new(0, column))]);
+        selection_unless_whitespace_enclosed(editor, &auto_trigger(), "onCode").is_some()
+    };
+    assert!(!requested("", 0), "an empty line");
+    assert!(!requested(" a", 0) && requested("a ", 0), "the line's start: the char after the cursor");
+    assert!(!requested("a ", 2) && requested(" a", 2), "the line's end: the char before the cursor");
+    assert!(!requested("a  b", 2) && requested("a  b", 1) && requested("a  b", 3), "between two chars");
+    assert!(requested("\u{e9}\u{e9} ", 1), "columns count chars, not bytes");
+    let long = format!("{} x", "a".repeat(200_000));
+    assert!(requested(&long, 200_000) && !requested(&format!("{long} "), long.chars().count() + 1));
 }

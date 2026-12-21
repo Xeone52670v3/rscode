@@ -9,7 +9,7 @@ use super::{EditorMetrics, LineNumbers, Workbench};
 use crate::editor::Reveal;
 use crate::workbench::model_events::Cursor;
 use crate::commands::Outcome;
-use crate::editor::{OpenEditor, PeekOwner, Position, Selection, VerticalReveal, Viewport, column_x};
+use crate::editor::{OpenEditor, PeekOwner, Position, Selection, VerticalReveal, Viewport};
 use crate::menus::{MenuAction, MenuId};
 use crate::workbench::hover::HoverOptions;
 
@@ -438,9 +438,9 @@ impl Workbench {
             ChangeKind::Modify => "editorGutter.modifiedBackground",
         });
         let anchor = zone.anchor?;
-        let line = &editor.document().lines[anchor.line];
-        let arrow_column = anchor.column.max(1).min(line.chars().count().max(1));
-        let arrow_x = metrics.content_left() + column_x(line, arrow_column, editor.document().indentation.tab_size) * metrics.char_width - editor.scroll.left;
+        let line_len = editor.document().lines[anchor.line].chars().count();
+        let arrow_column = anchor.column.max(1).min(line_len.max(1));
+        let arrow_x = metrics.content_left() + editor.column_x_of(anchor.line, arrow_column) * metrics.char_width - editor.scroll.left;
         let arrow = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {

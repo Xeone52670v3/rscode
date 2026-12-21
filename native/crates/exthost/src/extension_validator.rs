@@ -191,7 +191,7 @@ pub fn validate_extension_manifest(product_version: &str, product_date: Option<i
         if !string_array("activationEvents") {
             return Err("property `activationEvents` can be omitted or must be of type `string[]`".into());
         }
-        if manifest.get("main").is_none() && manifest.get("browser").is_none() {
+        if manifest.get("main").is_none() && manifest.get("browser").is_none() && manifest.get("rscodeWasm").is_none() {
             return Err("property `activationEvents` should be omitted if the extension doesn't have a `main` or `browser` property.".into());
         }
     }

@@ -37,6 +37,28 @@ pub fn next_char_length(text: &[char], offset: usize) -> usize {
     end - offset
 }
 
+/// Like `next_char_length`, except standalone zero-width format characters (`U+200B`..=`U+200D`, `U+2060`) outside
+/// `ExtendedPictographic` ZWJ emoji sequences stay individual stops so clicks before a zero-width character land
+/// before it (#886) instead of snapping past it.
+pub fn next_layout_cluster_len(text: &[char], offset: usize) -> usize {
+    let first = text[offset];
+    if matches!(first, '\u{200B}'..='\u{200D}' | '\u{2060}') {
+        return 1;
+    }
+    let len = next_char_length(text, offset);
+    if len <= 1 {
+        return len;
+    }
+    let is_emoji_base = grapheme_break_type(first) == ExtendedPictographic;
+    for step in 1..len {
+        let c = text[offset + step];
+        if matches!(c, '\u{200B}' | '\u{200C}' | '\u{2060}') || (c == '\u{200D}' && !is_emoji_base) {
+            return step;
+        }
+    }
+    len
+}
+
 /// `strings.prevCharLength`: the chars of the grapheme cluster ending at `offset`.
 pub fn prev_char_length(text: &[char], offset: usize) -> usize {
     let mut start = offset - 1;

@@ -177,6 +177,74 @@ fn problems_moved_into_the_explorer_leaves_the_panel_and_opens_there(cx: &mut Te
     assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Explorer && workbench.panel_view_visible(MARKERS_CONTAINER_ID)));
 }
 
+/// The Terminal moved into the Output container, whose own view moved to the Explorer: the Output container
+/// still holds a view, so opening the Terminal shows it there instead of falling back to Problems.
+#[gpui::test]
+fn terminal_moved_into_output_opens_there_after_output_moves_out(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.open_panel_view(crate::workbench::terminal_view::TERMINAL_VIEW_ID, cx);
+    });
+    cx.run_until_parked();
+    // viewContainerModel.ts `updateContainerInfo`: the kept tab is titled after the view it holds.
+    let tab = workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).into_iter().find(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID).map(|tab| (tab.title, tab.view)));
+    assert_eq!(tab, Some(("Terminal", crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+}
+
+/// Clicking the kept Output tab, and dragging it to reorder, show the container itself: neither follows the
+/// moved Output view to the Explorer.
+#[gpui::test]
+fn kept_output_tab_click_and_drag_reorder_show_the_container(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.side_bar_view = SideBarView::Search;
+        workbench.show_view_container(MARKERS_CONTAINER_ID, cx);
+    });
+    cx.run_until_parked();
+    // The click focuses the kept container's content: typing goes to the Terminal, not where it was.
+    let focused = workbench.update_in(cx, |workbench, window, cx| {
+        window.focus(&workbench.outline_pane.focus, cx);
+        workbench.open_container_tab(crate::workbench::output_view::OUTPUT_VIEW_ID, window, cx);
+        workbench.terminal_view.focus.is_focused(window)
+    });
+    assert!(focused);
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+    workbench.update(cx, |workbench, cx| workbench.show_view_container(MARKERS_CONTAINER_ID, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| workbench.drop_composite(crate::workbench::output_view::OUTPUT_VIEW_ID, Part::Panel, Some((MARKERS_CONTAINER_ID, true)), window, cx));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+}
+
+/// The kept Output container holds empty Test Results first and Terminal second: the `hideIfEmpty` first view
+/// does not hide the tab, and the container stays the panel's active one.
+#[gpui::test]
+fn kept_container_tab_stays_visible_behind_an_empty_hide_if_empty_view(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container("workbench.panel.testResults.view", crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        assert!(workbench.testing.results.is_empty());
+        workbench.open_panel_view(crate::workbench::terminal_view::TERMINAL_VIEW_ID, cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).iter().any(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+}
+
 #[gpui::test]
 fn a_view_alone_in_a_new_side_bar_entry_is_not_offered_another_one(cx: &mut TestAppContext) {
     let profile = Arc::new(Mutex::new(Storage::in_memory()));
@@ -960,4 +1028,97 @@ fn a_drop_past_the_items_goes_after_an_unpinned_last_item(cx: &mut TestAppContex
     cx.simulate_mouse_up(gap, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| ids(workbench)).last(), Some(&EXPLORER_CONTAINER));
+}
+
+/// sidebarPart.ts + compositeBar.ts: when the side bar narrows with `workbench.activityBar.location: top`, view
+/// containers that do not fit collapse into the 28x32 "..." overflow item, whose menu lists them with keybindings and
+/// opens the chosen container into the visible strip.
+#[gpui::test]
+fn the_compact_activity_bar_overflows_into_the_additional_views_menu(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    let dir = std::env::temp_dir().join(format!("rscode-{}-{}", crate::test_name(), std::process::id()));
+    let user = dir.join("User");
+    let extension = exthost::scan::ScannedExtension {
+        id: "test.overflow".into(),
+        location: "/ext/overflow".into(),
+        description: json!({
+            "contributes": {
+                "viewsContainers": {
+                    "activitybar": [
+                        { "id": "todos", "title": "TODOs", "icon": "$(checklist)" },
+                        { "id": "containers", "title": "Containers", "icon": "$(vm)" }
+                    ]
+                },
+                "views": {
+                    "todos": [{ "id": "test.todos", "name": "TODOs" }],
+                    "containers": [{ "id": "test.containers", "name": "Containers" }]
+                }
+            }
+        })
+        .into(),
+    };
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings = Arc::new(Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, None)));
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        workbench.update_setting("workbench.activityBar.location", json!("top"));
+        workbench.set_tree_views(&[extension], cx);
+        cx.notify();
+    });
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    };
+    draw(cx);
+    // 7 containers (5 built-in + TODOs + Containers) at 36px each need 252px; resize the side bar to 180px so
+    // the trailing containers overflow into "...".
+    workbench.update(cx, |workbench, cx| {
+        workbench.part_grid.grid.as_mut().expect("laid out").resize(Part::SideBar, 180.);
+        cx.notify();
+    });
+    draw(cx);
+
+    let more = cx.debug_bounds("compact-activity-overflow").expect("narrow top activity bar shows '...'");
+    assert_eq!(more.size, gpui::size(gpui::px(28.), gpui::px(32.)), "overflow button keeps its 28x32 size");
+    assert!(cx.debug_bounds("workbench.view.extension.containers").is_none(), "trailing container is in overflow");
+
+    cx.simulate_mouse_down(more.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(more.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    let (titles, extensions_key) = workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().expect("clicking '...' opens the overflow menu");
+        let titles: Vec<String> = menu.levels[0]
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                crate::menus::MenuAction::Command { title, .. } => Some(title.clone()),
+                _ => None,
+            })
+            .collect();
+        let key = menu.keybindings.get("workbench.view.extensions").cloned();
+        (titles, key)
+    });
+    assert_eq!(titles, ["Run and Debug", "Extensions", "TODOs", "Containers"]);
+    assert!(extensions_key.is_some(), "overflow menu resolves container keybindings");
+
+    // Pick "Containers" (index 3) from the menu: it opens and stays visible in the strip before "...".
+    workbench.update_in(cx, |workbench, window, cx| workbench.run_context_menu_item(0, 3, false, window, cx));
+    draw(cx);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view), SideBarView::Contributed("workbench.view.extension.containers"));
+    assert!(cx.debug_bounds("workbench.view.extension.containers").is_some(), "active container moves into the visible strip");
+    assert!(cx.debug_bounds("compact-activity-overflow").is_some(), "'...' stays while other containers overflow");
+
+    // Widening the side bar brings every icon back and removes "...".
+    workbench.update(cx, |workbench, cx| {
+        workbench.part_grid.grid.as_mut().expect("laid out").resize(Part::SideBar, 320.);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("compact-activity-overflow").is_none(), "wide side bar shows every icon without '...'");
+    assert!(cx.debug_bounds("workbench.view.extension.todos").is_some());
+    assert!(cx.debug_bounds("workbench.view.extension.containers").is_some());
+    let _ = std::fs::remove_dir_all(dir);
 }

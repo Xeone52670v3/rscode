@@ -17,7 +17,7 @@ use files::user_data::FileUserDataProvider;
 use files::watcher::{Change, ChangeType, Watcher};
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
-use gpui::{Context, PromptLevel, Window};
+use gpui::{Context, MouseUpEvent, PromptLevel, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -172,13 +172,34 @@ impl Workbench {
 
     /// `editorService.openEditor({ resource: undefined, options: { pinned: true }, languageId })`: a new untitled model.
     pub(super) fn open_untitled(&mut self, language: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let path = (1..).map(|n| PathBuf::from(format!("Untitled-{n}"))).find(|path| self.editors.model("untitled", path).is_none()).expect("a free name");
-        let language = self.untitled_language(language);
-        let document = TextDocument::untitled(&path, "", language.as_deref(), &self.languages, &self.settings.lock().unwrap());
-        self.leave_locked_group("untitled", &path);
+        let document = self.untitled_document(language);
+        self.leave_locked_group("untitled", &document.path);
         self.editors.open(document, false);
         window.focus(&self.editor_focus, cx);
         self.editors_changed(cx);
+    }
+
+    /// multiEditorTabsControl.ts: a double click on the tabs container itself, which the tabs and the editor actions
+    /// stop, opens an untitled editor pinned at the end of `group`, the group given explicitly, so also a locked one.
+    pub(super) fn double_click_tabs_container(&mut self, group: u32, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.click_count != 2 {
+            return;
+        }
+        cx.stop_propagation();
+        self.activate_group(group);
+        let document = self.untitled_document(None);
+        self.editors.open(document, false);
+        let index = self.editors.active_index().expect("the untitled editor just opened");
+        self.editors.move_editor(index, self.editors.editors.len() - 1);
+        window.focus(&self.editor_focus, cx);
+        self.editors_changed(cx);
+    }
+
+    /// An empty untitled model with the first free `Untitled-N` name.
+    fn untitled_document(&self, language: Option<String>) -> TextDocument {
+        let path = (1..).map(|n| PathBuf::from(format!("Untitled-{n}"))).find(|path| self.editors.model("untitled", path).is_none()).expect("a free name");
+        let language = self.untitled_language(language);
+        TextDocument::untitled(&path, "", language.as_deref(), &self.languages, &self.settings.lock().unwrap())
     }
 
     /// untitledTextEditorService.ts `massageOptions` for a model without an associated file: `language`, else
@@ -928,11 +949,11 @@ impl Workbench {
         watcher.on_error(self.watch_errors.clone());
         let folders = self.workspace().map(|workspace| workspace.folders.as_slice()).unwrap_or_default();
         let watched = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
+        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
+        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079).
         for (folder, excludes) in watched {
             self.text_files.next_watch += 1;
-            if let Err(error) = watcher.watch(self.text_files.next_watch, &folder, true, &excludes) {
-                eprintln!("[File Watcher] {}: {error}", folder.display());
-            }
+            watcher.queue_watch(self.text_files.next_watch, folder, true, excludes);
         }
         self.file_changes.set_workspace_watcher(&watcher);
         self.text_files.watcher = Some(watcher);
@@ -966,16 +987,15 @@ impl Workbench {
         text_files.watched_files.retain(|path, id| {
             let keep = Some(path) == visible.as_ref();
             if !keep {
-                watcher.unwatch(*id);
+                watcher.queue_unwatch(*id);
             }
             keep
         });
         if let Some(path) = visible.filter(|path| !text_files.watched_files.contains_key(path)) {
+            // Queued behind the folders' watches, which hold the watcher until their walk ends.
             text_files.next_watch += 1;
-            match watcher.watch(text_files.next_watch, &path, false, &[]) {
-                Ok(()) => drop(text_files.watched_files.insert(path, text_files.next_watch)),
-                Err(error) => eprintln!("[File Watcher] {}: {error}", path.display()),
-            }
+            watcher.queue_watch(text_files.next_watch, path.clone(), false, Vec::new());
+            text_files.watched_files.insert(path, text_files.next_watch);
         }
     }
 

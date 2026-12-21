@@ -11,7 +11,7 @@ docker run --rm --tmpfs /dev/dri --network none --shm-size=512m \
     /image --appimage-extract >/dev/null
     # libxkbcommon has to match the Compose file of the host (rscode#1077).
     if ls "$HOME/squashfs-root/lib" | grep xkbcommon; then exit 1; fi
-    # libGLESv2 has to match the host's libGLdispatch (rscode#1211).
+    # libGLESv2 has to match the host libGLdispatch (rscode#1211).
     if ls "$HOME/squashfs-root/lib" | grep libGLESv2; then exit 1; fi
     cd /work
     cmp "$HOME/squashfs-root/.DirIcon" port/AppIcon.png

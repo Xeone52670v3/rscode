@@ -159,6 +159,8 @@ impl Workbench {
         context.insert("notebookCellHasHiddenOutputs".into(), json!(hidden));
         context.insert("notebookEditable".into(), json!(editable));
         context.insert("notebookCellEditable".into(), json!(editable));
+        // The output's cell's execution, not the focused cell's that `key_context` brought (cellContextKeys.ts).
+        context.insert("notebookCellExecuting".into(), json!(self.host.notebooks.kernels.state(&model.uri_string(), cell.handle).is_some()));
         let copy = copy_enabled(cell, index, &presentations);
         let mut actions: Vec<MenuAction> = menu_actions(&self.menus, MenuId::NotebookOutputToolbar, &context)
             .into_iter()

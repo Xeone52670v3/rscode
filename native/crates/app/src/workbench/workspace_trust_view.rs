@@ -284,6 +284,7 @@ impl Workbench {
                 drop(self.run_extension_jobs(vec![Job::Delta(to_add, Vec::new())], None, cx, |error| error));
             }
         } else {
+            self.stop_rscode_components();
             self.restart_extension_host(
                 &crate::nls::localize_key(
                     Some("vs/workbench/contrib/extensions/browser/extensionEnablementWorkspaceTrustTransitionParticipant#restartExtensionHost.reason"),

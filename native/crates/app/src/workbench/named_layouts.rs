@@ -980,7 +980,7 @@ fn editor_groups_from_json(value: &Value) -> Option<(Orientation, Vec<GroupLayou
     Some((orientation, group_layouts(value["groups"].as_array()?)))
 }
 
-fn group_layouts(groups: &[Value]) -> Vec<GroupLayout> {
+pub(super) fn group_layouts(groups: &[Value]) -> Vec<GroupLayout> {
     groups.iter().map(|group| GroupLayout { size: group["size"].as_f64().map(|size| size as f32), groups: group["groups"].as_array().map(|groups| group_layouts(groups)).unwrap_or_default() }).collect()
 }
 

@@ -119,6 +119,48 @@ fn execute_document_highlights_falls_back_to_the_textual_provider(cx: &mut TestA
     assert_eq!(answer, json!([{ "range": range(1, 1, 4), "kind": 0 }, { "range": range(2, 5, 8), "kind": 0 }]));
 }
 
+fn cursor(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> (usize, usize) {
+    workbench.read_with(cx, |workbench, _| {
+        let head = workbench.editors.active().unwrap().selection().head;
+        (head.line, head.column)
+    })
+}
+
+/// wordHighlighter.ts `ctxHasWordHighlights` and `WordHighlightNavigationAction`: with the word under the cursor
+/// highlighted, F7 moves to the start of the next highlight and Shift+F7 to the previous one, both wrapping; the screen
+/// reader hears the line and the count. Without highlights the key is false and F7 does nothing.
+#[gpui::test]
+fn f7_and_shift_f7_go_through_the_word_highlights(cx: &mut TestAppContext) {
+    let (workbench, cx, _, dir) = open(cx, "highlights-navigation", "foo bar foo\n\nfoo\n");
+    workbench.update_in(cx, |workbench, _, _| workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json")));
+    cx.run_until_parked();
+    let has_highlights = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, _| workbench.key_context(window)["hasWordHighlights"].clone());
+    assert_eq!(highlights(&workbench, cx), [(0, 0..3), (0, 8..11), (2, 0..3)]);
+    assert_eq!(has_highlights(cx), true);
+    cx.simulate_keystrokes("f7");
+    cx.run_until_parked();
+    assert_eq!(cursor(&workbench, cx), (0, 8));
+    let alert = workbench.read_with(cx, |workbench, _| workbench.accessibility.alert.clone().map(|(message, _)| message));
+    assert_eq!(alert.as_deref(), Some("foo bar foo, 2 of 3 for 'foo'"));
+    cx.simulate_keystrokes("f7");
+    cx.run_until_parked();
+    assert_eq!(cursor(&workbench, cx), (2, 0));
+    cx.simulate_keystrokes("f7");
+    cx.run_until_parked();
+    assert_eq!(cursor(&workbench, cx), (0, 0), "wraps to the first");
+    cx.simulate_keystrokes("shift-f7");
+    cx.run_until_parked();
+    assert_eq!(cursor(&workbench, cx), (2, 0), "wraps to the last");
+    run(&workbench, cx, "editor.action.wordHighlight.prev");
+    assert_eq!(cursor(&workbench, cx), (0, 8));
+    run(&workbench, cx, "cursorTop");
+    run(&workbench, cx, "cursorDown");
+    assert!(highlights(&workbench, cx).is_empty(), "no word on the empty line");
+    assert_eq!(has_highlights(cx), false);
+    run(&workbench, cx, "editor.action.wordHighlight.next");
+    assert_eq!(cursor(&workbench, cx), (1, 0));
+}
+
 /// `editor.action.wordHighlight.trigger` forces a fresh word highlight query at the active cursor.
 #[gpui::test]
 fn word_highlight_trigger_command_refreshes_highlights(cx: &mut TestAppContext) {

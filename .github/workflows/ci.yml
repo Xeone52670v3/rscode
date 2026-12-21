@@ -151,6 +151,13 @@ jobs:
         with:
           rust-cache-job: test
           upstream-mode: tests
+      # The checks job has no VS Code checkout. Require the host page here so the test cannot skip.
+      - run: |
+          test -f upstream/src/vs/workbench/contrib/webview/browser/pre/index.html
+          bun test port/tools/build/webview-paste.test.ts
+      - name: Install the Zed extension fixture target
+        working-directory: native
+        run: rustup target add wasm32-wasip2
       - name: cargo test
         working-directory: native
         # The dialog, keyboard and system-wide keybinding tests open X11 windows; GPUI's headless renderer uses Mesa's Vulkan.
@@ -170,6 +177,9 @@ jobs:
         with:
           rust-cache-job: test
           upstream-mode: tests
+      - name: Install the Zed extension fixture target
+        working-directory: native
+        run: rustup target add wasm32-wasip2
       - name: cargo test
         working-directory: native
         run: cargo test --workspace --locked --no-fail-fast --lib --bins --tests

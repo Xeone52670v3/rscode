@@ -42,6 +42,7 @@ use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLE
 /// The view of a webview, which `place` shows.
 pub type View = Rc<Offscreen>;
 
+mod clipboard;
 mod pump;
 
 thread_local! {
@@ -59,14 +60,31 @@ pub fn supported() -> bool {
     SUPPORTED.with(|supported| *supported.get_or_init(|| std::thread::current().name() == Some("main") && init_gtk()))
 }
 
-/// `gtk::init` on GPUI's backend: in GPUI's X11 session GDK is held to X11 before GTK opens a display (a Wayland
-/// desktop with `WAYLAND_DISPLAY` unset still offers GTK `wayland-0`), so message boxes can be transient for GPUI's
-/// window (`gpui_x_window`).
+/// `gtk::init` with the backends of `gdk_backends`, set before GTK opens a display.
 fn init_gtk() -> bool {
-    if !gtk::is_initialized() && crate::guess_compositor() == "X11" {
-        gdk::set_allowed_backends("x11");
+    if !gtk::is_initialized() {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        if let Some(backends) = gdk_backends(crate::guess_compositor(), &desktop) {
+            gdk::set_allowed_backends(backends);
+        }
     }
     gtk::init().is_ok()
+}
+
+/// The GDK backends to try, in order, for GPUI's `compositor` and `$XDG_CURRENT_DESKTOP`; `None` for GDK's own choice.
+/// In GPUI's X11 session GDK is held to X11 (a Wayland desktop with `WAYLAND_DISPLAY` unset still offers GTK
+/// `wayland-0`), so message boxes can be transient for GPUI's window (`gpui_x_window`). On GNOME's Wayland, X11
+/// (Xwayland) comes first: Mutter cancels the selection of a client without the keyboard, and GTK then drops the
+/// contents `clipboard::sync` gave it before WebKit pastes them (rscode#864). Other compositors keep GDK's choice:
+/// wlroots refuses an X client the selection unless an X window has the focus, and GPUI's is a Wayland one. Phosh and
+/// Budgie name GNOME too (`Phosh:GNOME`, `Budgie:GNOME`) but run on wlroots compositors.
+fn gdk_backends(compositor: &str, desktop: &str) -> Option<&'static str> {
+    let named = |name: &str| desktop.split(':').any(|entry| entry.eq_ignore_ascii_case(name));
+    match compositor {
+        "X11" => Some("x11"),
+        "Wayland" if named("GNOME") && !named("Phosh") && !named("Budgie") => Some("x11,wayland"),
+        _ => None,
+    }
 }
 
 /// Runs GTK's pending events from GPUI's loop, which has no glib main context to share, then uploads what the views
@@ -94,6 +112,9 @@ pub fn pump_gtk(cx: &mut App) {
                     dispatched = true;
                 }
                 cx.update(upload_painted);
+                if clipboard::bridged() {
+                    cx.update(clipboard::sync);
+                }
                 pump.ran(&context, dispatched);
             }
             pump.wait(cx.background_executor()).await;
@@ -526,11 +547,19 @@ impl Offscreen {
         }
     }
 
+    fn paste(self: &Rc<Self>) {
+        if clipboard::bridged() {
+            clipboard::paste(self);
+        } else {
+            self.paste_from_gtk();
+        }
+    }
+
     /// Pastes the clipboard's image into the page when it holds one, else runs WebKit's Paste editing command.
     /// WebKitGTK before 2.54.1 hands a DOM paste event no clipboard image (`paste_events_lack_images`), so the image goes
     /// in by script: a PNG file, with the clipboard's text beside it, in a paste event dispatched at the focused element
     /// of the content frame (`paste_image_script`).
-    fn paste(self: &Rc<Self>) {
+    fn paste_from_gtk(self: &Rc<Self>) {
         if !paste_events_lack_images() {
             self.web.execute_editing_command("Paste");
             return;
@@ -628,7 +657,7 @@ impl Offscreen {
     fn send_key(self: &Rc<Self>, keystroke: &Keystroke) -> bool {
         let Some(keyval) = gdk_keyval(keystroke) else { return false };
         let Some(target) = self.web.window() else { return false };
-        if is_paste_key(keystroke) && paste_events_lack_images() {
+        if is_paste_key(keystroke) && (clipboard::bridged() || paste_events_lack_images()) {
             self.paste();
             return true;
         }
@@ -999,6 +1028,7 @@ impl Native {
 
     /// WebKitGTK's editing commands in the page, as Ctrl+C runs them, for the reason macos.rs gives; a paste takes the
     /// clipboard's image when it holds one (`Offscreen::paste`).
+    /// On Wayland, mirror GPUI's clipboard into GTK before pasting.
     pub(super) fn edit_command(&self, command: &str) {
         let command = match command {
             "cut" => "Cut",
@@ -1386,6 +1416,18 @@ mod tests {
         assert!(super::lacks_image_paste((2, 54, 0)));
         assert!(!super::lacks_image_paste((2, 54, 1)));
         assert!(!super::lacks_image_paste((2, 56, 0)));
+    }
+
+    /// rscode#864: only GNOME's Wayland session puts GDK on Xwayland; other compositors keep GDK's own choice.
+    #[test]
+    fn gdk_prefers_xwayland_on_gnome_only() {
+        assert_eq!(super::gdk_backends("X11", "KDE"), Some("x11"));
+        assert_eq!(super::gdk_backends("Wayland", "GNOME"), Some("x11,wayland"));
+        assert_eq!(super::gdk_backends("Wayland", "ubuntu:GNOME"), Some("x11,wayland"));
+        for desktop in ["KDE", "sway", "Phosh:GNOME", "Budgie:GNOME", ""] {
+            assert_eq!(super::gdk_backends("Wayland", desktop), None);
+        }
+        assert_eq!(super::gdk_backends("headless", "GNOME"), None);
     }
 
     /// rscode#402: a paste key never goes back to WebKit as a key, which pastes only through the keymap.

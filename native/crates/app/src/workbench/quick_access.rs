@@ -212,12 +212,10 @@ impl Workbench {
             workbench.show_quick_access(views::PREFIX, false, false, window, cx);
             Outcome::done()
         });
+        // viewQuickAccess.ts `QuickAccessViewPickerAction` (Ctrl+Q): `quickNavigateConfiguration` with its keys and
+        // `ItemActivation.FIRST`, so the picker shows without its input box unless one was showing.
         self.commands.register("workbench.action.quickOpenView", |workbench, _, window, cx| {
-            workbench.show_quick_access(views::PREFIX, false, false, window, cx);
-            let keys = workbench.keybindings.resolver.lookup_keybindings("workbench.action.quickOpenView").into_iter().filter(|item| item.keybinding.len() == 1).map(|item| item.keybinding[0].clone()).collect();
-            let input = workbench.quick_inputs.current_mut().expect("the view picker");
-            input.quick_navigate = keys;
-            input.held_modifiers = window.modifiers();
+            workbench.show_quick_access_navigating(views::PREFIX, "workbench.action.quickOpenView", crate::quick_input::ItemActivation::First, window, cx);
             Outcome::done()
         });
         self.commands.register("workbench.action.clearCommandHistory", |workbench, _, window, cx| workbench.clear_command_history(window, cx));
@@ -247,6 +245,25 @@ impl Workbench {
 
     pub(super) fn show_quick_access(&mut self, value: &str, preserve_value: bool, include_help: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.show_quick_access_activating(value, preserve_value, include_help, crate::quick_input::ItemActivation::First, window, cx);
+    }
+
+    /// `quickAccess.show(prefix, { quickNavigateConfiguration: { keybindings }, itemActivation })` with `command`'s
+    /// one-chord keybindings: releasing one of their modifiers accepts the active item, and the input is hidden when
+    /// no picker was showing (quickAccess.ts `hideInput`). A visible picker of the same provider is kept as it is.
+    pub(super) fn show_quick_access_navigating(&mut self, value: &str, command: &str, item_activation: crate::quick_input::ItemActivation, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.quick_inputs.current().filter(|input| matches!(self.quick_inputs.owner(input.id), Some(Owner::QuickAccess(_)))).map(|input| input.id);
+        self.show_quick_access_activating(value, false, false, item_activation, window, cx);
+        let keys = self.quick_navigate_keys(command);
+        let Some(input) = self.quick_inputs.current_mut().filter(|input| Some(input.id) != visible) else { return };
+        input.quick_navigate = keys;
+        input.held_modifiers = window.modifiers();
+        input.hide_input = visible.is_none();
+        self.flush_quick_input_events(window, cx);
+    }
+
+    /// `keybindingService.lookupKeybindings(command)` as a quick navigation takes them: the one-chord ones.
+    pub(super) fn quick_navigate_keys(&self, command: &str) -> Vec<crate::keybindings::Chord> {
+        self.keybindings.resolver.lookup_keybindings(command).into_iter().filter(|item| item.keybinding.len() == 1).map(|item| item.keybinding[0]).collect()
     }
 
     /// `QuickAccessController.show`: reuses a visible picker of the same provider, else fills a new one, its first
@@ -609,6 +626,11 @@ pub fn is_files_picker(value: &str) -> bool {
 
 pub fn is_views_picker(value: &str) -> bool {
     Provider::for_value(value) == Provider::Views
+}
+
+/// The `edt` providers' `contextKey`, `inEditorsPicker`.
+pub fn is_editors_picker(value: &str) -> bool {
+    matches!(Provider::for_value(value), Provider::Editors(_))
 }
 
 /// `adjustValueSelection`: the caret at the end when the value is kept, else everything after the prefix selected.

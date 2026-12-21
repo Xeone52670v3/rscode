@@ -19,7 +19,8 @@ const RUNTIME_STATUS: &str = "runtimeStatus";
 
 /// The registered features' ids and labels; the chat, language model and MCP ones are removed with AI.
 type Feature = (&'static str, fn() -> Cow<'static, str>);
-const FEATURES: [Feature; 17] = [
+const LANGUAGE_SERVERS: &str = "zedLanguageServers";
+const FEATURES: [Feature; 18] = [
     ("jsonValidation", || localize_key(Some("vs/workbench/api/common/jsonValidationExtensionPoint#jsonValidation"), "JSON Validation")),
     ("debuggers", || localize_key(Some("vs/workbench/contrib/debug/common/debugSchemas#debuggers"), "Debuggers")),
     ("enabledApiProposals", || localize_key(Some("vs/workbench/services/extensions/common/extensionsProposedApi#enabledProposedAPIs"), "API Proposals")),
@@ -36,6 +37,7 @@ const FEATURES: [Feature; 17] = [
     ("views", || localize_key(Some("vs/workbench/api/browser/viewsExtensionPoint#views"), "Views")),
     ("authentication", || localize_key(Some("vs/workbench/contrib/authentication/browser/authentication.contribution#authentication"), "Authentication")),
     ("notebooks", || localize_key(Some("vs/workbench/contrib/notebook/browser/notebookExtensionPoint#notebooks"), "Notebooks")),
+    (LANGUAGE_SERVERS, || "Language Servers".into()),
     ("notebookRenderer", || localize_key(Some("vs/workbench/contrib/notebook/browser/notebookExtensionPoint#notebookRenderer"), "Notebook Renderers")),
 ];
 
@@ -72,6 +74,7 @@ fn should_render(manifest: &Value, feature: &str) -> bool {
         "activationEvents" => truthy(&manifest["activationEvents"]),
         "enabledApiProposals" => [&manifest["originalEnabledApiProposals"], &manifest["enabledApiProposals"]].iter().any(|proposals| proposals.as_array().is_some_and(|proposals| !proposals.is_empty())),
         "themes" => ["themes", "iconThemes", "productIconThemes"].iter().any(|key| truthy(&contributes[key])),
+        LANGUAGE_SERVERS => manifest[exthost::zed_manifest::MANIFEST_KEY]["language_servers"].as_object().is_some_and(|servers| !servers.is_empty()),
         _ => truthy(&contributes[feature]),
     }
 }
@@ -168,6 +171,20 @@ pub(super) fn feature_data(manifest: &Value, feature: &str) -> FeatureData {
         "notebookRenderer" => {
             let mime_types = |item: &Value| items(&item["mimeTypes"]).into_iter().map(|mime| mime.as_str().unwrap_or_default()).collect::<Vec<_>>().join(",");
             sorted_table(&contributes["notebookRenderer"], "displayName", vec![localize_key(Some("vs/workbench/contrib/notebook/browser/notebookExtensionPoint#Notebook renderer name"), "Name"), localize_key(Some("vs/workbench/contrib/notebook/browser/notebookExtensionPoint#Notebook mimetypes"), "Mimetypes")], &[field("displayName"), Box::new(mime_types)])
+        }
+        LANGUAGE_SERVERS => {
+            let servers = manifest[exthost::zed_manifest::MANIFEST_KEY]["language_servers"].as_object().cloned().unwrap_or_default();
+            let rows = servers
+                .iter()
+                .map(|(id, server)| {
+                    let mut languages: Vec<&str> = items(&server["languages"]).into_iter().filter_map(Value::as_str).collect();
+                    if let Some(language) = server["language"].as_str().filter(|language| !languages.contains(language)) {
+                        languages.insert(0, language);
+                    }
+                    vec![Cell::Text(id.clone()), Cell::Text(languages.join(", "))]
+                })
+                .collect();
+            table(vec!["ID".into(), "Languages".into()], rows)
         }
         _ => table(Vec::new(), Vec::new()),
     }

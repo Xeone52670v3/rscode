@@ -214,7 +214,8 @@ fn format_on_save_formats_after_trimming_and_before_the_final_newline(cx: &mut T
     assert_eq!(asked.len(), 1);
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a=1  ", "the write waits for the formatter");
     cx.run_until_parked();
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a = 1\n");
+    let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), format!("a = 1{eol}"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

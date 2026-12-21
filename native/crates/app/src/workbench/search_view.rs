@@ -691,6 +691,10 @@ impl Workbench {
                 let key = key.clone();
                 cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.search_row_clicked(&key, event.click_count(), event.modifiers(), window, cx))
             })
+            .on_mouse_up(MouseButton::Middle, {
+                let key = key.clone();
+                cx.listener(move |workbench, _: &gpui::MouseUpEvent, window, cx| workbench.search_row_middle_clicked(&key, window, cx))
+            })
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_search_context_menu(&key, event.position, window, cx)));
         // A uniform list sizes its items to their content; the wrapper takes the list's width.
         div().w_full().h(px(22.)).px(px(self.pane_row_inset())).flex().child(row).into_any_element()

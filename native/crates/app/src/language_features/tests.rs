@@ -57,6 +57,21 @@ fn ordered_sorts_by_score_then_builtin_then_newest() {
     assert_eq!(handles(&features), [7]);
 }
 
+/// languageFeatureRegistry.ts `_matchScore` with `shouldSynchronizeModel` false: the Welcome page is no model of the
+/// host, so an extension's `*` or `plaintext` provider is not asked about it (rscode#535); one with
+/// `hasAccessToAllModels` still is.
+#[test]
+fn an_extension_provider_is_not_asked_about_the_welcome_page() {
+    let mut features = LanguageFeatures::default();
+    features.register("$registerCodeLensSupport", vec![json!(1), json!([{ "language": "*" }])]);
+    features.register("$registerCodeLensSupport", vec![json!(2), json!(["plaintext"])]);
+    features.register("$registerCodeLensSupport", vec![json!(3), json!([{ "language": "*", "hasAccessToAllModels": true }])]);
+    let handles = |uri: &Value| features.ordered("$registerCodeLensSupport", &Candidate { uri, language: "plaintext" }).iter().map(|registration| registration.handle).collect::<Vec<_>>();
+    let welcome = json!({ "scheme": crate::workbench::welcome_page::WALKTHROUGH_SCHEME, "authority": "", "path": "vscode_getting_started_page" });
+    assert_eq!(handles(&welcome), [3]);
+    assert_eq!(handles(&file("/notes.txt")), [2, 3, 1]);
+}
+
 /// extHost.protocol.ts `MainThreadLanguageFeaturesShape`: each `$register*` method's arguments land in the named
 /// field of their position.
 #[test]

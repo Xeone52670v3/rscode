@@ -18,6 +18,10 @@ pub const STORAGE_KEY: &str = "history.recentlyOpenedPathsList";
 const MAX_TOTAL_RECENT_ENTRIES: usize = 500;
 /// `COMMON_FILES_FILTER`: files git opens that are no documents of the user's.
 const COMMON_FILES_FILTER: [&str; 3] = ["COMMIT_EDITMSG", "MERGE_MSG", "git-rebase-todo"];
+/// `MAX_MACOS_DOCK_RECENT_WORKSPACES`: folders and workspaces win over files...
+const MAX_DOCK_WORKSPACES: usize = 7;
+/// ...`MAX_MACOS_DOCK_RECENT_ENTRIES_TOTAL`.
+const MAX_DOCK_ENTRIES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -109,7 +113,7 @@ pub fn add(shared: &mut Storage, entries: Vec<Value>) {
     for entry in entries {
         let is_file = kind(&entry) == Some(Kind::File);
         let list = if is_file { &mut added.files } else { &mut added.workspaces };
-        let filtered = is_file && path(&entry).is_some_and(|path| path.file_name().is_some_and(|name| COMMON_FILES_FILTER.iter().any(|filter| name == *filter)));
+        let filtered = is_file && path(&entry).is_some_and(|path| is_common_file(&path));
         if !filtered && !contains(list, &entry) {
             list.push(entry);
         }
@@ -149,6 +153,41 @@ pub fn remove(shared: &mut Storage, uris: &[&str]) {
 /// `clearRecentlyOpened`.
 pub fn clear(shared: &mut Storage) {
     save(shared, &RecentlyOpened::default());
+}
+
+/// `updateMacOSRecentDocuments`: the Dock's recent documents, each with whether it is a directory (`is_dir`, `None`
+/// for a path that is gone), in the order they are added. The menu grows upwards, so the most recent comes last; files
+/// go in before folders and workspaces, so a low system limit (System Settings, Desktop & Dock) keeps the folders.
+pub fn dock_documents(recent: &RecentlyOpened, is_dir: impl Fn(&Path) -> Option<bool>) -> Vec<(PathBuf, bool)> {
+    let existing = |path: PathBuf| is_dir(&path).map(|dir| (path, dir));
+    let workspaces: Vec<_> = recent.workspaces.iter().filter_map(path).filter_map(existing).take(MAX_DOCK_WORKSPACES).collect();
+    let files = recent.files.iter().filter_map(path).filter(|file| !is_common_file(file) && !workspaces.iter().any(|(path, _)| path == file));
+    let files: Vec<_> = files.filter_map(existing).take(MAX_DOCK_ENTRIES - workspaces.len()).collect();
+    files.into_iter().rev().chain(workspaces.into_iter().rev()).collect()
+}
+
+/// `app.clearRecentDocuments` and `app.addRecentDocument` of each document: the list App Exposé shows under the
+/// app's windows and the Dock menu above its items.
+#[cfg(all(not(test), target_os = "macos"))]
+pub fn set_dock_documents(documents: &[(PathBuf, bool)]) {
+    use objc2_app_kit::NSDocumentController;
+    use objc2_foundation::{NSString, NSURL};
+    let mtm = objc2::MainThreadMarker::new().expect("the recent documents are set on the main thread");
+    let controller = NSDocumentController::sharedDocumentController(mtm);
+    // SAFETY: on the main thread; the action ignores its sender, which is nil.
+    unsafe { controller.clearRecentDocuments(None) };
+    for (path, dir) in documents {
+        // `isDirectory` given, so NSURL does not read the disk.
+        controller.noteNewRecentDocumentURL(&NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path.to_string_lossy()), *dir));
+    }
+}
+
+/// Tests leave the machine's Dock alone; Linux and Windows have no Dock.
+#[cfg(any(test, not(target_os = "macos")))]
+pub fn set_dock_documents(_documents: &[(PathBuf, bool)]) {}
+
+fn is_common_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| COMMON_FILES_FILTER.iter().any(|filter| name == *filter))
 }
 
 /// `mergeEntriesFromStorage`: a stored entry already present lends its label to the new one.

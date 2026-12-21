@@ -380,16 +380,19 @@ fn a_modifier_pressed_together_with_another_key_is_not_a_press(cx: &mut TestAppC
 /// modifiers go up.
 #[gpui::test]
 fn a_single_modifier_chord_lets_the_modifier_release_through(cx: &mut TestAppContext) {
-    let (workbench, cx, calls) = workbench_with(vec![kb_item("meta meta", "metaCommand", None)], cx);
+    // The terminal's link modifier: Cmd on macOS, Ctrl elsewhere.
+    let key = if crate::keybindings::OS == crate::keybindings::Os::Macintosh { "meta meta" } else { "ctrl ctrl" };
+    let held = crate::keybindings::ctrl_cmd_key();
+    let (workbench, cx, calls) = workbench_with(vec![kb_item(key, "linkModifierCommand", None)], cx);
     focus_an_element(&workbench, cx);
     let link_modifier = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.terminal_view.link_modifier);
-    assert_eq!(tap(meta(), cx, &calls), Vec::<String>::new());
+    assert_eq!(tap(held, cx, &calls), Vec::<String>::new());
     assert!(!link_modifier(cx));
-    cx.simulate_modifiers_change(meta());
+    cx.simulate_modifiers_change(held);
     assert!(link_modifier(cx), "the terminal's link modifier is down");
     cx.simulate_modifiers_change(gpui::Modifiers::none());
     cx.run_until_parked();
-    assert_eq!(calls.borrow_mut().drain(..).map(|(id, _)| id).collect::<Vec<_>>(), ["metaCommand"]);
+    assert_eq!(calls.borrow_mut().drain(..).map(|(id, _)| id).collect::<Vec<_>>(), ["linkModifierCommand"]);
     assert!(!link_modifier(cx), "the terminal saw the modifier go up");
 }
 

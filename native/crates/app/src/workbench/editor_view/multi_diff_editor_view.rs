@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use gpui::{AnyElement, BoxShadow, Context, Div, FontWeight, Rgba, StyledText, Window, canvas, div, point, prelude::*, px};
 use serde_json::{Value, json};
 
-use super::diff_editor_view::{char_ranges, diagonal_fill};
+use super::diff_editor_view::{char_ranges_with, diagonal_fill};
 use super::diff_gutter::{GutterItem, HunkAction, hunk_context};
 use super::unchanged_regions_view::{BAR_BOX, bar_cursor};
 use crate::diff_editor::unchanged_regions::{RevealPreference, UnchangedDrag};
@@ -923,7 +923,8 @@ impl Workbench {
                 let tops = side_line_tops(&rows, side, editor.document().lines.len(), line_height, variant.placeholder_height);
                 // `getBottomForLineNumber(lineCount)`: the room is measured from the end of the last line.
                 let content_bottom = tops.iter().rev().find_map(|top| *top).map_or(0., |top| top + line_height);
-                let viewport = Viewport { width: width - content_left, height: file_height - variant.header_height - variant.content_bottom_padding, char_width: metrics.char_width, line_height, top_whitespace: 0., ..self.editors.viewport };
+                // diffEditorItemTemplate.ts: `scrollBeyondLastLine: false`.
+                let viewport = Viewport { width: width - content_left, height: file_height - variant.header_height - variant.content_bottom_padding, char_width: metrics.char_width, line_height, top_whitespace: 0., scroll_beyond_last_line: false, ..self.editors.viewport };
                 let room = Span { top: input.scroll_top - top, bottom: input.scroll_top - top + input.view_height.get() };
                 // `getScrollableHeight`: the widgets reach as far below the content as the window is tall.
                 let host = FloatingHost { model_id: editor.model_id, viewport, scroll: Scroll::default(), scrollable_height: content_bottom + window_height, tops: Some(tops), room: Some(room) };
@@ -1750,7 +1751,8 @@ impl Workbench {
         if let Some(change) = change {
             content = content.children(self.line_background(side));
             if let (Some(model), Some(text), false) = (model, text, change.modified.is_empty()) {
-                let ranges = char_ranges(change, side, line_number, text, model.document().indentation.tab_size, metrics.char_width, true);
+                let layout = model.model_text_layout(index);
+                let ranges = char_ranges_with(change, side, line_number, text.chars().count(), metrics.char_width, true, |column| layout.text_x_at(column));
                 content = content.children(ranges.into_iter().map(|(left, width)| self.char_background(side, left, width)));
             }
         }

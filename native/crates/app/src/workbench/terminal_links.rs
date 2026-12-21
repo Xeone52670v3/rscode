@@ -1,4 +1,4 @@
-//! terminalContrib/links: Cmd+click (the `editor.multiCursorModifier` opposite) on a URL or a file path in the
+//! terminalContrib/links: Cmd+click (Ctrl+click off macOS; the `editor.multiCursorModifier` opposite) on a URL or a file path in the
 //! terminal opens it, URLs through terminalUriLinkDetector.ts and paths with their line and column suffix through
 //! terminalLocalLinkDetector.ts. Links are read from the whole wrapped line; the hovered link is underlined while
 //! the modifier is down and shows terminalLinkManager.ts's hover ("Follow link (cmd + click)"). Links of
@@ -18,6 +18,7 @@ use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::editor::marker_decorations::validate;
 use crate::editor::{Selection, VerticalReveal};
+use crate::keybindings::{OS, Os, ctrl_cmd};
 use crate::link_computer::compute_links;
 use crate::terminal::link_parsing::detect_links;
 use crate::workbench::editor_options::MULTI_CURSOR_MODIFIER;
@@ -190,13 +191,18 @@ impl Workbench {
     }
 
     pub(super) fn terminal_link_modifier(&self, modifiers: Modifiers) -> bool {
-        // `editor.multiCursorModifier` alt (the default) makes Cmd the link modifier.
-        if self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd" { modifiers.alt } else { modifiers.platform }
+        // `editor.multiCursorModifier` alt (the default) makes Cmd the link modifier, Ctrl off macOS.
+        if self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd" { modifiers.alt } else { ctrl_cmd(OS, modifiers) }
     }
 
     /// `_getLinkHoverString`: "[Follow link](target) (cmd + click)", the click label after the modifier.
     fn terminal_link_hover_text(&self, hovered: &HoveredLink) -> String {
-        let click = if self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd" { crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkAlt.mac"), "option + click") } else { crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkCmd"), "cmd + click") };
+        let click = match (self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd", OS == Os::Macintosh) {
+            (true, true) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkAlt.mac"), "option + click"),
+            (true, false) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkAlt"), "alt + click"),
+            (false, true) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkCmd"), "cmd + click"),
+            (false, false) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkCtrl"), "ctrl + click"),
+        };
         // The hover's markdown only links schemes, so a path links through its file URI. Terminal output is
         // untrusted: characters that could end the link and start another are percent-encoded.
         let (target, label) = match &hovered.link {

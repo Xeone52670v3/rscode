@@ -178,3 +178,81 @@ fn toggle_problems_gives_the_editor_the_focus(cx: &mut TestAppContext) {
     // Windows cannot remove a folder while the live workbench holds a file in it.
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// sidebarActions.ts `FocusSideBarAction` (Ctrl+0, Cmd+0 on macOS): the side bar's active view takes the focus; a
+/// hidden side bar shows first.
+#[gpui::test]
+fn ctrl_0_shows_and_focuses_the_side_bar(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-ctrl-0-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    let workspace = Workspace::open(dir.clone());
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), Some(workspace), Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        let storage = Arc::new(Mutex::new(Storage::in_memory()));
+        workbench.restore_profile_state(storage.clone(), storage);
+        workbench
+    });
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.txt"), true, window, cx));
+    let key = if crate::keybindings::OS == crate::keybindings::Os::Macintosh { "cmd-0" } else { "ctrl-0" };
+    let focused = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.focused_part(window, cx));
+    assert_eq!(focused(cx), Some(FocusPart::Editor));
+    cx.simulate_keystrokes(key);
+    cx.run_until_parked();
+    assert_eq!(focused(cx), Some(FocusPart::SideBar));
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("workbench.action.closeSidebar", Vec::new(), window, cx));
+        workbench.focus_group(workbench.editors.id, window, cx);
+    });
+    cx.run_until_parked();
+    let visible = workbench.read_with(cx, |workbench, _| workbench.is_part_visible(crate::workbench::layout::Part::SideBar));
+    assert!(!visible);
+    cx.simulate_keystrokes(key);
+    cx.run_until_parked();
+    let visible = workbench.read_with(cx, |workbench, _| workbench.is_part_visible(crate::workbench::layout::Part::SideBar));
+    assert!(visible, "a hidden side bar shows");
+    assert_eq!(focused(cx), Some(FocusPart::SideBar));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// contextkeys.ts `PanelFocusContext`: `panelFocus` holds while the focus is in the panel, not in the editor or the
+/// status bar, so the editor context menu's Open Disassembly View (`!panelFocus`) reads where the focus is.
+#[gpui::test]
+fn panel_focus_holds_while_the_focus_is_in_the_panel(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-panel-focus-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    let workspace = Workspace::open(dir.clone());
+    // The default panel, as `f6_walks_the_visible_parts` walks it. With the Output view as the active panel and no
+    // output channel, F6 left the focus in the editor.
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), Some(workspace), Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        let storage = Arc::new(Mutex::new(Storage::in_memory()));
+        workbench.restore_profile_state(storage.clone(), storage);
+        workbench
+    });
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.txt"), true, window, cx));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.togglePanel", Vec::new(), window, cx)));
+    workbench.update_in(cx, |workbench, window, cx| workbench.focus_group(workbench.editors.id, window, cx));
+    cx.run_until_parked();
+    let panel_focus = |cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| (workbench.focused_part(window, cx), workbench.key_context(window).get("panelFocus").cloned()))
+    };
+    use FocusPart::*;
+    assert_eq!(panel_focus(cx), (Some(Editor), Some(false.into())));
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(panel_focus(cx), (Some(Panel), Some(true.into())));
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(panel_focus(cx), (Some(StatusBar), Some(false.into())));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -145,7 +145,7 @@ fn content_pattern(input: &Value, options: &Value) -> PatternInfo {
     let smart_case_upper = options["isSmartCase"] == true && contains_uppercase_character(&pattern, is_reg_exp);
     PatternInfo {
         is_case_sensitive: smart_case_upper || flag("isCaseSensitive"),
-        is_multiline: flag("isMultiline") || (is_reg_exp && is_multiline_regex_source(&pattern)),
+        is_multiline: flag("isMultiline") || if is_reg_exp { is_multiline_regex_source(&pattern) } else { pattern.contains('\n') },
         is_word_match: flag("isWordMatch"),
         is_reg_exp,
         pattern,
@@ -304,5 +304,9 @@ mod tests {
         let pattern = content_pattern(&json!({ "pattern": "a\nb", "isRegExp": true }), &json!({}));
         assert_eq!(pattern.pattern, "a\\nb");
         assert!(pattern.is_multiline);
+        for (text, multiline) in [("a\nb", true), (r"a\nb", false)] {
+            let pattern = text_query(&json!({ "pattern": text, "isRegExp": false }), &[], &json!({}), &settings).content_pattern.unwrap();
+            assert_eq!(pattern.is_multiline, multiline, "{text:?}");
+        }
     }
 }

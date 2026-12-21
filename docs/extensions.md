@@ -91,7 +91,7 @@ The signature is not upstream's scheme. Upstream checks a PKCS#7 signature chain
 
 ## Stores
 
-The setting `extensions.stores` (application scope, so a workspace cannot add a store) lists the stores beside the product's, each `{ id, name, type, url, enabled, verify }`. Its default, the product's stores, is Open VSX alone (`open-vsx`); `port/product.json` `extensionStores` holds the same list, and `the_product_stores_are_the_setting_default` keeps the two equal. `exthost/src/stores/mod.rs::Stores::from_settings` builds the stores:
+The setting `extensions.stores` (application scope, so a workspace cannot add a store) lists the stores beside the product's, each `{ id, name, type, url, enabled, verify }`. The defaults are Open VSX (`open-vsx`) and Zed Community (`zed-community`). `port/product.json` `extensionStores` holds the same list, and `the_product_stores_are_the_setting_default` keeps the two equal. `exthost/src/stores/mod.rs::Stores::from_settings` builds the stores:
 
 | Question | Answer | Where |
 |---|---|---|
@@ -116,11 +116,54 @@ The Extensions view searches every enabled store at once (`extensions_view.rs::l
 | `@store:` | `@store:"<name>"` or `@store:<id>` narrows a search, the recommendations and an installed query to one enabled store; Filter > Store (shown with more than one enabled store) types it. | `Query::store`, `Workbench::parse_query`, `manage_stores.rs::register_store_searches` |
 | Installs | A row's Install button and dropdown pass its store (`extensions.install` with `[id, false, store]`); the manage menu passes the store of its row (`ExtensionsViewlet::menu_store`, cleared when the menu closes); Install Specific Version lists and installs from the row's store. | `install_dropdown`, `install_another_version` |
 | Extension page | More Info has `Store` (the name, `(disabled)` after a disabled one, or `removed`). | `extension_editor.rs` |
-| Extensions: Manage Stores... | `workbench.extensions.action.manageStores`, also in the view's `...` menu: a multi-select pick of every store, checked when enabled. Accepting writes only the difference from the product: a product store gets an entry only while it is off. A store the user added has Remove Store, after a dialog when extensions of this profile came from it. | `show_manage_stores`, `set_enabled`, `remove_store` |
+| Extensions: Manage Stores... | `workbench.extensions.action.manageStores`, also in the view's `...` menu: a multi-select pick of every store, checked when enabled. Use **Move Up** and **Move Down** to change priority. Accept to save the order and checked stores together. Escape discards pending changes. A store the user added has Remove Store, after a dialog when extensions of this profile came from it. | `show_manage_stores`, `set_enabled`, `remove_store` |
 | Add Store... | The pick's button: a URL `is_store_url` accepts, probed in the background (`Stores::probe`), a name defaulting to the host, an id from the host, then a confirmation; a store that signs nothing joins with `verify: "none"` and the confirmation says the check is lost. | `add_store_event`, `new_store`, `confirm_store` |
 | settings.json | A store turned to `verify: "none"` by hand is announced by a warning notification. | `extension_management.rs::stores_changed` |
 
-Trusted publishers (`extensions.trustedPublishers`) are keyed by `GalleryExtension::publisher_trust_key`: a product or policy store's key is upstream's bare publisher; a store the user added prefixes the store's host (`<host[:port]>/<publisher>`, `Store::publisher_authority`), so a publisher name on one added store is never trusted on another. The trust dialog names that host (`split_trust_key`).
+Trusted publishers (`extensions.trustedPublishers`) are keyed by `GalleryExtension::publisher_trust_key`: Zed Community uses `github.com/<owner>`, other product and policy stores use upstream's bare publisher, and a store the user added prefixes the store's host (`<host[:port]>/<publisher>`, `Store::publisher_authority`), so a publisher name on one added store is never trusted on another. The trust dialog names that host (`split_trust_key`).
+
+### Store priority
+
+In **Extensions: Manage Stores...**, move the preferred store to the top. For example, move **Zed Community** above **Open VSX** to ask it first when installing by ID. The first enabled store with the requested extension wins. Choosing Install on a particular search result uses that row’s store. Changing the order keeps installed extensions on their original update source.
+
+The default text search takes one result from each store in priority order, then repeats. Explicit sorting and the empty search still rank by their sort key. To set the same priority in settings.json, list every store in the desired order. Product entries can inherit all fields by specifying only their IDs. Omitted product stores precede the entries in the list.
+
+```json
+{
+  "extensions.stores": [
+    { "id": "zed-community" },
+    { "id": "open-vsx" }
+  ]
+}
+```
+
+## Zed extensions
+
+Search for `@store:zed-community` in Extensions to browse the public theme catalog or install a theme from the command line with `--install-extension zed.catppuccin`. To turn it off, clear **Zed Community** in **Extensions: Manage Stores...**. The store uses a reviewed subset of [the community index](https://github.com/zed-industries/extensions). Each editor build includes one version per theme extension. Registry policies still replace the default list.
+
+The catalog search runs locally. Opening details can load a README from GitHub. On installation, `exthost/src/stores/zed/catalog.rs::package` fetches the manifest, license and themes from the author's pinned GitHub commit and verifies every SHA-256 digest before packaging. The editor uses no hosted Zed API. This catalog excludes executable code and compiled grammars.
+
+To refresh the snapshot, run `bun port/tools/extensions/zed-catalog.ts` with GitHub CLI access. Append theme IDs to add candidates. Review repository ownership, licenses, versions and file hashes in the diff. Run `port/tools/checks/cargo-test -p exthost public_catalog_live_packages --ignored` with network access to install each package into a temporary profile and check its theme contributions.
+
+### Additional registries
+
+Add a compatible registry through **Extensions: Manage Stores...** → **Add Store...** or in the application setting `extensions.stores`. A Zed registry serves built packages with `extension.toml` at the archive root. The installer accepts up to 512 MiB of unpacked file data. A source repository by itself cannot supply the compiled grammars and extension code.
+
+```json
+{
+  "extensions.stores": [
+    { "id": "my-zed", "name": "My Zed", "type": "zed", "url": "https://extensions.example.org", "verify": "none" }
+  ]
+}
+```
+
+Replace the example URL with a registry you trust and have permission to use. Zed packages are unsigned. Add Store asks before saving the exception. A manual entry must explicitly set `verify` to `none`. Search with `@store:my-zed`, or install by identifier with `--install-extension zed.toml`. Updates follow the saved store id. Disabling the store stops its updates and keeps installed packages.
+
+`exthost/src/stores/zed.rs::ZedStore` queries the registry and downloads a gzip tar archive. `exthost/src/extension_management.rs::UserExtensions::install_gallery` checks the id and version and extracts to a temporary directory. `exthost/src/zed_manifest.rs::scan` converts declarative contributions to the same descriptions consumed by the workbench. Themes, file icons, snippets and language configurations work in Restricted Mode. A Zed tree-sitter grammar fills in when no TextMate grammar is registered and provides document symbols from its outline query. Embedded-language injections are unsupported. AI contributions and context servers are omitted.
+
+The WASM host in `native/crates/zed_extensions` implements Zed extension APIs through 0.8.0. In trusted workspaces `app/src/workbench/zed_code.rs::Workbench::zed_target` supplies the component for a command. The built-in `port/extensions/zed-support` uses the VS Code language client and registers debug adapter factories. Trusting a workspace lets these extensions download and launch native programs. The WASM runtime does not sandbox those programs.
+
+For tests install the fixture target with `cd native && rustup target add wasm32-wasip2`. From the repository root run `port/tools/checks/cargo-test -p exthost zed`, `port/tools/checks/cargo-test -p zed_extensions`, `port/tools/checks/cargo-test -p app zed` and `bun test port/extensions/zed-support`. After building the extension host run `port/tools/checks/cargo-test -p app --ignored the_bridge`.
 
 ## Built-in extensions
 
@@ -141,3 +184,11 @@ The built-ins are upstream's `extensions/` folder, run as they are. `exthost/src
 - `port/tools/checks/cargo-test -p app manage_stores`: the merged search, error rows and Retry, no enabled store, `@store:`, Manage Stores, Remove Store, Add Store, installs from a row's store.
 - `port/tools/extensions/extensions-check` (on the Studio, after `port/tools/build/build-exthost`): packs the fixture VSIXs and installs and uninstalls them in a running app; `PORT_GALLERY=1` adds an install from Open VSX.
 - `exthost/src/bin/exthost-probe.rs` with `--install-vsix <file> --uninstall <id>`: the same against a host, without a window.
+
+## Signed static stores
+
+RSCode adds signed static indexes alongside the gallery protocol in upstream extensionGalleryService.ts. Follow the [registry guide](../registry/README.md) to build, sign, mirror and withdraw VSIX packages. A static entry in application settings uses type `static`, the full HTTPS index URL, its registry ID and an independently confirmed Ed25519 `publicKey`. Enterprise policy can supply these settings. A workspace cannot add a store.
+
+With a signed registry enabled, RSCode waits two minutes after opening a window before automatic checks that can fetch a signed index. This includes updates to extensions from that registry or a local VSIX, workspace recommendations and missing dependency lookups. Updates tied to Open VSX and Zed Community keep their normal schedule. Search or choose **Check for Extension Updates** to query immediately.
+
+Disable a source through **Extensions: Manage Stores...** or set its `enabled` field to false. Check the URL, public key, clock, signed revision and engine minimum if a query fails. If an update fails, restore service at the original source and retry it. A registry signature authenticates bytes from that source. Review the publisher before allowing code to run. The gallery exceptions for unsigned installation and disabled signature checks do not apply to static downloads.

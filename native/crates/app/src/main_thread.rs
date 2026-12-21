@@ -10,7 +10,7 @@ use exthost::extension_management::WindowExtensions;
 use exthost::main_thread::{MainThread, Path, serialized_error};
 use exthost::main_thread_files::{Providers, resource};
 use exthost::rpc::{Arg, Reply};
-use exthost::session::{CallResult, Session, URL_PROTOCOL};
+use exthost::session::{CallResult, ForwardedRequest, Session, URL_PROTOCOL};
 use files::FileSystem;
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
@@ -30,12 +30,29 @@ pub struct HostRequest {
     pub reply: Sender<Result<Value, Value>>,
 }
 
+type ReplySender = oneshot::Sender<Result<Value, Value>>;
+
+/// commandService.ts looks up the handler after activation. Keep the completion behind
+/// the host's earlier $registerCommand calls, even if the session outruns the UI.
+pub enum HostEvent {
+    Request(ForwardedRequest),
+    CommandActivated(ReplySender, Result<Value, Value>),
+}
+
+pub struct PendingCall {
+    req: u32,
+    cancellable: bool,
+    command_activation: bool,
+    reply: ReplySender,
+}
+
 pub struct WorkbenchMainThread {
+    pub events: UnboundedSender<HostEvent>,
     pub requests: UnboundedSender<HostRequest>,
     pub messages: Receiver<HostMessage>,
     /// Host calls the workbench made with `HostSync::call`, waiting for their answer, and whether a dropped receiver
     /// still has to cancel the request.
-    pub waiting: Vec<(u32, bool, oneshot::Sender<Result<Value, Value>>)>,
+    pub waiting: Vec<PendingCall>,
     pub content_providers: ContentProviders,
     pub extensions: WindowExtensions,
 }
@@ -126,7 +143,7 @@ impl MainThread for WorkbenchMainThread {
     }
 
     fn polls(&self) -> bool {
-        self.waiting.iter().any(|(_, cancellable, _)| *cancellable)
+        self.waiting.iter().any(|call| call.cancellable)
     }
 
     fn flush(&mut self, session: &mut Session) {
@@ -157,6 +174,8 @@ impl MainThread for WorkbenchMainThread {
             if std::env::var_os("EXTHOST_TRACE").is_some() {
                 eprintln!("main> {}.{} {}", message.proxy, message.method, Value::Array(message.args.clone()));
             }
+            let command_activation = (message.proxy, message.method) == ("ExtHostExtensionService", "$activateByEvent")
+                && message.args.first().and_then(Value::as_str).is_some_and(|event| event.starts_with("onCommand:"));
             let req = if message.cancellable {
                 session.notify_cancellable(message.proxy, message.method, message.args)
             } else {
@@ -178,19 +197,24 @@ impl MainThread for WorkbenchMainThread {
                 }
             };
             match message.reply {
-                Some(reply) => self.waiting.push((req, message.cancellable, reply)),
+                Some(reply) => self.waiting.push(PendingCall { req, cancellable: message.cancellable, command_activation, reply }),
                 None => session.forget_result(req),
             }
         }
         let mut still_waiting = Vec::new();
-        for (req, cancellable, reply) in self.waiting.drain(..) {
-            match session.take_result(req) {
-                Some(result) => drop(reply.send(result)),
-                None if cancellable && reply.is_canceled() => {
-                    session.cancel(req);
-                    still_waiting.push((req, false, reply));
+        for mut call in self.waiting.drain(..) {
+            match session.take_result(call.req) {
+                Some(result) if call.command_activation => {
+                    let _ = self.events.unbounded_send(HostEvent::CommandActivated(call.reply, result));
                 }
-                None => still_waiting.push((req, cancellable, reply)),
+                Some(result) => drop(call.reply.send(result)),
+                None => {
+                    if call.cancellable && call.reply.is_canceled() {
+                        session.cancel(call.req);
+                        call.cancellable = false;
+                    }
+                    still_waiting.push(call);
+                }
             }
         }
         self.waiting = still_waiting;

@@ -20,6 +20,17 @@ pub fn report(extensions: &[ScannedExtension]) {
     semantic_token_types_and_modifiers(extensions, "semanticTokenModifiers", "semanticTokenModifier");
     semantic_token_scopes(extensions);
     notebooks(extensions);
+    zed_packages(extensions);
+}
+
+/// The problems the scan of a Zed package found in its files (`exthost::zed_manifest::MESSAGES_KEY`).
+fn zed_packages(extensions: &[ScannedExtension]) {
+    for extension in extensions {
+        for message in extension.description[exthost::zed_manifest::MESSAGES_KEY].as_array().into_iter().flatten() {
+            let severity = if message["severity"] == "warning" { Severity::Warning } else { Severity::Error };
+            crate::perf::extension_point_message(&extension.id, severity, message["message"].as_str().unwrap_or_default().to_owned());
+        }
+    }
 }
 
 /// notebookServiceImpl.ts: the `notebooks` handler of `_setupHandler` (the first contribution of a type wins), and

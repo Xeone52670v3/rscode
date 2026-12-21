@@ -11,6 +11,7 @@ use futures::channel::mpsc::UnboundedSender;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::keybindings::{OS, Os};
 use crate::theme::{Theme, ThemeKind};
 
 #[cfg(target_os = "linux")]
@@ -111,6 +112,21 @@ pub struct Webview {
     pending: Option<Vec<String>>,
 }
 
+/// The host page and its sibling resources. A Windows checkout reads the copy patched by build-exthost.
+/// copyAppFiles puts that same copy in the Windows package at the usual path.
+pub fn pre_dir(app_root: &Path) -> PathBuf {
+    pre_dir_on(app_root, OS)
+}
+
+fn pre_dir_on(app_root: &Path, os: Os) -> PathBuf {
+    let root = if os == Os::Windows && !crate::product::is_bundled(app_root) {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../out-exthost/build"))
+    } else {
+        app_root
+    };
+    root.join("src/vs/workbench/contrib/webview/browser/pre")
+}
+
 impl Webview {
     /// A hidden webview over `window` loading the host page; `origin` is the webview's `this.origin`, the salt of its host name.
     pub fn new(window: &gpui::Window, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
@@ -141,6 +157,20 @@ impl Webview {
         return self.native.native_element();
         #[cfg(not(target_os = "macos"))]
         None
+    }
+
+    /// `webviewEditor.ts` `claimWebview`: the panel's editor moved to a group of another window (an auxiliary
+    /// window's), and the element a webview made by `new_element` shows as only resolves in the window that made
+    /// it. The element is rebuilt for `window` around the same native webview, so the panel's body draws in the
+    /// window it moved to instead of going blank. A no-op off macOS, where webviews are placed views.
+    pub fn reattach(&mut self, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.native.reattach(window, cx);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, cx);
+            true
+        }
     }
 
     /// The focus handle that gives an element's view the keyboard (`element`).
@@ -189,9 +219,10 @@ impl Webview {
         self.send("focus", Value::Null);
     }
 
-    /// `webviewElement.ts` `cut`, `copy`, `paste`, `selectAll`, `undo`, `redo`. WebView2's Chromium runs the host page's
-    /// `execCommand` as Electron's does; WebKit's needs clipboard access that every page in the webview would get, so it
-    /// runs its own command.
+    /// `webviewElement.ts` `cut`, `copy`, `paste`, `selectAll`, `undo`, `redo`. WebKit runs its own editing commands
+    /// because enabling clipboard access for `execCommand` would grant it to every page in the view.
+    /// WebView2 handles paste shortcuts directly.
+    /// Paste from a menu still goes through `execCommand`, which WebView2 can reject.
     pub fn edit_command(&mut self, command: &str) {
         self.native.take_keyboard();
         #[cfg(target_os = "windows")]
@@ -937,6 +968,18 @@ mod tests {
     fn hashes_the_parent_origin_as_index_html_checks_it() {
         // index.html's inlined `parentOriginHash` run under Bun with the same arguments.
         assert_eq!(parent_origin_hash(PARENT_ORIGIN, "abc"), "003bfr8fddskskjr7sckuom7b7mci25b6n20ugb6ls6e92cu23f0");
+    }
+
+    #[test]
+    fn webview2_loads_the_paste_fix_in_a_checkout_and_a_package() {
+        let pre = "src/vs/workbench/contrib/webview/browser/pre";
+        let checkout = Path::new("upstream");
+        let package = Path::new(crate::product::BUNDLED_APP);
+        assert!(pre_dir_on(checkout, Os::Windows).ends_with(Path::new("out-exthost/build").join(pre)));
+        assert_eq!(pre_dir_on(package, Os::Windows), package.join(pre));
+        for os in [Os::Macintosh, Os::Linux] {
+            assert_eq!(pre_dir_on(checkout, os), checkout.join(pre));
+        }
     }
 
     #[test]

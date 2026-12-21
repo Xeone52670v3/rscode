@@ -1,13 +1,14 @@
 import { collections, downloadUrl } from "./branding.ts";
 
 export const origin = "https://rscode.app";
-export const publicPaths = ["/", "/branding/"] as const;
+export const publicPaths = ["/", "/branding/", "/sponsors/"] as const;
 
 export const screenshots = [downloadUrl("screenshot.png"), downloadUrl("screenshot-light.png")];
 
 export function sitemap() {
   const images = {
     "/": screenshots,
+    "/sponsors/": [downloadUrl("social-preview.png")],
     "/branding/": collections.flatMap(({ items }) =>
       items.flatMap(({ files }) =>
         files.filter(([file]) => !file.endsWith(".ico")).map(([file]) => downloadUrl(file)),
@@ -90,16 +91,21 @@ export function pageHead(
           image,
           inLanguage: "en",
           isPartOf: website,
-          ...(branding && {
+          ...(path !== "/" && {
             breadcrumb: {
               "@type": "BreadcrumbList",
               itemListElement: [
                 { "@type": "ListItem", position: 1, name: "RSCode", item: website.url },
-                { "@type": "ListItem", position: 2, name: "Branding", item: url },
+                {
+                  "@type": "ListItem",
+                  position: 2,
+                  name: branding ? "Branding" : "Sponsor RSCode",
+                  item: url,
+                },
               ],
             },
           }),
-          ...(!branding && {
+          ...(path === "/" && {
             mainEntity: {
               "@type": "SoftwareApplication",
               name: "RSCode",

@@ -1,5 +1,5 @@
 //! links.ts, getLinks.ts and links.css: the providers' links of the active model, underlined; with the
-//! multi-cursor modifier's opposite (Cmd with `editor.multiCursorModifier` alt) a link under the pointer turns
+//! multi-cursor modifier's opposite (Cmd, Ctrl off macOS, with `editor.multiCursorModifier` alt) a link under the pointer turns
 //! `editorLink.activeForeground` with a pointer cursor and a click opens it (`ClickLinkGesture`).
 
 use gpui::{Context, HighlightStyle, Hsla, Modifiers, Task, UnderlineStyle, Window, px};
@@ -12,6 +12,7 @@ use super::content_hover::{Anchor, Part, PartContent, Participant};
 use super::opener::{ContributedOpeners, OpenOptions, Target};
 use crate::commands::Outcome;
 use crate::editor::{ContentChanged, OpenEditor, Position, char_column, expand_tabs, utf16_column};
+use crate::keybindings::{OS, Os};
 use crate::language_features::Candidate;
 use crate::link_computer::compute_links;
 use crate::notifications::{Notification, Severity};
@@ -214,12 +215,10 @@ impl Workbench {
         }
     }
 
-    /// `hasTriggerModifier`: Cmd when the multi-cursor modifier is Alt, else Alt, and no other modifier counts.
+    /// `hasTriggerModifier`: Cmd (Ctrl off macOS) when the multi-cursor modifier is Alt, else Alt, and no other
+    /// modifier counts.
     fn link_trigger_modifier(&self, modifiers: Modifiers) -> bool {
-        match self.multi_cursor_modifier_is_cmd() {
-            true => modifiers.alt,
-            false => modifiers.platform,
-        }
+        self.link_modifiers(modifiers).0
     }
 
     /// `getLinkOccurrence`: the link whose range holds the position, edges included.
@@ -327,8 +326,12 @@ impl Workbench {
         }
         let text = &editor.document().lines[anchor.line];
         let column = utf16_column(text, anchor.start) + 1;
-        let use_meta_key = !self.multi_cursor_modifier_is_cmd();
-        let kb = if use_meta_key { crate::nls::localize_key(Some("vs/editor/contrib/links/browser/links#links.navigate.kb.meta.mac"), "cmd + click") } else { crate::nls::localize_key(Some("vs/editor/contrib/links/browser/links#links.navigate.kb.alt.mac"), "option + click") };
+        let kb = match (!self.multi_cursor_modifier_is_cmd(), OS == Os::Macintosh) {
+            (true, true) => crate::nls::localize_key(Some("vs/editor/contrib/links/browser/links#links.navigate.kb.meta.mac"), "cmd + click"),
+            (true, false) => crate::nls::localize_key(Some("vs/editor/contrib/links/browser/links#links.navigate.kb.meta"), "ctrl + click"),
+            (false, true) => crate::nls::localize_key(Some("vs/editor/contrib/links/browser/links#links.navigate.kb.alt.mac"), "option + click"),
+            (false, false) => crate::nls::localize_key(Some("vs/editor/contrib/links/browser/links#links.navigate.kb.alt"), "alt + click"),
+        };
         let mut parts = Vec::new();
         for link in &self.links.list {
             let line = anchor.line + 1;

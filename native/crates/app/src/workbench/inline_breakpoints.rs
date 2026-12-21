@@ -293,7 +293,9 @@ mod tests {
         assert_eq!(request["arguments"]["source"]["name"], "a.js");
         respond(&workbench, cx, &request, true, json!({ "breakpoints": [{ "line": 1, "column": 2 }, { "line": 1, "column": 10 }, { "line": 1, "column": 10 }, { "line": 1, "column": 40 }] }));
         assert_eq!(widgets(&workbench, &uri_string, cx), [(1, 10, "debug-breakpoint-disabled", false)]);
-        assert_eq!(placeholders(&workbench, cx), [(9, 10.8)]);
+        // debug-breakpoint-placeholder is 0.9em, measured here to a tenth of a pixel.
+        let width = workbench.read_with(cx, |workbench, _| (9. * workbench.active_editor_font_size()).round() / 10.);
+        assert_eq!(placeholders(&workbench, cx), [(9, width)]);
 
         click_widget(cx);
         let column = workbench.read_with(cx, |workbench, _| workbench.debug.model.breakpoints_in(&uri_string).filter_map(Breakpoint::column).collect::<Vec<_>>());
@@ -301,7 +303,7 @@ mod tests {
         let mut drawn = widgets(&workbench, &uri_string, cx);
         drawn.sort();
         assert_eq!(drawn.iter().map(|(line, column, _, has_breakpoint)| (*line, *column, *has_breakpoint)).collect::<Vec<_>>(), [(1, 2, true), (1, 10, true)]);
-        assert_eq!(placeholders(&workbench, cx), [(1, 0.), (9, 10.8)], "the line breakpoint's widget takes no room");
+        assert_eq!(placeholders(&workbench, cx), [(1, 0.), (9, width)], "the line breakpoint's widget takes no room");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -183,7 +183,7 @@ fn merged_store_pages_follow_the_sort_and_install_count_for_an_empty_query() {
 /// A store's total counts rows it then drops, so the pager stops once the pages asked cover the total.
 #[test]
 fn a_store_has_more_until_its_pages_cover_its_total() {
-    let paging = |pages_loaded: usize, total: usize| StorePaging { store: "open-vsx".into(), pages_loaded, total, error: None };
+    let paging = |pages_loaded: usize, total: usize| StorePaging { store: "open-vsx".into(), snapshot: None, pages_loaded, total, error: None };
     assert!(paging(1, PAGE_SIZE + 1).has_more());
     assert!(!paging(2, 2 * PAGE_SIZE).has_more(), "the second page was the last, however many rows it kept");
     assert!(!StorePaging { error: Some("offline".into()), ..paging(1, 3 * PAGE_SIZE) }.has_more());

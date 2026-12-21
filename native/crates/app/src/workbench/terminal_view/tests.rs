@@ -1445,3 +1445,29 @@ fn reusing_a_terminal_retires_its_smooth_scrolling_task(cx: &mut gpui::TestAppCo
         assert!(workbench.terminal_view.smooth_scrolling.is_empty());
     });
 }
+
+/// terminalInstance.ts `_setShellIntegrationContextKey` and `setShellType`: `terminalShellIntegrationEnabled` holds
+/// while the focused terminal's shell integration is VS Code's, not out of focus; `terminalShellType` is the active
+/// terminal's detected shell, unset while unknown.
+#[gpui::test]
+fn the_focused_terminal_tells_its_shell_integration_and_shell_type(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    // The state is set beside the read: the test's real shell reports its own process title and sequences meanwhile.
+    let keys = |vscode: bool, shell_type: Option<&'static str>, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, _| {
+            let id = workbench.terminal_view.group_instances()[0][0];
+            let instance = workbench.terminal_view.instance_mut(id).unwrap();
+            instance.shell_integration.vscode = vscode;
+            instance.shell_type = shell_type;
+            let context = workbench.key_context(window);
+            (context.get("terminalShellIntegrationEnabled").cloned(), context.get("terminalShellType").cloned())
+        })
+    };
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.terminal_view.focus, cx));
+    cx.run_until_parked();
+    assert_eq!(keys(false, None, cx), (Some(serde_json::json!(false)), None));
+    assert_eq!(keys(true, Some("bash"), cx), (Some(serde_json::json!(true)), Some(serde_json::json!("bash"))));
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+    cx.run_until_parked();
+    assert_eq!(keys(true, Some("zsh"), cx), (Some(serde_json::json!(false)), Some(serde_json::json!("zsh"))));
+}

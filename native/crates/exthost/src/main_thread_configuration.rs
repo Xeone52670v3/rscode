@@ -111,3 +111,41 @@ pub fn changed_args(settings: &Settings, send_scopes: bool, change: &Change) -> 
 fn file_path(uri: &Value) -> Option<PathBuf> {
     (uri["scheme"] == "file").then(|| PathBuf::from(config::uri::json_fs_path(uri)))
 }
+
+#[cfg(test)]
+mod tests {
+    use config::registry::Registry;
+
+    use super::*;
+
+    /// A profile with no user `settings.json` still carries an extension's `contributes.configuration` defaults to the
+    /// host: `configurationExtensionPoint.ts` registers them and `mainThreadConfiguration.ts` `_getConfigurationData`
+    /// sends the defaults model, so `workspace.getConfiguration('git').get('autoRepositoryDetection')` reads `true`
+    /// without any settings file (rscode#434 suspected the opposite).
+    #[test]
+    fn an_extension_s_declared_defaults_reach_the_initialize_data() {
+        let package = json!({
+            "name": "git",
+            "displayName": "Git",
+            "main": "./main",
+            "contributes": { "configuration": { "title": "Git", "properties": {
+                "git.enabled": { "type": "boolean", "scope": "resource", "default": true },
+                "git.autoRepositoryDetection": { "type": ["boolean", "string"], "enum": [true, false, "subFolders", "openEditors"], "default": true },
+                "git.repositoryScanMaxDepth": { "type": "number", "scope": "resource", "default": 1 },
+            } } },
+        });
+        let registry = Registry::with_extensions(&[("vscode.git", &package)]);
+        // A profile that holds no settings file at all, as a fresh install has, read from a path that never exists.
+        let settings = Arc::new(Mutex::new(Settings::load(registry, PathBuf::from("/nonexistent/User"), None)));
+        let configuration = MainThreadConfiguration::new(settings, false);
+        let data = configuration.configuration_data();
+        let git = &data["defaults"]["contents"]["git"];
+        assert_eq!(git["autoRepositoryDetection"], json!(true), "{data:#}");
+        assert_eq!((&git["enabled"], &git["repositoryScanMaxDepth"]), (&json!(true), &json!(1)));
+        // The keys list the host parses the model with names them too (`Configuration.parse`).
+        let keys = data["defaults"]["keys"].as_array().expect("the defaults model lists its keys");
+        assert!(keys.iter().any(|key| key == "git.autoRepositoryDetection"), "git.autoRepositoryDetection is not among the keys");
+        // The user layer is empty, so nothing shadows the default.
+        assert_eq!(data["userLocal"]["keys"], json!([]));
+    }
+}

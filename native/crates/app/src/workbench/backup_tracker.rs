@@ -3,12 +3,16 @@
 //! shutdown backs them all up for hot exit (`files.hotExit`), and the backups of the last session open as dirty
 //! editors in the background.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
+use futures::future::{FutureExt, Shared};
 use gpui::{App, Context, Task, Window};
 use serde_json::{Value, json};
 
@@ -18,26 +22,67 @@ use super::custom_documents::CUSTOM_EDITOR_SCHEME;
 use super::lifecycle::ShutdownReason;
 use super::notebooks::NotebookInput;
 use crate::backups;
-use crate::editor::{OpenEditor, TextDocument};
+use crate::editor::{OpenEditor, TextDocument, TextModel};
 use crate::uri::Uri;
 
 /// `BACKUP_SCHEDULE_DELAYS[AutoSaveMode.OFF]`.
 const BACKUP_DELAY: Duration = Duration::from_millis(1000);
+
+type TextKey = (String, PathBuf);
+type BackupOperation = Shared<oneshot::Receiver<()>>;
 
 #[derive(Default)]
 pub struct BackupTracker {
     /// `environmentService.backupPath`: `Backups/<workspace id>`; none while developing an extension.
     pub(super) home: Option<PathBuf>,
     /// The alternative version each backed up model had when its backup was written.
-    backed_up: HashMap<(String, PathBuf), u32>,
+    backed_up: HashMap<TextKey, u32>,
     /// The pending backup of each model and the version it is for.
-    pending: HashMap<(String, PathBuf), (u32, Task<()>)>,
+    pending: HashMap<TextKey, (u32, Task<()>)>,
+    writing: HashMap<TextKey, TextBackupWrite>,
     /// `suspendBackupOperations` while the shutdown handles modified working copies.
-    suspended: bool,
+    suspensions: usize,
     custom: DocumentBackups,
     notebooks: DocumentBackups,
     /// `pendingOperations` of the backup service: each backup being written holds its sender until it is done.
     operations: Vec<oneshot::Receiver<()>>,
+}
+
+struct TextBackup {
+    cancelled: Option<Arc<Mutex<bool>>>,
+    home: PathBuf,
+    resource: Uri,
+    content: String,
+    version: u32,
+    orphaned: bool,
+    resolved_stat: Option<(SystemTime, u64)>,
+}
+
+struct TextBackupWrite {
+    model: Weak<RefCell<TextModel>>,
+    cancellation: Option<Arc<Mutex<bool>>>,
+    operation: BackupOperation,
+}
+
+impl TextBackupWrite {
+    fn cancel(&mut self) {
+        if let Some(cancelled) = self.cancellation.take() {
+            *cancelled.lock().unwrap() = true;
+        }
+    }
+}
+
+impl TextBackup {
+    fn write(&self, path: &Path) -> bool {
+        let meta = if self.resource.scheme == "file" { file_meta(path, self.orphaned, self.resolved_stat) } else { None };
+        match backups::write_cancellable(&self.home, &self.resource, "", meta.as_ref(), self.content.as_bytes(), self.cancelled.as_deref()) {
+            Ok(written) => written,
+            Err(error) => {
+                eprintln!("[backup tracker] backing up {}: {error}", path.display());
+                false
+            }
+        }
+    }
 }
 
 /// The backups of one kind of document backed up through the extension host, by its resource as JSON and view type.
@@ -70,9 +115,13 @@ impl BackupTracker {
         done
     }
 
-    /// `joinBackups`: the backups being written now.
+    /// `joinBackups`: the custom document and notebook backups being written now.
     pub(super) fn take_operations(&mut self) -> Vec<oneshot::Receiver<()>> {
         std::mem::take(&mut self.operations)
+    }
+
+    pub(super) fn text_operations(&self) -> Vec<BackupOperation> {
+        self.writing.values().map(|write| write.operation.clone()).collect()
     }
 }
 
@@ -93,17 +142,34 @@ pub(super) fn backup_home(user_data: &Path, workspace: BackupWorkspace) -> PathB
         // backupMainService.ts `storeWorkspacesMetadata`: `folderUri.toString()`, any scheme.
         BackupWorkspace::Folder { id, folder } => ("folders", json!({ "folderUri": folder.to_string(false) }), id.to_owned()),
         BackupWorkspace::Empty(restored) => {
-            // `createEmptyWorkspaceIdentifier`: `Date.now()` plus up to a second at random.
-            let new_id = || {
-                let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis());
-                (millis + u128::from(rand_below_1000())).to_string()
-            };
-            let folder = restored.or_else(|| backups::empty_window_backups(user_data).into_iter().next()).unwrap_or_else(new_id);
+            let folder = restored.unwrap_or_else(|| empty_window_backup_folder(user_data, None, &[]));
             ("emptyWindows", json!({ "backupFolder": folder }), folder)
         }
     };
     backups::register(user_data, key, entry);
     user_data.join("Backups").join(folder)
+}
+
+/// windowsMainService.ts `openInBrowserWindow`: the backup folder of an empty window, known before the window loads
+/// so that its workspace storage is the one of that folder (workspace.ts `toWorkspaceIdentifier`): the restored
+/// window's own, else the first empty window backup of the last session that no open window holds (`in_use`), else
+/// a new folder (`createEmptyWorkspaceIdentifier`), so that two windows never share a folder or its storage.
+pub(crate) fn empty_window_backup_folder(user_data: &Path, restored: Option<&Path>, in_use: &[String]) -> String {
+    if let Some(name) = restored.and_then(Path::file_name) {
+        return name.to_string_lossy().into_owned();
+    }
+    // `createEmptyWorkspaceIdentifier`: `Date.now()` plus up to a second at random.
+    let new_id = || {
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis());
+        (millis + u128::from(rand_below_1000())).to_string()
+    };
+    backups::empty_window_backups(user_data).into_iter().find(|folder| !in_use.contains(folder)).unwrap_or_else(new_id)
+}
+
+/// The backup folders the open windows hold (`lifecycle.backups.home`), which `empty_window_backup_folder` skips.
+pub(crate) fn backup_folders_in_use(cx: &App) -> Vec<String> {
+    let windows = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>());
+    windows.filter_map(|handle| Some(handle.read(cx).ok()?.lifecycle.backups.home.as_ref()?.file_name()?.to_string_lossy().into_owned())).collect()
 }
 
 fn rand_below_1000() -> u32 {
@@ -209,7 +275,7 @@ impl Workbench {
     /// Runs from every frame: a changed dirty model schedules its backup, a model no longer dirty (saved, reverted,
     /// closed) loses it.
     pub(super) fn backup_models_changed(&mut self, cx: &mut Context<Self>) {
-        if self.lifecycle.backups.home.is_none() || self.lifecycle.backups.suspended {
+        if self.lifecycle.backups.home.is_none() || self.lifecycle.backups.suspensions != 0 {
             return;
         }
         let mut dirty = Vec::new();
@@ -218,22 +284,25 @@ impl Workbench {
             dirty.push(((document.scheme.clone(), document.path.clone()), model.alternative_version_id()));
         }
         let tracker = &mut self.lifecycle.backups;
-        let gone: Vec<(String, PathBuf)> = tracker.backed_up.keys().chain(tracker.pending.keys()).filter(|key| !dirty.iter().any(|(dirty, _)| dirty == *key)).cloned().collect();
+        let writing = tracker.writing.iter().filter_map(|(key, write)| (write.cancellation.is_some() && !tracker.backed_up.contains_key(key)).then_some(key));
+        let gone: Vec<_> = tracker.backed_up.keys().chain(tracker.pending.keys()).chain(writing).filter(|key| !dirty.iter().any(|(dirty, _)| dirty == *key)).cloned().collect();
         for key in gone {
             self.discard_backup(&key);
         }
         for (key, version) in dirty {
             let tracker = &self.lifecycle.backups;
-            if tracker.backed_up.get(&key) == Some(&version) || tracker.pending.get(&key).is_some_and(|(pending, _)| *pending == version) {
+            if tracker.backed_up.get(&key) == Some(&version) || tracker.writing.contains_key(&key) || tracker.pending.get(&key).is_some_and(|(pending, _)| *pending == version) {
                 continue;
             }
             let scheduled = key.clone();
             let task = cx.spawn(async move |workbench, cx| {
                 cx.background_executor().timer(BACKUP_DELAY).await;
-                let _ = workbench.update(cx, |workbench, _| {
-                    workbench.lifecycle.backups.pending.remove(&scheduled);
-                    workbench.backup_model(&scheduled);
-                });
+                let Ok(Some((snapshot, operation))) = workbench.update(cx, |workbench, _| workbench.start_text_backup(&scheduled)) else { return };
+                let path = scheduled.1.clone();
+                let version = snapshot.version;
+                let written = cx.background_executor().spawn(async move { snapshot.write(&path) }).await;
+                let _ = workbench.update(cx, |workbench, cx| workbench.finish_text_backup(scheduled, version, written, cx));
+                drop(operation);
             });
             self.lifecycle.backups.pending.insert(key, (version, task));
         }
@@ -323,32 +392,58 @@ impl Workbench {
         backups
     }
 
-    /// `doBackup` of one model: its text and, for a file, the stat it was read with.
-    fn backup_model(&mut self, key: &(String, PathBuf)) -> bool {
-        let Some(home) = self.lifecycle.backups.home.clone() else { return true };
-        let Some(model) = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty()) else { return true };
-        let resource = model_uri(model);
-        // `lastResolvedFileStat`: the stat the text was read with, so a restore can still see a later change on disk.
-        let resolved = self.text_files.stats.get(key).copied();
-        let meta = (key.0 == "file").then(|| file_meta(&key.1, self.text_files.orphaned.contains(&key.1), resolved)).flatten();
-        let content = model.document().lines.join(model.document().eol);
-        let version = model.alternative_version_id();
-        match backups::write(&home, &resource, "", meta.as_ref(), content.as_bytes()) {
-            Ok(()) => {
-                self.lifecycle.backups.backed_up.insert(key.clone(), version);
-                true
-            }
-            Err(error) => {
-                eprintln!("[backup tracker] backing up {}: {error}", key.1.display());
-                false
-            }
+    fn text_backup_snapshot(&self, key: &TextKey, model: &OpenEditor, home: &Path) -> TextBackup {
+        let document = model.document();
+        TextBackup {
+            cancelled: None,
+            home: home.to_owned(),
+            resource: model_uri(model),
+            content: document.lines.join(document.eol),
+            version: model.alternative_version_id(),
+            orphaned: self.text_files.orphaned.contains(&document.path),
+            // `lastResolvedFileStat`: capture it with the text so the writer cannot pick up a newer stat.
+            resolved_stat: self.text_files.stats.get(key).copied(),
         }
     }
 
-    fn discard_backup(&mut self, key: &(String, PathBuf)) {
+    fn start_text_backup(&mut self, key: &TextKey) -> Option<(TextBackup, oneshot::Sender<()>)> {
+        let (_, running) = self.lifecycle.backups.pending.remove(key)?;
+        let home = self.lifecycle.backups.home.as_deref()?;
+        let model = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty())?;
+        let mut snapshot = self.text_backup_snapshot(key, model, home);
+        snapshot.cancelled = Some(Arc::default());
+        let (done, operation) = oneshot::channel();
+        let write = TextBackupWrite { model: Rc::downgrade(&model.model), cancellation: snapshot.cancelled.clone(), operation: operation.shared() };
+        running.detach();
+        let tracker = &mut self.lifecycle.backups;
+        tracker.writing.insert(key.clone(), write);
+        Some((snapshot, done))
+    }
+
+    fn finish_text_backup(&mut self, key: TextKey, version: u32, written: bool, cx: &mut Context<Self>) {
+        let write = self.lifecycle.backups.writing.remove(&key).expect("a text backup was started");
+        let current = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty()).map(|model| {
+            let same_model = write.model.upgrade().is_some_and(|snapshot| Rc::ptr_eq(&snapshot, &model.model));
+            (same_model, model.alternative_version_id())
+        });
+        let cancelled = write.cancellation.is_none();
+        if !cancelled && current.is_none_or(|(same_model, _)| !same_model) {
+            self.discard_backup(&key);
+        } else if !cancelled && written {
+            self.lifecycle.backups.backed_up.insert(key, version);
+        }
+        if current.is_some_and(|current| cancelled || current != (true, version)) {
+            cx.notify();
+        }
+    }
+
+    fn discard_backup(&mut self, key: &TextKey) {
         let tracker = &mut self.lifecycle.backups;
         tracker.pending.remove(key);
         tracker.backed_up.remove(key);
+        if let Some(write) = tracker.writing.get_mut(key) {
+            write.cancel();
+        }
         if let (Some(home), Ok(resource)) = (&tracker.home, Uri::new(&key.0, "", &key.1.to_string_lossy(), "", "")) {
             backups::discard(home, &resource, "");
         }
@@ -377,16 +472,18 @@ impl Workbench {
 
     /// `backupBeforeShutdown`: every modified editor backed up now, pending timers cancelled; false when one failed.
     pub(super) fn backup_before_shutdown(&mut self) -> bool {
-        let tracker = &mut self.lifecycle.backups;
-        tracker.pending.clear();
-        if tracker.home.is_none() {
-            return true;
-        }
-        let dirty: Vec<(String, PathBuf)> = self.editors.all_editors().filter(|model| tracked(model) && model.is_dirty()).map(|model| (model.document().scheme.clone(), model.document().path.clone())).collect();
+        self.lifecycle.backups.pending.clear();
+        let Some(home) = self.lifecycle.backups.home.as_deref() else { return true };
         let mut all = true;
-        for key in dirty {
-            if self.lifecycle.backups.backed_up.get(&key) != self.editors.model(&key.0, &key.1).map(OpenEditor::alternative_version_id).as_ref() {
-                all &= self.backup_model(&key);
+        for model in self.editors.all_editors().filter(|model| tracked(model) && model.is_dirty()) {
+            let key = (model.document().scheme.clone(), model.document().path.clone());
+            if self.lifecycle.backups.backed_up.get(&key) != Some(&model.alternative_version_id()) {
+                let snapshot = self.text_backup_snapshot(&key, model, home);
+                if snapshot.write(&key.1) {
+                    self.lifecycle.backups.backed_up.insert(key, snapshot.version);
+                } else {
+                    all = false;
+                }
             }
         }
         all
@@ -432,6 +529,9 @@ impl Workbench {
         let tracker = &mut self.lifecycle.backups;
         tracker.pending.clear();
         tracker.backed_up.clear();
+        for write in tracker.writing.values_mut() {
+            write.cancel();
+        }
         tracker.custom = DocumentBackups::default();
         tracker.notebooks = DocumentBackups::default();
         if let Some(home) = &tracker.home {
@@ -442,12 +542,17 @@ impl Workbench {
     }
 
     /// `suspendBackupOperations` and its `resume`.
-    pub(super) fn suspend_backups(&mut self, suspended: bool) {
-        self.lifecycle.backups.suspended = suspended;
+    pub(super) fn suspend_backups(&mut self, suspended: bool, cx: &mut Context<Self>) {
         if suspended {
+            self.lifecycle.backups.suspensions += 1;
             self.lifecycle.backups.pending.clear();
             self.lifecycle.backups.custom.pending.clear();
             self.lifecycle.backups.notebooks.pending.clear();
+        } else {
+            self.lifecycle.backups.suspensions -= 1;
+            if self.lifecycle.backups.suspensions == 0 {
+                cx.notify();
+            }
         }
     }
 }

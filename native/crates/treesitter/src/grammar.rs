@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Query, QueryCursor, StreamingIterator, TextProvider, Tree};
+use tree_sitter::{
+    Language, Node, Query, QueryCursor, QueryPredicateArg, StreamingIterator, TextProvider, Tree,
+};
 
 use crate::engine::Error;
 use crate::text::TextSource;
@@ -24,21 +26,36 @@ pub struct Grammar {
     language: Language,
     highlights: Query,
     /// The scope each capture gives a token, by capture index: its name, as VS Code's queries write scopes.
-    capture_scopes: Vec<Arc<str>>,
+    capture_scopes: Vec<Option<Arc<str>>>,
+    zed: bool,
 }
 
 impl Grammar {
     pub fn new(options: GrammarOptions) -> Result<Self, Error> {
+        Self::compile(options, None)
+    }
+
+    /// Zed queries use short capture names and private captures for predicates.
+    pub fn zed(options: GrammarOptions, scope: &str) -> Result<Self, Error> {
+        Self::compile(options, Some(scope))
+    }
+
+    fn compile(options: GrammarOptions, scope: Option<&str>) -> Result<Self, Error> {
         let highlights = Query::new(&options.language, options.highlights)?;
         let capture_scopes = highlights
             .capture_names()
             .iter()
-            .map(|&name| Arc::from(name))
+            .map(|&name| match scope {
+                Some(_) if name.starts_with('_') => None,
+                Some(_) => Some(Arc::from(crate::textmate_scope(name).unwrap_or(name))),
+                None => Some(Arc::from(name)),
+            })
             .collect();
         Ok(Grammar {
             language_id: options.language_id.to_owned(),
             encoded_language_id: options.encoded_language_id,
-            base_scope: Arc::from(base_scope(options.language_id)),
+            base_scope: Arc::from(scope.unwrap_or_else(|| base_scope(options.language_id))),
+            zed: scope.is_some(),
             language: options.language,
             highlights,
             capture_scopes,
@@ -62,7 +79,12 @@ impl Grammar {
     }
 
     /// `captureAtRange`: the highlight captures of the tree that overlap the range, in query order.
-    pub fn captures(&self, tree: &Tree, text: &dyn TextSource, range: TextRange) -> Vec<QueryCapture> {
+    pub fn captures(
+        &self,
+        tree: &Tree,
+        text: &dyn TextSource,
+        range: TextRange,
+    ) -> Vec<QueryCapture> {
         let mut cursor = QueryCursor::new();
         cursor.set_point_range(range.start..range.end);
         self.collect_captures(&mut cursor, tree.root_node(), text)
@@ -91,11 +113,26 @@ impl Grammar {
         let mut captures = cursor.captures(&self.highlights, root, NodeText(text));
         while let Some((query_match, capture_index)) = captures.next() {
             let capture = query_match.captures()[*capture_index];
-            let name = &self.capture_scopes[capture.index as usize];
+            let Some(name) = &self.capture_scopes[capture.index as usize] else {
+                continue;
+            };
+            if self.zed
+                && !satisfies_zed_predicates(
+                    &self.highlights,
+                    query_match.pattern_index,
+                    query_match.captures(),
+                )
+            {
+                continue;
+            }
             let node = capture.node;
             // Skips the copy of the node's text for every capture that cannot hold a bracket.
             let brackets = if name.contains("punctuation") {
-                bracket_indices(name, text.text_in_range(node.start_byte(), node.end_byte()).as_bytes())
+                bracket_indices(
+                    name,
+                    text.text_in_range(node.start_byte(), node.end_byte())
+                        .as_bytes(),
+                )
             } else {
                 Vec::new()
             };
@@ -111,6 +148,48 @@ impl Grammar {
         }
         result
     }
+}
+
+/// Zed's own predicates, `#has-parent?` and `#not-has-parent?` (`@capture "kind" ...`): whether the captured
+/// node's parent is of one of the kinds. The query cursor checks the text predicates itself.
+fn satisfies_zed_predicates(
+    query: &Query,
+    pattern_index: usize,
+    captures: &[tree_sitter::QueryCapture],
+) -> bool {
+    query
+        .general_predicates(pattern_index)
+        .iter()
+        .all(|predicate| {
+            let expected = match &*predicate.operator {
+                "has-parent?" => true,
+                "not-has-parent?" => false,
+                _ => return true,
+            };
+            let Some(QueryPredicateArg::Capture(capture_index)) = predicate.args.first() else {
+                return true;
+            };
+            let kinds: Vec<&str> = predicate.args[1..]
+                .iter()
+                .filter_map(|arg| {
+                    if let QueryPredicateArg::String(kind) = arg {
+                        Some(&**kind)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            captures
+                .iter()
+                .filter(|capture| capture.index == *capture_index)
+                .all(|capture| {
+                    capture
+                        .node
+                        .parent()
+                        .is_some_and(|parent| kinds.contains(&parent.kind()))
+                        == expected
+                })
+        })
 }
 
 /// The text of a node in chunks, for the query cursor's text predicates.

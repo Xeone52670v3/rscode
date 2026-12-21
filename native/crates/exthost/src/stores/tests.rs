@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::test_support::{closed_url, gallery_entry, serve_gallery, serve_logged_gallery, vscode_store};
+use super::test_support::{closed_url, gallery_entry, serve_gallery, serve_logged_gallery, serve_zed, vscode_store, zed_package, zed_row};
 use super::*;
+use crate::extension_management::UserExtensions;
 
 const VERSION: &str = "1.147.0";
 
@@ -89,7 +90,7 @@ fn duplicate_and_invalid_stores_are_ignored_and_reported() {
         [
             (1, "The store 'mirror' is listed more than once; only the first entry is used.".to_owned()),
             (2, "The store 'same' has the URL of the store 'open-vsx'; only the first entry is used.".to_owned()),
-            (4, "The store 'wrong' is ignored: its type must be \"vscode\".".to_owned()),
+            (4, "The store 'wrong' is ignored: its type must be \"vscode\", \"zed\" or \"static\".".to_owned()),
             (5, id.to_owned()),
             (6, id.to_owned()),
             (7, id.to_owned()),
@@ -105,7 +106,7 @@ fn duplicate_and_invalid_stores_are_ignored_and_reported() {
     );
 }
 
-/// Owner decision 1: Open VSX alone, enabled, in both copies of the default.
+/// Keep both copies of the default in priority order.
 #[test]
 fn the_product_stores_are_the_setting_default() {
     let product: Value = serde_json::from_str(include_str!("../../../../../port/product.json")).unwrap();
@@ -114,9 +115,24 @@ fn the_product_stores_are_the_setting_default() {
     assert_eq!(property.schema["default"], product["extensionStores"]);
     let (stores, problems) = Stores::from_settings(&StoreSettings { product: Some(&product["extensionStores"]), ..StoreSettings::default() }, VERSION);
     assert!(problems.is_empty());
-    assert_eq!(ids(stores.enabled()), ["open-vsx"]);
+    assert_eq!(ids(stores.enabled()), ["open-vsx", "zed-community"]);
+    let catalog = stores.get("zed-community").unwrap();
+    assert_eq!(catalog.url, zed::CATALOG_URL);
+    let found = stores.installable_extension("zed.catppuccin", None, false, Some(&catalog.id)).unwrap();
+    assert_eq!(found.publisher_trust_key(), "github.com/catppuccin");
+    let (changed, warning) = changed_store(catalog, &json!({"url":"https://other.example"}));
+    assert!(!changed.enabled && warning.is_some());
+    let (disabled, _) = changed_store(catalog, &json!({"enabled":false}));
+    assert!(Stores::new(vec![disabled], VERSION).installable_extension("zed.catppuccin", None, false, Some(&catalog.id)).is_err());
     assert_eq!(stores.get("open-vsx").unwrap().origin, Origin::Product);
     assert_eq!(stores.get("open-vsx").unwrap().verify, Verify::Gallery);
+}
+
+#[test]
+fn a_zed_catalog_does_not_hide_a_gallery_failure_for_an_unrelated_id() {
+    let gallery = vscode_store("offline", &closed_url());
+    let error = |stores: Vec<Store>| Stores::new(stores, VERSION).installable_extension("redhat.yaml", None, false, None).unwrap_err().to_string();
+    assert_eq!(error(vec![gallery.clone(), zed_store(zed::CATALOG_URL)]), error(vec![gallery]));
 }
 
 #[test]
@@ -165,7 +181,7 @@ fn an_unknown_field_is_ignored_and_an_unknown_check_turns_the_store_off() {
         [
             (1, "The store 'open-vsx' is turned off: its verify must be \"gallery\" or \"none\"."),
             (2, "The store 'keyed' is ignored: its verify must be \"gallery\" or \"none\"."),
-            (3, "The store 'future' is ignored: its type must be \"vscode\"."),
+            (3, "The store 'future' is ignored: its type must be \"vscode\", \"zed\" or \"static\"."),
         ]
     );
 }
@@ -391,4 +407,134 @@ fn a_workspace_cannot_add_a_store_or_replace_the_gallery() {
     configuration.layers_changed();
     let (stores, _) = Stores::from_configuration(&configuration, VERSION);
     assert_eq!((ids(stores.all().iter()), stores.lock()), (vec!["gallery-company-example"], Some(Lock::ServiceUrl)));
+}
+
+fn zed_store(url: &str) -> Store {
+    Store { id: "zed-local".into(), name: "Zed Extensions".into(), kind: StoreKind::Zed, url: url.into(), enabled: true, verify: Verify::None, public_key: None, origin: Origin::User }
+}
+
+#[test]
+fn zed_stores_require_explicit_unsigned_consent() {
+    let mut entry = zed_store("https://example.org").to_value();
+    assert_eq!(entry["verify"], "none");
+    assert!(added_store(&entry, Origin::User).is_ok());
+    entry["verify"] = json!("gallery");
+    assert!(added_store(&entry, Origin::User).is_err());
+    entry.as_object_mut().unwrap().remove("verify");
+    assert!(added_store(&entry, Origin::User).is_err());
+}
+
+#[test]
+fn a_probe_finds_an_unsigned_zed_registry() {
+    let (url, _) = serve_zed(Vec::new(), Vec::new());
+    assert_eq!(Stores::probe(&url, VERSION), Some(Probe { kind: StoreKind::Zed, signs: false }));
+}
+
+#[test]
+fn zed_search_lists_what_the_host_can_run() {
+    let mut schema_2 = zed_row("future", "1.0.0", &["languages"], None);
+    schema_2["schema_version"] = json!(2);
+    let rows = vec![
+        zed_row("toml", "1.1.0", &["languages", "grammars"], Some("0.7.0")),
+        zed_row("old", "0.0.1", &[], Some("0.0.4")),
+        zed_row("one-dark", "1.0.0", &["themes"], None),
+        zed_row("ai", "1.0.0", &["context-servers", "slash-commands"], Some("0.6.0")),
+        zed_row("mixed", "1.0.0", &["context-servers", "languages"], Some("0.6.0")),
+        zed_row("newer", "1.0.0", &["languages"], Some("0.9.0")),
+        schema_2,
+    ];
+    let (url, requests) = serve_zed(rows, Vec::new());
+    let stores = Stores::new(vec![zed_store(&url)], VERSION);
+    let search = |text: &str, sort_by: Option<SortBy>, page_size: Option<usize>, page_number: usize| {
+        let mut pages = stores.search(&QueryOptions { text: text.into(), sort_by, page_size, page_number, ..QueryOptions::default() });
+        let page = pages.remove(0);
+        assert_eq!(page.store, "zed-local");
+        let (extensions, total) = page.result.unwrap();
+        (extensions.into_iter().map(|extension| extension.id).collect::<Vec<_>>(), total)
+    };
+    assert_eq!(search("", None, None, 0), (vec!["zed.toml".into(), "zed.old".into(), "zed.one-dark".into(), "zed.mixed".into()], 4));
+    assert_eq!(search("", Some(SortBy::Title), Some(2), 2), (vec!["zed.one-dark".into(), "zed.toml".into()], 4));
+    assert_eq!(search("category:themes", None, None, 1), (vec!["zed.one-dark".into()], 1));
+    assert_eq!(search("category:\"Programming Languages\" to", None, None, 1), (vec!["zed.toml".into()], 1));
+    assert_eq!(search("category:Linters", None, None, 1), (Vec::new(), 0));
+    assert_eq!(search("tag:toml", None, None, 1), (Vec::new(), 0));
+    assert_eq!(search("featured", None, None, 1), (Vec::new(), 0));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[0], "/extensions?max_schema_version=1&filter=");
+    assert!(requests.contains(&"/extensions?max_schema_version=1&filter=to&provides=languages".to_owned()));
+    assert_eq!(requests.len(), 4, "a filter the registry cannot answer asks nothing");
+}
+
+#[test]
+fn a_zed_package_installs_and_uninstalls() {
+    let root = temp("zed-install");
+    let packages = vec![(("toml".into(), "1.1.0".into()), zed_package("toml", "1.1.0")), (("evil".into(), "1.0.0".into()), super::test_support::tar_gz(&[super::test_support::TarEntry::File("../evil", b"x", 0o644)]))];
+    let (url, requests) = serve_zed(vec![zed_row("toml", "1.1.0", &["grammars"], Some("0.7.0")), zed_row("evil", "1.0.0", &["themes"], None)], packages);
+    let stores = Stores::new(vec![zed_store(&url)], VERSION);
+    let cache = root.join("CachedExtensionVSIXs");
+    let evil = stores.installable_extension("zed.evil", None, false, None).unwrap();
+    assert_eq!(format!("{:#}", stores.download(&evil, Operation::Install, &cache, true).unwrap_err()), "The package entry ../evil leaves the package.");
+
+    let gallery = stores.installable_extension("zed.toml", None, false, None).unwrap();
+    assert_eq!(gallery.publisher_trust_key(), format!("{}/zed-extensions", url.strip_prefix("http://").unwrap()));
+    let package = stores.download(&gallery, Operation::Install, &cache, true).unwrap();
+    assert_eq!(package, cache.join("zed-local/zed.toml-1.1.0"));
+    let mut user = UserExtensions::new(root.join("extensions"), VERSION);
+    user.global_storage = Some(root.join("User/globalStorage"));
+    let extension = user.install_gallery(&package, &gallery).unwrap();
+    assert_eq!(extension.id, "zed.toml");
+    assert_eq!(extension.location, root.join("extensions/zed.toml-1.1.0"));
+    assert!(extension.location.join("grammars/grammar.wasm").is_file());
+    assert_eq!(extension.description["displayName"], "TOML");
+    assert_eq!(extension.description[STORE_KEY], "zed-local");
+    let written: Value = serde_json::from_slice(&std::fs::read(extension.location.join(crate::zed_manifest::METADATA_FILE)).unwrap()).unwrap();
+    assert!(written["installedTimestamp"].is_number());
+    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(root.join("extensions/extensions.json")).unwrap()).unwrap();
+    let metadata = &entries[0]["metadata"];
+    assert_eq!(entries[0]["relativeLocation"], "zed.toml-1.1.0");
+    assert_eq!((&metadata["source"], &metadata[STORE_KEY], &metadata["targetPlatform"]), (&json!("gallery"), &json!("zed-local"), &json!("undefined")));
+    assert!(metadata.get("id").is_none() && metadata.get("publisherId").is_none());
+    assert_eq!(stores.installed_store(&user.scan().unwrap()[0]), InstalledStore::Enabled(&stores.all()[0]));
+
+    std::fs::write(extension.location.join("marker"), "kept").unwrap();
+    let downloads = requests.lock().unwrap().iter().filter(|request| request.contains("/download")).count();
+    let again = user.install_gallery(&stores.download(&gallery, Operation::Install, &cache, true).unwrap(), &gallery).unwrap();
+    assert_eq!(again.location, extension.location);
+    assert!(again.location.join("marker").is_file(), "the same version is not extracted again");
+    assert_eq!(requests.lock().unwrap().iter().filter(|request| request.contains("/download")).count(), downloads, "the cached package is reused");
+
+    let other = GalleryExtension { store: "other".into(), ..gallery.clone() };
+    assert!(user.install_gallery(&package, &other).is_err());
+    let work = root.join("User/globalStorage/zed.toml");
+    std::fs::create_dir_all(&work).unwrap();
+    user.uninstall("zed.toml").unwrap();
+    assert!(user.scan().unwrap().is_empty());
+    assert!(!work.exists());
+    assert!(std::fs::read_to_string(root.join("extensions/.obsolete")).unwrap().contains("zed.toml-1.1.0"));
+    let reinstalled = user.install_gallery(&package, &other).unwrap();
+    assert_eq!(reinstalled.description[STORE_KEY], "other");
+    assert!(!reinstalled.location.join("marker").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn zed_registry_rejects_invalid_versions_and_updates_only_from_its_recorded_store() {
+    let (url, _) = serve_zed(vec![zed_row("toml", "1.1.0", &["grammars"], None), zed_row("bad", "1.0.0\\bad", &["grammars"], None)], Vec::new());
+    let stores = Stores::new(vec![zed_store(&url)], VERSION);
+    assert!(stores.installable_extension("zed.bad", None, false, None).is_err());
+    let updates = stores.updates(&[update_query(&installed("zed.toml", Some("zed-local")))]).unwrap();
+    assert_eq!(updates[0].version, "1.1.0");
+    assert!(stores.updates(&[update_query(&installed("zed.toml", Some("removed")))]).unwrap().is_empty());
+}
+
+#[test]
+fn static_store_requires_a_pin_and_cannot_disable_verification() {
+    let mut entry = json!({"id":"local","type":"static","url":"https://example.org/index.json"});
+    assert_eq!(merged(&json!([]), &json!([entry])).1.len(), 1);
+    entry["publicKey"] = json!("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let (stores, problems) = merged(&json!([]), &json!([entry]));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(stores.all()[0].to_value()["publicKey"], entry["publicKey"]);
+    entry["verify"] = json!("none");
+    assert_eq!(merged(&json!([]), &json!([entry])).1.len(), 1);
 }

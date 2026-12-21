@@ -1,4 +1,4 @@
-//! The command line's paths for a window: windowsMainService.ts `open` with the CLI's `--diff`, `--merge`, `--add`,
+//! The command line's paths for a window: windowsMainService.ts `open` with the CLI's `--diff`, `--merge`, `--add`, `--remove`,
 //! `--goto` and `--wait`, and window.ts `onOpenFiles` and `trackClosedWaitFiles` for the editors they open.
 
 use std::path::{Component, Path, PathBuf};
@@ -49,12 +49,25 @@ pub(crate) struct CommandLine {
     /// `--folder-uri`: `cliArgToUri` of each.
     pub folder_uris: Vec<crate::uri::Uri>,
     pub folders_to_add: Vec<PathBuf>,
+    /// `--remove`: the folders to remove from the last active window.
+    pub folders_to_remove: Vec<PathBuf>,
+    /// `--remove --folder-uri`: the folders of other schemes to remove from the last active window.
+    pub folder_uris_to_remove: Vec<crate::uri::Uri>,
     pub files: FilesToOpen,
     pub new_window: bool,
     pub reuse_window: bool,
 }
 
 impl CommandLine {
+    /// windowsMainService.ts `doOpen`: `--remove` needs a window to remove from (none on the first start, or after the
+    /// last one closed); without one the folders open as workspaces.
+    pub fn without_window(&mut self) {
+        let removed = std::mem::take(&mut self.folders_to_remove);
+        self.workspaces.extend(removed);
+        let removed = std::mem::take(&mut self.folder_uris_to_remove);
+        self.folder_uris.extend(removed);
+    }
+
     /// The paths relative to `cwd`; with `--goto` each one's `:line:column` is cut off first. A path that does not
     /// exist is a file to create (`ignoreFileNotFound`).
     pub fn from_args(args: &ParsedArgs, cwd: &Path) -> CommandLine {
@@ -79,6 +92,7 @@ impl CommandLine {
             let openable = if path.exists() { Openable::of(path) } else { Openable::File(path) };
             match openable {
                 Openable::Workspace(path) if args.flag("add") && path.is_dir() => command_line.folders_to_add.push(path),
+                Openable::Workspace(path) if args.flag("remove") && path.is_dir() => command_line.folders_to_remove.push(path),
                 Openable::Workspace(path) => command_line.workspaces.push(path),
                 Openable::File(path) => files.push(FileToOpen { path, line, column }),
             }
@@ -95,7 +109,10 @@ impl CommandLine {
                     if uri.path.is_empty() {
                         uri.path = "/".into();
                     }
-                    command_line.folder_uris.push(uri);
+                    match args.flag("remove") {
+                        true => command_line.folder_uris_to_remove.push(uri),
+                        false => command_line.folder_uris.push(uri),
+                    }
                 }
                 _ => eprintln!("[windows] Invalid URI input string, scheme missing: {raw}"),
             }

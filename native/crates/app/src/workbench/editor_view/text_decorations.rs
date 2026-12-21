@@ -221,6 +221,8 @@ impl Workbench {
         let char_width = font_size * EDITOR_CHAR_EM;
         let layout = content.layout(font_size, char_width);
         let [top, right, bottom, left_padding] = layout.padding;
+        // The box is as wide as its text draws (`ContentStyle::text_columns`), so clipping to it keeps the whole
+        // text: an extension's `overflow: hidden` holds only what its own `width` cuts off.
         let mut element = div()
             .absolute()
             .top_0()
