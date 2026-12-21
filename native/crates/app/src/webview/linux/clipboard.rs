@@ -121,6 +121,16 @@ pub(super) const CLIPBOARD_PAGE_SCRIPT: &str = r#"(() => {
       }
     };
     w.document.addEventListener('load', onLoad, true);
+    const pageState = w.__rscodeCbPageState ??= { active: null };
+    const trackCopy = w.__rscodeCbPageCopy ??= e => {
+      if (!e.isTrusted) return;
+      pageState.active = e.clipboardData;
+      w.setTimeout(() => {
+        if (pageState.active === e.clipboardData) pageState.active = null;
+      }, 0);
+    };
+    w.addEventListener('copy', trackCopy, true);
+    w.addEventListener('cut', trackCopy, true);
     if (w.__rscodeCbPagePatched) return;
     w.__rscodeCbPagePatched = true;
     const isPlainText = type => {
@@ -130,7 +140,7 @@ pub(super) const CLIPBOARD_PAGE_SCRIPT: &str = r#"(() => {
     const origSetData = w.DataTransfer && w.DataTransfer.prototype.setData;
     if (origSetData) {
       w.DataTransfer.prototype.setData = function(type, data) {
-        if (isPlainText(type)) {
+        if (this === pageState.active && isPlainText(type)) {
           w.dispatchEvent(new w.CustomEvent('__rscode_cb_data', { detail: String(data) }));
         }
         return origSetData.apply(this, arguments);
@@ -139,7 +149,7 @@ pub(super) const CLIPBOARD_PAGE_SCRIPT: &str = r#"(() => {
     const origClearData = w.DataTransfer && w.DataTransfer.prototype.clearData;
     if (origClearData) {
       w.DataTransfer.prototype.clearData = function(type) {
-        if (type === undefined || isPlainText(type)) {
+        if (this === pageState.active && (type === undefined || isPlainText(type))) {
           w.dispatchEvent(new w.CustomEvent('__rscode_cb_clear'));
         }
         return origClearData.apply(this, arguments);
