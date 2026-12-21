@@ -27,7 +27,9 @@ pub mod session;
 pub mod settings_file_system;
 pub mod sign;
 pub mod stores;
+pub mod targz;
 pub mod utc;
+pub mod zed_manifest;
 pub mod zip;
 #[cfg(windows)]
 pub mod pipe;
@@ -739,6 +741,7 @@ impl ExtensionHost {
             .args(options.extra_args)
             .arg(options.entry)
             .arg("--skipWorkspaceStorageLock")
+            .env("VSCODE_PID", std::process::id().to_string())
             .env("VSCODE_EXTHOST_IPC_HOOK", &socket_path)
             .env("VSCODE_HANDLES_UNCAUGHT_ERRORS", "true")
             // Bun uploads crash reports to bun.report unless DO_NOT_TRACK is set; the port sends nothing.

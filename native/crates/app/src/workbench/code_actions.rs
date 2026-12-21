@@ -1294,14 +1294,13 @@ fn selection_unless_whitespace_enclosed(editor: &OpenEditor, trigger: &Trigger, 
     if lightbulb != "onCode" || !selection.is_empty() {
         return Some(selection);
     }
-    let chars: Vec<char> = editor.document().lines[selection.head.line].chars().collect();
+    // The chars beside the cursor alone: a long line's whole text is not collected on each cursor move.
+    let document = editor.document();
+    let line = &document.lines[selection.head.line];
     let column = selection.head.column;
-    let enclosed = match chars.len() {
-        0 => true,
-        _ if column == 0 => chars[0].is_whitespace(),
-        length if column == length => chars[length - 1].is_whitespace(),
-        _ => chars[column - 1].is_whitespace() && chars[column].is_whitespace(),
-    };
+    let mut chars = line.chars().skip(column.saturating_sub(1));
+    let before = if column == 0 { None } else { chars.next() };
+    let enclosed = before.is_none_or(char::is_whitespace) && chars.next().is_none_or(char::is_whitespace);
     (!enclosed).then_some(selection)
 }
 

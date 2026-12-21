@@ -130,4 +130,16 @@ mod tests {
         assert_eq!(user[0].description["isBuiltin"], json!(false));
         assert_eq!(init["environment"]["extensionTestsLocationURI"]["path"], crate::scan::file_uri(&dir.join("out"))["path"]);
     }
+    #[test]
+    fn a_built_zed_package_is_an_extension_under_development() {
+        let dir = std::env::temp_dir().join(format!("extension-development-zed-{}", std::process::id()));
+        crate::zed_manifest::test_support::write_package(&dir);
+        let development = ExtensionDevelopment { extension_path: dir.clone(), tests_path: None };
+        let mut extensions = Vec::new();
+        development.add_extension(&mut extensions).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(extensions[0].id, "zed.toml");
+        assert_eq!(extensions[0].description["isUnderDevelopment"], json!(true));
+        assert_eq!(extensions[0].description["contributes"]["grammars"][0]["language"], json!("toml"));
+    }
 }

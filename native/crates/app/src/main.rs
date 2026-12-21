@@ -145,6 +145,7 @@ mod workbench;
 mod workspace_trust;
 #[cfg(target_os = "linux")]
 mod x11;
+mod zed_theme;
 
 /// The display server GPUI's Linux platform picks before it connects: Wayland, then X11, else headless
 /// (gpui_platform_linux `current_platform` and `select_backend`), as gpui's `guess_compositor` did before gpui-fast dropped it.
@@ -233,6 +234,7 @@ fn main() -> anyhow::Result<()> {
     }
     let user_data = prepare_user_data(argv::user_data_dir(&args[1..]).as_deref())?;
     workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
+    zed_extensions::set_cache_directory(user_data.join("CachedData/zed-extensions"));
     treesitter::set_module_cache_directory(user_data.join("CachedData/tree-sitter"));
     log_panics_to(exthost::session::window_logs_path(&user_data).parent().expect("a session folder").join("main.log"));
     if args.iter().any(|arg| arg == "--version" || arg == "-v") {
@@ -602,12 +604,13 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         let profile = service.resolve(workspace.as_ref(), cli_profile.name.as_deref(), cli_profile.temp, development.is_some());
         (profile, service.profiles.default_profile().clone(), service.profiles.profiles_home.clone())
     });
-    let user_extensions = UserExtensions { extensions_file: profile.current.extensions_resource.clone(), profiles_home: Some(profiles_home), ..UserExtensions::new(user_extensions_folder, &VERSION) };
+    let user_extensions = UserExtensions { global_storage: Some(user_data.join("User/globalStorage")), extensions_file: profile.current.extensions_resource.clone(), profiles_home: Some(profiles_home), ..UserExtensions::new(user_extensions_folder, &VERSION) };
     let mut extensions = builtins.clone();
     add_user_extensions(&mut extensions, user_extensions.scan()?);
     if let Some(development) = &development {
         development.add_extension(&mut extensions)?;
     }
+    exthost::zed_manifest::resolve_language_ids(&mut extensions, &[]);
     let proposed_api = exthost::proposed_api::ProposedApi::new(
         &exthost::proposed_api::Environment {
             is_built: product::is_bundled(&app_root),
@@ -658,6 +661,9 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         workbench::extensions_view::disabled_at_startup(&installed, &mut profile, workspace.is_some().then_some(&mut *workspace_storage), &disabled_in_env, disable_all_in_env, &developed, bisect.as_ref(), None)
     };
     extensions.retain(|extension| !disabled.contains(&extension.id));
+    if extensions.len() != installed.len() {
+        exthost::zed_manifest::resolve_language_ids(&mut extensions, &[]);
+    }
     let load_settings = |extensions: &[ScannedExtension]| {
         let described: Vec<(&str, &serde_json::Value)> = extensions.iter().map(|extension| (extension.id.as_str(), &*extension.description)).collect();
         let mut settings = Settings::load_with_profile(Registry::with_extensions(&described), user_data.join("User"), user_data_profile::user_files(&profile.current, &default_profile), workspace.clone());
@@ -690,6 +696,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         let count = extensions.len();
         extensions.retain(|extension| !workspace_trust::disabled_when_untrusted(extension, workspace.as_ref(), &configured));
         if extensions.len() != count {
+            exthost::zed_manifest::resolve_language_ids(&mut extensions, &[]);
             settings = load_settings(&extensions);
         }
         settings.update_workspace_trust(false);
@@ -702,6 +709,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         };
         if !disabled.is_empty() {
             extensions.retain(|extension| !disabled.contains(&extension.id));
+            exthost::zed_manifest::resolve_language_ids(&mut extensions, &[]);
             settings = load_settings(&extensions);
         }
     }
@@ -871,6 +879,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     workbench.menus.extend(menus::extension_menus(&extensions));
     workbench.command_icons = menus::command_icons(&extensions);
     workbench.submenu_icons = menus::submenu_icons(&extensions);
+    workbench.submenu_ids = menus::submenu_ids(&extensions);
     workbench.status_entries = main_thread_status_bar::static_entries(&extensions);
     workbench.file_icons = file_icons;
     workbench.product_icons = product_icons::settings_product_icons(&extensions, &settings.lock().unwrap());
@@ -878,6 +887,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     workbench.set_tree_views(&extensions, cx);
     extension_point_messages::report(&extensions);
     workbench.host.set_running_extensions(&extensions);
+    workbench.set_running_rscode_extensions(&extensions);
     workbench.extensions = extensions.clone();
     workbench.start_tasks();
     if let Some(folder) = &export_default_keybindings {

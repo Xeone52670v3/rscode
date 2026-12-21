@@ -197,6 +197,18 @@ fn an_edit_through_another_editor_of_the_model_moves_the_cursor_before_the_highl
     cx.run_until_parked();
     let head = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection().head);
     assert_eq!((head.line, head.column), (1, 3), "the cursor follows the edit to the end of \"and\"");
+
+    // The highlight command can run before the next frame synchronizes the other pane.
+    workbench.update_in(cx, |workbench, window, cx| {
+        let active = workbench.editors.active_mut().unwrap();
+        active.move_to(Position::new(1, 1), false);
+        assert_eq!(active.highlights, [(1, 0..3)]);
+        let left = workbench.editors.other_groups[0].editors.first_mut().unwrap();
+        left.execute_edits(vec![(Position::new(0, 7), Position::new(1, 3), String::new(), false)], None, EditReason::ApplyEdits);
+        assert_eq!(workbench.editors.active().unwrap().selection().head.line, 1);
+        drop(workbench.execute_command("editor.action.wordHighlight.trigger", vec![], window, cx));
+        assert!(workbench.editors.active().unwrap().highlights.is_empty());
+    });
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

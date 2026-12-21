@@ -3,7 +3,7 @@
 
 use futures::FutureExt;
 use futures::future::Shared;
-use gpui::{Context, Task};
+use gpui::{AppContext, Context, Task};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -21,6 +21,12 @@ pub(super) type PendingOutline = Shared<Task<Option<OutlineModel>>>;
 #[derive(Default)]
 pub(super) struct DocumentSymbols {
     cache: Vec<(u32, u32, Vec<u64>, PendingOutline)>,
+}
+
+impl DocumentSymbols {
+    pub(super) fn invalidate(&mut self, model: u32) {
+        self.cache.retain(|(id, ..)| *id != model);
+    }
 }
 
 const CACHE_LIMIT: usize = 15;
@@ -49,7 +55,7 @@ impl Workbench {
     pub(super) fn has_document_symbol_provider(&self, model_id: u32) -> bool {
         let Some(editor) = self.editors.editor_by_id(model_id) else { return false };
         let uri = editor.document().uri();
-        !self.language_features.ordered(REGISTER, &Candidate { uri: &uri, language: &editor.document().language_id }).is_empty()
+        editor.document().tokens.outline_grammar().is_some() || !self.language_features.ordered(REGISTER, &Candidate { uri: &uri, language: &editor.document().language_id }).is_empty()
     }
 
     /// `OutlineModelService.getOrCreate`: the cached or pending model of this version, else every provider asked in
@@ -62,7 +68,12 @@ impl Workbench {
         let candidate = Candidate { uri: &uri, language: &editor.document().language_id };
         let registrations = self.language_features.ordered(REGISTER, &candidate);
         // outlineModel.ts `getOrCreate`: a provider registered or gone since makes the cached outline stale.
-        let providers: Vec<u64> = registrations.iter().map(|registration| registration.handle).collect();
+        let grammar = editor.document().tokens.outline_grammar();
+        let mut providers: Vec<u64> = registrations.iter().map(|registration| registration.handle).collect();
+        // Keep the native provider local. A wildcard host registration would advertise symbols on every model.
+        if grammar.is_some() {
+            providers.push(u64::MAX - 6);
+        }
         if let Some(index) = self.document_symbols.cache.iter().position(|(id, cached, handles, _)| *id == model_id && *cached == version && *handles == providers) {
             let entry = self.document_symbols.cache.remove(index);
             let outline = entry.3.clone();
@@ -74,6 +85,15 @@ impl Workbench {
             let label = registration.display_name.clone().unwrap_or_else(|| "Unknown Outline Provider".to_owned());
             calls.push((label, self.host.call_cancellable("ExtHostLanguageFeatures", "$provideDocumentSymbols", vec![json!(registration.handle), uri.clone()])));
         }
+        let native = grammar.and_then(|grammar| {
+            let label = grammar.zed.as_ref()?.extension_id.clone();
+            let tree = editor.document().tokens.tree_text()?;
+            let symbols = cx.background_spawn(async move {
+                let Some(query) = grammar.outline() else { return Vec::new() };
+                tree.read(|parsed, mirror| crate::syntax::outline::document_symbols(query, parsed.tree(), mirror.text.text())).await.unwrap_or_default()
+            });
+            Some((label, symbols))
+        });
         let outline = cx
             .spawn(async move |_, _| {
                 let mut answers = Vec::new();
@@ -83,6 +103,9 @@ impl Workbench {
                         _ => Vec::new(),
                     };
                     answers.push((label, symbols));
+                }
+                if let Some((label, symbols)) = native {
+                    answers.push((label, symbols.await));
                 }
                 Some(OutlineModel::new(answers))
             })

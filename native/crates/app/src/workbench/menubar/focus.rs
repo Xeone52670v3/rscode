@@ -29,6 +29,8 @@ pub struct MenubarFocus {
     pub state: MenubarState,
     /// `focusedMenu.index`: the title with the focus, or whose menu is open.
     pub focused: Option<usize>,
+    /// Original title index to open once the toggle bar has measured its buttons.
+    pub(super) pending_mnemonic: Option<usize>,
     mnemonics_in_use: bool,
     /// `updateMnemonicVisibility`: the titles underline their mnemonics.
     pub show_mnemonics: bool,
@@ -39,6 +41,8 @@ pub struct MenubarFocus {
     _blur: Option<Subscription>,
     /// Where each title was drawn, for the menu below it and the pointer over it while a menu is open.
     title_bounds: RefCell<Vec<Rc<Cell<Bounds<Pixels>>>>>,
+    /// The first folded title's index, which is also the index of the overflow button.
+    overflow_start: Cell<Option<usize>>,
     /// The Open Recent entries of the menu last opened, which its `openRecentMenuEntry/<index>` items open.
     pub recent: Vec<Value>,
 }
@@ -57,12 +61,18 @@ impl MenubarFocus {
     }
 
     fn title_at(&self, position: Point<Pixels>) -> Option<usize> {
-        self.title_bounds.borrow().iter().position(|bounds| bounds.get().contains(&position))
+        let bounds = self.title_bounds.borrow();
+        let count = self.overflow_start.get().map_or(bounds.len(), |start| start + 1);
+        bounds.iter().take(count).position(|bounds| bounds.get().contains(&position))
+    }
+
+    fn visible_index(&self, index: usize) -> usize {
+        self.overflow_start.get().map_or(index, |start| index.min(start))
     }
 
     /// The title `.menubar-menu-button.open` or `:focus` highlights.
     pub fn highlighted(&self, index: usize) -> bool {
-        self.state >= MenubarState::Focused && self.focused == Some(index)
+        self.state >= MenubarState::Focused && self.focused.map(|focused| self.visible_index(focused)) == Some(index)
     }
 }
 
@@ -108,6 +118,23 @@ pub fn mnemonic(title: &str) -> Option<String> {
 }
 
 impl Workbench {
+    pub(super) fn set_menubar_overflow(&self, start: Option<usize>, window: &Window, cx: &mut Context<Self>) {
+        if self.menubar_focus.overflow_start.replace(start) != start && self.menubar_focus.state == MenubarState::Open {
+            // A resize can change both the anchor and the menu behind it. Dismiss the old popup after the draw.
+            let workbench = cx.weak_entity();
+            let menu = self.context_menus_shown;
+            window.defer(cx, move |window, cx| {
+                if let Some(workbench) = workbench.upgrade() {
+                    workbench.update(cx, |workbench, cx| {
+                        if workbench.context_menus_shown == menu && workbench.menubar_focus.state == MenubarState::Open {
+                            workbench.set_menubar_unfocused(window, cx);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     /// The `&&` titles of the main menu, as the custom menu bar shows them.
     fn menubar_titles(&self, window: &Window) -> Vec<String> {
         let context = self.key_context(window);
@@ -175,6 +202,7 @@ impl Workbench {
             }
         }
         if was >= MenubarState::Focused && state < MenubarState::Focused {
+            self.menubar_focus.pending_mnemonic = None;
             self.menubar_focus.focused = None;
             self.menubar_focus._blur = None;
             let handle_focused = self.menubar_focus.handle.as_ref().is_some_and(|handle| handle.is_focused(window));
@@ -197,6 +225,20 @@ impl Workbench {
 
     /// `showCustomMenu`: the menu of title `index` below it, its first item focused when `select_first`.
     fn open_menubar_menu(&mut self, index: usize, select_first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.menubar_focus.pending_mnemonic = None;
+        let menubar = self.menubar(window);
+        let actions = if self.menubar_focus.overflow_start.get() == Some(index) {
+            // Keep the mnemonic markers on the folded titles so the popup can use the same keys as the bar.
+            self.menubar_titles(window).into_iter().zip(&menubar.menus).skip(index).map(|(title, (_, actions))| {
+                MenuAction::Submenu { title, actions: custom_menu_actions(&menubar, actions), checked: false }
+            }).collect()
+        } else {
+            let Some((_, actions)) = menubar.menus.get(index) else { return };
+            custom_menu_actions(&menubar, actions)
+        };
+        if actions.is_empty() {
+            return;
+        }
         match self.menubar_focus.state {
             MenubarState::Open => self.close_menubar_menu(window, cx),
             // Opened from an unfocused bar (a press, Alt+mnemonic): the focus goes back there once the bar lets go.
@@ -206,9 +248,6 @@ impl Workbench {
         self.menubar_focus.state = MenubarState::Open;
         self.menubar_focus.focused = Some(index);
         let anchor = self.menubar_focus.title_bounds(index).get();
-        let menubar = self.menubar(window);
-        let Some((_, actions)) = menubar.menus.get(index) else { return };
-        let actions = custom_menu_actions(&menubar, actions);
         self.menubar_focus.recent = menubar.recent.iter().map(|(_, entry)| entry.clone()).collect();
         let context = self.key_context(window);
         self.show_context_menu_actions(actions, &context, anchor, Vec::new(), window, cx);
@@ -241,8 +280,9 @@ impl Workbench {
 
     /// `focusPrevious` and `focusNext`: the next title gets the focus, or its menu opens when one is open.
     fn move_menubar_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.menubar_titles(window).len();
-        let Some(index) = self.menubar_focus.focused.filter(|_| count > 0) else { return };
+        self.menubar_focus.pending_mnemonic = None;
+        let count = self.menubar_focus.overflow_start.get().map_or_else(|| self.menubar_titles(window).len(), |start| start + 1);
+        let Some(index) = self.menubar_focus.focused.filter(|_| count > 0).map(|index| self.menubar_focus.visible_index(index)) else { return };
         let next = if forward { (index + 1) % count } else { (index + count - 1) % count };
         if next == index {
             return;
@@ -259,6 +299,44 @@ impl Workbench {
 
     fn menubar_mnemonic_index(&self, key: &str, window: &Window) -> Option<usize> {
         self.menubar_titles(window).iter().position(|title| mnemonic(title).as_deref() == Some(key))
+    }
+
+    pub(super) fn resume_menubar_mnemonic(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menubar_focus.pending_mnemonic != Some(index) {
+            return;
+        }
+        self.menubar_focus.pending_mnemonic = None;
+        if self.menubar_focus.state != MenubarState::Focused || !self.menubar_focus.handle().is_some_and(|handle| handle.is_focused(window)) {
+            return;
+        }
+        let bounds = self.menubar_focus.title_bounds(self.menubar_focus.visible_index(index)).get();
+        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+            self.trigger_menubar_mnemonic(index, window, cx);
+        }
+    }
+
+    /// menubar.ts `showCustomMenu`: a folded title opens as a submenu of the overflow.
+    fn trigger_menubar_mnemonic(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menubar_focus.pending_mnemonic.is_some()
+            || (self.menubar_focus.state < MenubarState::Focused && menubar_visibility(&self.setting("window.menuBarVisibility")) == "toggle")
+        {
+            // Only a drawn title bar or Linux's separate menu row can resume the mnemonic.
+            let draws_menu = if self.has_native_menu() { !crate::full_screen::is_full_screen(window) } else { self.shows_custom_title_bar(window) };
+            if !draws_menu {
+                self.menubar_focus.pending_mnemonic = None;
+                return;
+            }
+            self.menubar_focus.pending_mnemonic = Some(index);
+            self.menubar_focus.focused = Some(index);
+            self.set_menubar_state(MenubarState::Focused, window, cx);
+            return;
+        }
+        if let Some(start) = self.menubar_focus.overflow_start.get().filter(|start| index >= *start) {
+            self.open_menubar_menu(start, true, window, cx);
+            self.run_context_menu_item(0, index - start, false, window, cx);
+        } else {
+            self.trigger_menubar_menu(index, false, window, cx);
+        }
     }
 
     /// `onModifierKeyToggled` of a modifier change: Alt pressed on a focused bar leaves it; the titles underline
@@ -328,14 +406,14 @@ impl Workbench {
             "escape" => self.set_menubar_unfocused(window, cx),
             "down" | "enter" => {
                 let Some(index) = self.menubar_focus.focused else { return false };
-                self.open_menubar_menu(index, true, window, cx);
+                self.open_menubar_menu(self.menubar_focus.visible_index(index), true, window, cx);
             }
             // Tab does not leave a menu bar that is not compact.
             "tab" => {}
             _ => {
                 let mnemonic = self.menubar_focus.mnemonics_in_use && self.menubar_mnemonics_enabled();
                 let Some(index) = self.menubar_mnemonic_index(key, window).filter(|_| mnemonic) else { return false };
-                self.trigger_menubar_menu(index, false, window, cx);
+                self.trigger_menubar_mnemonic(index, window, cx);
             }
         }
         true
@@ -350,7 +428,7 @@ impl Workbench {
         let Some(index) = self.menubar_mnemonic_index(&keystroke.key, window) else { return false };
         self.menubar_focus.mnemonics_in_use = true;
         self.menubar_focus.show_mnemonics = true;
-        self.trigger_menubar_menu(index, false, window, cx);
+        self.trigger_menubar_mnemonic(index, window, cx);
         true
     }
 
@@ -364,6 +442,7 @@ impl Workbench {
         match self.menubar_focus.state {
             MenubarState::Open if self.menubar_focus.focused != Some(index) => self.open_menubar_menu(index, false, window, cx),
             MenubarState::Focused if self.menubar_focus.focused != Some(index) => {
+                self.menubar_focus.pending_mnemonic = None;
                 self.menubar_focus.focused = Some(index);
                 cx.notify();
             }

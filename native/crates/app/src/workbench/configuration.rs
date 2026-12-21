@@ -383,8 +383,9 @@ impl Workbench {
         for editor in self.editors.all_editors() {
             let mut model = editor.model.borrow_mut();
             let document = &mut model.document;
-            let tree_sitter = !document.too_large_for_tokenization && crate::languages::tree_sitter_grammar(&document.language_id, &settings).is_some();
-            if tree_sitter != document.tokens.is_tree_sitter() {
+            let grammar = if document.too_large_for_tokenization { None } else { self.languages.tree_sitter_grammar(&document.language_id, &settings) };
+            if !document.tokens.uses_tree_sitter(grammar.as_ref()) {
+                self.document_symbols.invalidate(editor.model_id);
                 document.tokens = self.languages.tokenization(&document.language_id, &settings, document.too_large_for_tokenization, &document.lines);
             }
         }

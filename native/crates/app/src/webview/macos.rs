@@ -22,6 +22,11 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview, is_host_page};
 
+/// The dark `color-scheme` of the extension frames' text fields under a dark theme, so that WebKit keeps an opaque
+/// `::selection` color as Chromium does instead of blending it for a white field (rscode#1273). WebKitGTK has no dark
+/// selection path (RenderThemeAdwaita keeps `blendWithWhite`), so Linux does not take it.
+const INPUT_COLOR_SCHEME_SCRIPT: &str = include_str!("input_color_scheme.js");
+
 /// The native view of a webview, which `place` shows.
 pub type View = Retained<WKWebView>;
 
@@ -235,6 +240,8 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     unsafe {
         content.addScriptMessageHandler_name(ProtocolObject::from_ref(&*bridge), &NSString::from_str(MESSAGE_HANDLER));
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(BRIDGE_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
+        content.addUserScript(&script);
+        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(INPUT_COLOR_SCHEME_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
         content.addUserScript(&script);
     }
     // SAFETY: main thread; the view copies `configuration`.

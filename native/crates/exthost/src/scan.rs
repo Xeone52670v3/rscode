@@ -1,5 +1,6 @@
 //! Builds `IExtensionDescription`s from extension folders the way the built-in scanner does:
-//! package.json with its `%key%` strings replaced from package.nls.json.
+//! package.json with its `%key%` strings replaced from package.nls.json, or a Zed package's extension.toml
+//! (`zed_manifest::scan`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,8 +57,26 @@ pub fn scan_extension(folder: &Path, is_builtin: bool) -> anyhow::Result<Scanned
     scan_extension_uncached(folder, is_builtin)
 }
 
+/// Keep sideloaded and registry manifests on the same runtime contract before dispatch.
+pub(crate) fn validate_wasm_entry(manifest: &Value) -> anyhow::Result<()> {
+    let Some(wasm) = manifest.get("rscodeWasm") else { return Ok(()) };
+    if manifest.get("main").is_some() || manifest.get("browser").is_some() {
+        anyhow::bail!("An RSCode WASM extension cannot also declare main or browser.");
+    }
+    let path = wasm["main"].as_str().unwrap_or_default();
+    let path = path.strip_prefix("./").unwrap_or(path);
+    anyhow::ensure!(!path.contains(['\\', ':']) && path.ends_with(".wasm") && path.split('/').all(|c| !matches!(c, "" | "." | "..")), "Invalid RSCode WASM entry point");
+    anyhow::ensure!(wasm["apiVersion"] == "1.0.0" && wasm["capabilities"] == json!(["commands"]), "Unsupported RSCode WASM API or capabilities");
+    Ok(())
+}
+
 fn scan_extension_uncached(folder: &Path, is_builtin: bool) -> anyhow::Result<ScannedExtension> {
-    let mut manifest: Value = serde_json::from_slice(&std::fs::read(folder.join("package.json"))?)?;
+    let mut manifest: Value = match std::fs::read(folder.join("package.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && crate::zed_manifest::is_package(folder) => crate::zed_manifest::scan(folder)?,
+        Err(error) => return Err(error.into()),
+    };
+    validate_wasm_entry(&manifest)?;
     let publisher = manifest["publisher"].as_str().unwrap_or("undefined_publisher");
     let name = manifest["name"].as_str().ok_or_else(|| anyhow::anyhow!("{} has no name", folder.display()))?;
     let id = format!("{publisher}.{name}");
@@ -130,6 +149,18 @@ mod tests {
         let mut manifest = json!({ "displayName": "%a%", "contributes": { "commands": [{ "title": "%b%" }, { "title": "%missing%" }] } });
         replace_nls_placeholders(&mut manifest, messages.as_object().unwrap());
         assert_eq!(manifest, json!({ "displayName": "Alpha", "contributes": { "commands": [{ "title": "Beta" }, { "title": "%missing%" }] } }));
+    }
+
+    #[test]
+    fn rejects_conflicting_wasm_entry_points_before_activation() {
+        let dir = std::env::temp_dir().join(format!("scan-wasm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in ["main", "browser"] {
+            let manifest = json!({"name":"test", "rscodeWasm":{}, (entry):"entry.js"});
+            std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            assert!(scan_extension(&dir, false).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

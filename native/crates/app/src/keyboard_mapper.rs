@@ -186,12 +186,14 @@ pub fn event_chord(keystroke: &gpui::Keystroke) -> Chord {
 
 /// The event's key code as Electron reads it on Windows, the virtual key: GPUI names the character the key types, which
 /// `VkKeyScanEx` turns back into the key and its Shift state (GPUI drops Shift for the characters it shifts).
+/// Uses the raw modifier and `VkKeyScanEx`'s Shift rather than `fallback.shift` so US shifted symbols on non-US
+/// layouts (for example unshifted `+` on DE/FR/ABNT2) do not inject a false Shift.
 #[cfg(target_os = "windows")]
 fn windows_event_chord(keystroke: &gpui::Keystroke, fallback: Chord) -> Chord {
     let Some((vkey, shift)) = crate::keyboard_layout::virtual_key(&keystroke.key) else { return fallback };
     match self::windows::native_key_code(vkey) {
         0 => fallback,
-        key => Chord { key, shift: fallback.shift || shift, ..fallback },
+        key => Chord { key, shift: keystroke.modifiers.shift || shift, ..fallback },
     }
 }
 

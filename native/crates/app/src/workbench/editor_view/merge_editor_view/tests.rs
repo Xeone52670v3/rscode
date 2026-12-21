@@ -270,7 +270,7 @@ fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
         crate::keybindings::aria_label(&item.keybinding)
     });
     workbench.update(cx, |workbench, _| workbench.commands.register("mergeEditor.acceptMerge", |_, _, _, _| panic!("merge help is read-only")));
-    cx.simulate_keystrokes(&crate::keybindings::primary_keys("alt-f1 secondary-enter cmd-a cmd-c escape"));
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("alt-f1 secondary-enter secondary-a secondary-c escape"));
     let help = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
     assert!(help.contains(&format!("Basculer les sources ({binding}).")), "{help}");
     assert_eq!(focus(cx), (None, json!(true)), "Escape focuses the result editor");

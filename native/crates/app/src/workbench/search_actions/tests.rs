@@ -569,3 +569,22 @@ fn the_history_hint_follows_the_history_keybindings(cx: &mut TestAppContext) {
     assert!(!workbench.read_with(cx, |workbench, _| workbench.show_history_keybinding_hint()));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// listService.ts `ResourceNavigator.onPointer` (rscode#1208): a middle click on a match opens it pinned with the focus
+/// kept in the Search view; on a file row it toggles the row.
+#[gpui::test]
+fn a_middle_click_opens_the_match_pinned_and_keeps_the_focus(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-middle-click", cx);
+    run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "beta", "triggerSearch": true })], cx);
+    let file = RowKey::File(dir.join("a.txt"));
+    workbench.update_in(cx, |workbench, window, cx| workbench.search_row_middle_clicked(&file, window, cx));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.search.collapsed.get(&file).copied()), Some(true), "the file row collapses");
+    workbench.update_in(cx, |workbench, window, cx| workbench.search_row_middle_clicked(&file, window, cx));
+    let found = RowKey::Match(dir.join("a.txt"), [0, 6, 0, 10]);
+    workbench.update_in(cx, |workbench, window, cx| workbench.search_row_middle_clicked(&found, window, cx));
+    cx.run_until_parked();
+    let active = workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| (editor.document().path.clone(), editor.preview)));
+    assert_eq!(active, Some((dir.join("a.txt"), false)), "open and pinned");
+    assert!(workbench.update_in(cx, |workbench, window, _| workbench.search.focus.is_focused(window)), "the Search view keeps the focus");
+    std::fs::remove_dir_all(dir).unwrap();
+}

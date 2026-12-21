@@ -177,6 +177,74 @@ fn problems_moved_into_the_explorer_leaves_the_panel_and_opens_there(cx: &mut Te
     assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Explorer && workbench.panel_view_visible(MARKERS_CONTAINER_ID)));
 }
 
+/// The Terminal moved into the Output container, whose own view moved to the Explorer: the Output container
+/// still holds a view, so opening the Terminal shows it there instead of falling back to Problems.
+#[gpui::test]
+fn terminal_moved_into_output_opens_there_after_output_moves_out(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.open_panel_view(crate::workbench::terminal_view::TERMINAL_VIEW_ID, cx);
+    });
+    cx.run_until_parked();
+    // viewContainerModel.ts `updateContainerInfo`: the kept tab is titled after the view it holds.
+    let tab = workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).into_iter().find(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID).map(|tab| (tab.title, tab.view)));
+    assert_eq!(tab, Some(("Terminal", crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+}
+
+/// Clicking the kept Output tab, and dragging it to reorder, show the container itself: neither follows the
+/// moved Output view to the Explorer.
+#[gpui::test]
+fn kept_output_tab_click_and_drag_reorder_show_the_container(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.side_bar_view = SideBarView::Search;
+        workbench.show_view_container(MARKERS_CONTAINER_ID, cx);
+    });
+    cx.run_until_parked();
+    // The click focuses the kept container's content: typing goes to the Terminal, not where it was.
+    let focused = workbench.update_in(cx, |workbench, window, cx| {
+        window.focus(&workbench.outline_pane.focus, cx);
+        workbench.open_container_tab(crate::workbench::output_view::OUTPUT_VIEW_ID, window, cx);
+        workbench.terminal_view.focus.is_focused(window)
+    });
+    assert!(focused);
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+    workbench.update(cx, |workbench, cx| workbench.show_view_container(MARKERS_CONTAINER_ID, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| workbench.drop_composite(crate::workbench::output_view::OUTPUT_VIEW_ID, Part::Panel, Some((MARKERS_CONTAINER_ID, true)), window, cx));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+}
+
+/// The kept Output container holds empty Test Results first and Terminal second: the `hideIfEmpty` first view
+/// does not hide the tab, and the container stays the panel's active one.
+#[gpui::test]
+fn kept_container_tab_stays_visible_behind_an_empty_hide_if_empty_view(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container("workbench.panel.testResults.view", crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        assert!(workbench.testing.results.is_empty());
+        workbench.open_panel_view(crate::workbench::terminal_view::TERMINAL_VIEW_ID, cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).iter().any(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+}
+
 #[gpui::test]
 fn a_view_alone_in_a_new_side_bar_entry_is_not_offered_another_one(cx: &mut TestAppContext) {
     let profile = Arc::new(Mutex::new(Storage::in_memory()));

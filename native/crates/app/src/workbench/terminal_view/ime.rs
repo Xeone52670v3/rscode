@@ -228,13 +228,13 @@ impl InputHandler for TerminalIme {
         }
     }
 
-    /// An Enter that commits a composition also runs the line, and an Escape that ends one is not sent, as VS Code
-    /// does on macOS (measured with Korean 2-Set and Vietnamese Telex). For the Enter, xterm.js's
-    /// `CompositionHelper.keydown` finalizes the composition and lets the key go on "so that the composition is sent
-    /// before the command is executed"; the Escape is kept by Chromium's input method path, as measured.
+    /// A key that ends a composition goes on to the terminal once the input method has committed it: an Enter runs
+    /// the line and an Escape is sent, as VS Code 1.151.0 does on macOS (measured with Korean 2-Set and Vietnamese
+    /// Telex: `한\e\r`). xterm.js's `CompositionHelper.keydown` finalizes the composition and lets the key go on "so
+    /// that the composition is sent before the command is executed".
     #[cfg(target_os = "macos")]
-    fn dispatches_key_ending_composition(&mut self, keystroke: &gpui::Keystroke, window: &mut Window, cx: &mut App) -> bool {
-        keystroke.key != "escape" && self.workbench.upgrade().is_some_and(|entity| {
+    fn dispatches_key_ending_composition(&mut self, _: &gpui::Keystroke, window: &mut Window, cx: &mut App) -> bool {
+        self.workbench.upgrade().is_some_and(|entity| {
             let workbench = entity.read(cx);
             self.focused(workbench, window) && workbench.terminal_view.ime_in_window(self.id, self.generation, window)
                 && workbench.terminal_view.instance(self.id).is_some_and(|instance| self.current(instance))
@@ -453,12 +453,12 @@ mod tests {
     }
 
     /// After AppKit commits a composition for an Enter or an Escape, the key itself: Enter runs the line, Escape is
-    /// not sent (VS Code 1.151.0 with Korean 2-Set and Vietnamese Telex).
+    /// sent (VS Code 1.151.0 with Korean 2-Set and Vietnamese Telex: `한\e\r`).
     #[cfg(target_os = "macos")]
     #[gpui::test]
-    fn enter_ending_a_composition_runs_the_line_and_escape_is_not_sent(cx: &mut gpui::TestAppContext) {
+    fn a_key_ending_a_composition_reaches_the_shell(cx: &mut gpui::TestAppContext) {
         let (_, cx, mut ime, received) = macos_terminal(cx);
-        for (key, dispatched) in [("enter", true), ("escape", false), ("backspace", true), ("left", true)] {
+        for (key, dispatched) in [("enter", true), ("escape", true), ("backspace", true), ("left", true)] {
             let keystroke = gpui::Keystroke::parse(key).unwrap();
             assert_eq!(cx.update(|window, cx| ime.dispatches_key_ending_composition(&keystroke, window, cx)), dispatched, "{key}");
         }
@@ -467,7 +467,12 @@ mod tests {
             ime.replace_text_in_range(None, "한", window, cx);
         });
         cx.simulate_keystrokes("enter");
-        assert_eq!(*received.borrow(), ["한", "\r"]);
+        cx.update(|window, cx| {
+            ime.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            ime.replace_text_in_range(None, "한", window, cx);
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(*received.borrow(), ["한", "\r", "한", "\x1b"]);
     }
 
     /// A commit the focus gate refuses (a menu owns the keyboard) still ends the composition, so keybindings no

@@ -952,8 +952,28 @@ impl Workbench {
         let border = self.connected_tab_border();
         let radius = px(7.);
         let surface_bg = |piece: Div| piece.bg(surface).group_hover(tab_group.clone(), move |piece| piece.bg(hover_surface));
-        let shoulder = |piece: Div| surface_bg(piece.absolute().bottom_0().size(radius));
-        let strip_corner = || div().size_full().bg(self.tab_strip_background()).border_b_1().border_color(border);
+        // connectedEditorTabs.css: paint the shoulder outside a rounded hole, leaving the neighbor visible.
+        let shoulder = |piece: Div, left: bool| {
+            let curve = radius / 2.; // The existing square's border is clamped to half its side.
+            let shadow = move |color: Rgba| vec![gpui::BoxShadow {
+                color: color.into(),
+                offset: point(if left { -curve } else { curve }, -curve),
+                blur_radius: px(0.),
+                spread_radius: -curve,
+                inset: true,
+            }];
+            let radii = if left { gpui::Corners { bottom_right: curve, ..Default::default() } } else { gpui::Corners { bottom_left: curve, ..Default::default() } };
+            let widths = if left { gpui::Edges { bottom: px(1.), right: px(1.), ..Default::default() } } else { gpui::Edges { bottom: px(1.), left: px(1.), ..Default::default() } };
+            let stroke = canvas(|_, _, _| (), move |bounds, _, window, _| {
+                // The inset shadow covers the device pixels rather than rounding to the nearest edge.
+                let scale = window.scale_factor();
+                let bounds = Bounds::from_corners(bounds.origin.scale(scale).map(|v| px(v.0.floor() / scale)), bounds.bottom_right().scale(scale).map(|v| px(v.0.ceil() / scale)));
+                window.paint_quad(gpui::quad(bounds, radii, gpui::transparent_black(), widths, border, Default::default()));
+            }).size_full();
+            piece.absolute().bottom_0().size(radius).shadow(shadow(surface))
+                .when(hover_surface != surface, |piece| piece.group_hover(tab_group.clone(), move |piece| piece.shadow(shadow(hover_surface))))
+                .child(stroke)
+        };
         let TabRow::Main { first, clip, after_sticky, .. } = row else { unreachable!("the upper bar's tab returned above") };
         // connectedEditorTabs.css: the first tab's top left corner is the part's, square in compact density.
         let square_corner = first && self.compact_density();
@@ -995,14 +1015,14 @@ impl Workbench {
             })
             // The first tab meets the part's own rounded corner, so it has no left shoulder; nor has one at the bar's start.
             // The shoulders overlap the fill by its stroke, so the fill's side border runs on into their curves.
-            .when(!first && !clip.left_edge, |tab| tab.child(shoulder(div().left(px(1.) - radius)).child(strip_corner().border_r_1().rounded_br(radius))))
+            .when(!first && !clip.left_edge, |tab| tab.child(shoulder(div().left(px(1.) - radius), true)))
             .child(tab)
             .when(clip.left > 0., |tab| tab.child(fill().left(px(clip.left)).w(radius).when(!after_sticky, |cap| cap.border_l_1()).rounded_tl(radius)))
             .when(clip.right > 0., |tab| {
                 tab.child(div().absolute().top_0().bottom_0().right(px(clip.right) - radius).w(radius).bg(self.tab_strip_background()))
                     .child(fill().right(px(clip.right)).w(radius).border_r_1().rounded_tr(radius))
             })
-            .child(shoulder(div().right(px(clip.right + 1.) - radius)).child(strip_corner().border_l_1().rounded_bl(radius)))
+            .child(shoulder(div().right(px(clip.right + 1.) - radius), false))
             .when_some(active_border, |tab, color| tab.child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(color)))
             .children(drop_line)
     }

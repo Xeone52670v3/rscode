@@ -462,6 +462,10 @@ fn a_reloaded_window_keeps_its_title_bar_style(cx: &mut TestAppContext) {
 /// A scratch dir holding `p/sub/deep.txt`, a local folder on `p`, and a `vscode-vfs` folder at the same path.
 fn local_and_vfs(name: &str) -> (PathBuf, config::workspace::Workspace, config::workspace::Workspace) {
     let dir = std::env::temp_dir().join(format!("rscode-{name}-{}", std::process::id()));
+    // The `fsPath` of the stored URI: Windows reads the drive letter back in lower case (windows_state.rs `scratch`).
+    // Elsewhere the path stays as it is: `fsPath` would also drop the leading `/` of a `TMPDIR` such as `/C:/tmp`.
+    #[cfg(windows)]
+    let dir = PathBuf::from(Uri::file(&dir.to_string_lossy()).fs_path());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("p/sub")).unwrap();
     std::fs::write(dir.join("p/sub/deep.txt"), "").unwrap();

@@ -504,14 +504,123 @@ fn recent_pick(entry: &Value, handle: i64, current: Option<&Path>) -> Item {
     }
 }
 
-/// labels.ts `splitRecentLabel` of a label without a remote suffix: posix `basename` and `dirname`.
+/// labels.ts `splitRecentLabel`: the name and the parent path of a recent label. A remote suffix
+/// (` [SSH: host]`) stays on the name.
 pub fn split_recent_label(label: &str) -> (String, String) {
-    let trimmed = label.trim_end_matches('/');
-    match trimmed.rsplit_once('/') {
-        Some(("", name)) => (name.to_string(), "/".to_string()),
-        Some((parent, name)) => (name.to_string(), parent.to_string()),
-        None if trimmed.is_empty() => (label.to_string(), String::new()),
-        None => (trimmed.to_string(), ".".to_string()),
+    if let Some(rest) = label.strip_suffix(']')
+        && let Some(index) = rest.rfind(" [")
+    {
+        let (name, parent) = split_name(&label[..index]);
+        return (format!("{name}{}", &label[index..]), parent);
+    }
+    split_name(label)
+}
+
+/// labels.ts `splitName`: posix `basename` and `dirname` when the path has a `/`, else the win32 ones,
+/// so `C:\a\b` is `b` in `C:\a`. A root alone is the name, with no parent.
+fn split_name(full_path: &str) -> (String, String) {
+    let (name, parent) = if full_path.contains('/') {
+        let trimmed = full_path.trim_end_matches('/');
+        match trimmed.rsplit_once('/') {
+            Some(("", name)) => (name, "/"),
+            Some((parent, name)) => (name, parent),
+            None if trimmed.is_empty() => ("", "/"),
+            None => (trimmed, "."),
+        }
+    } else {
+        (win32_basename(full_path), win32_dirname(full_path))
+    };
+    if name.is_empty() { (parent.to_string(), String::new()) } else { (name.to_string(), parent.to_string()) }
+}
+
+fn is_win32_separator(byte: u8) -> bool {
+    byte == b'\\' || byte == b'/'
+}
+
+fn has_drive_letter(path: &[u8]) -> bool {
+    path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':'
+}
+
+/// Node's `path.win32.basename`.
+fn win32_basename(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut start = if has_drive_letter(bytes) { 2 } else { 0 };
+    let mut end = None;
+    for index in (start..bytes.len()).rev() {
+        if is_win32_separator(bytes[index]) {
+            if end.is_some() {
+                start = index + 1;
+                break;
+            }
+        } else if end.is_none() {
+            end = Some(index + 1);
+        }
+    }
+    end.map_or("", |end| &path[start..end])
+}
+
+/// Node's `path.win32.dirname`.
+fn win32_dirname(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return ".";
+    }
+    if len == 1 {
+        return if is_win32_separator(bytes[0]) { path } else { "." };
+    }
+    let mut root_end = None;
+    let mut offset = 0;
+    if is_win32_separator(bytes[0]) {
+        root_end = Some(1);
+        offset = 1;
+        if is_win32_separator(bytes[1]) {
+            // A UNC root: `\\server\share`.
+            let mut j = 2;
+            let mut last = j;
+            while j < len && !is_win32_separator(bytes[j]) {
+                j += 1;
+            }
+            if j < len && j != last {
+                last = j;
+                while j < len && is_win32_separator(bytes[j]) {
+                    j += 1;
+                }
+                if j < len && j != last {
+                    last = j;
+                    while j < len && !is_win32_separator(bytes[j]) {
+                        j += 1;
+                    }
+                    if j == len {
+                        return path;
+                    }
+                    if j != last {
+                        root_end = Some(j + 1);
+                        offset = j + 1;
+                    }
+                }
+            }
+        }
+    } else if has_drive_letter(bytes) {
+        let end = if len > 2 && is_win32_separator(bytes[2]) { 3 } else { 2 };
+        root_end = Some(end);
+        offset = end;
+    }
+    let mut end = None;
+    let mut matched_separator = true;
+    for index in (offset..len).rev() {
+        if is_win32_separator(bytes[index]) {
+            if !matched_separator {
+                end = Some(index);
+                break;
+            }
+        } else {
+            matched_separator = false;
+        }
+    }
+    match end.or(root_end) {
+        Some(end) => &path[..end],
+        None => ".",
     }
 }
 

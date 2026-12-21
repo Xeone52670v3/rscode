@@ -364,7 +364,9 @@ fn an_opened_or_recent_folder_with_a_trailing_separator_is_sanitized(cx: &mut Te
     }
     assert_eq!(window_folders(cx).len(), 2, "one window on the folder");
     let recent = json!({ "folderUri": crate::uri::Uri::file(&dir.join("project").join("").to_string_lossy()).to_string(false) });
-    assert_eq!(super::recent_openable(&recent).path().as_os_str(), dir.join("project").as_os_str());
+    // The `fsPath` of the stored URI: Windows reads the drive letter back in lower case (windows_state.rs `scratch`).
+    let stored = PathBuf::from(crate::uri::Uri::file(&dir.join("project").to_string_lossy()).fs_path());
+    assert_eq!(super::recent_openable(&recent).path().as_os_str(), stored.as_os_str());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -432,4 +434,24 @@ fn the_dock_follows_the_recently_opened_list_after_800_ms(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(dock(cx), Some(vec![]));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// labels.ts `splitRecentLabel`: the Welcome page's Recent list and Open Recent show a Windows path's name with its
+/// parent beside it (win32 `basename` and `dirname`), not the whole path followed by `.`.
+#[test]
+fn recent_labels_split_into_name_and_parent_like_labels_ts() {
+    let split = |label: &str| super::split_recent_label(label);
+    let pair = |name: &str, parent: &str| (name.to_string(), parent.to_string());
+    // Windows paths take win32 `basename`/`dirname`: no "." parent after the whole path.
+    assert_eq!(split(r"D:\work\src\app"), pair("app", r"D:\work\src"));
+    assert_eq!(split(r"D:\work"), pair("work", r"D:\"));
+    assert_eq!(split(r"C:\"), pair(r"C:\", ""));
+    assert_eq!(split(r"C:\a\b\"), pair("b", r"C:\a"));
+    assert_eq!(split(r"\\server\share\dir"), pair("dir", r"\\server\share\"));
+    assert_eq!(split(r"D:\a\b (Workspace)"), pair("b (Workspace)", r"D:\a"));
+    assert_eq!(split("/home/u/project"), pair("project", "/home/u"));
+    assert_eq!(split("/project/"), pair("project", "/"));
+    assert_eq!(split("/"), pair("/", ""));
+    assert_eq!(split("project"), pair("project", "."));
+    assert_eq!(split("/home/u/project [SSH: host]"), pair("project [SSH: host]", "/home/u"));
 }

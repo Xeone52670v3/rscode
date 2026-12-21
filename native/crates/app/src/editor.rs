@@ -282,12 +282,18 @@ fn creation_indentation(lines: &[String], settings: &Settings, path: &Path, lang
     }
 }
 
-/// modelService.ts `_getEOL` and `_readModelOptions`: the language's `files.eol` when it is `\n` or `\r\n`, else LF
-/// as `auto` gives on macOS. textResourcePropertiesService.ts reads it with the resource too.
+/// modelService.ts `_getEOL` and `_readModelOptions`: the language's `files.eol` when it is `\n` or `\r\n`, else
+/// `\r\n` on Windows and `\n` on macOS/Linux for `auto`. textResourcePropertiesService.ts reads it with the resource too.
 fn default_eol(settings: &Settings, path: &Path, language_id: &str) -> &'static str {
+    default_eol_in(cfg!(windows), settings, path, language_id)
+}
+
+fn default_eol_in(windows: bool, settings: &Settings, path: &Path, language_id: &str) -> &'static str {
     let overrides = Overrides { resource: Some(path), override_identifier: Some(language_id) };
-    match settings.get_value(Some("files.eol"), &overrides) {
-        Some(eol) if eol == "\r\n" => "\r\n",
+    match settings.get_value(Some("files.eol"), &overrides).as_ref().and_then(serde_json::Value::as_str) {
+        Some("\r\n") => "\r\n",
+        Some("\n") => "\n",
+        _ if windows => "\r\n",
         _ => "\n",
     }
 }
@@ -1950,6 +1956,20 @@ impl EditorGroup {
         }
     }
 
+    /// Records `index` in `group_id` as the next most recently active editor without changing focus.
+    pub fn mark_editor_recent(&mut self, group_id: u32, index: usize) {
+        self.activation_order += 1;
+        let order = self.activation_order;
+        let editors = match self.other_groups.iter_mut().find(|group| group.id == group_id) {
+            Some(group) => &mut group.editors,
+            None if self.id == group_id => &mut self.editors,
+            None => return,
+        };
+        if let Some(editor) = editors.get_mut(index) {
+            editor.last_active = order;
+        }
+    }
+
     fn mark_recent(&mut self, index: usize) {
         self.activation_order += 1;
         self.editors[index].last_active = self.activation_order;
@@ -2532,5 +2552,19 @@ mod tests {
         let editor = group.active_mut().unwrap();
         editor.move_to(Position::new(0, 4), false);
         assert_eq!(editor.highlights, [(0, 4..6), (0, 9..11)]);
+    }
+
+    #[test]
+    fn default_eol_uses_crlf_for_auto_on_windows_and_lf_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("code-gpui-eol-auto-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        std::fs::write(dir.join("User/settings.json"), r#"{ "files.eol": "auto", "[lf_lang]": { "files.eol": "\n" }, "[crlf_lang]": { "files.eol": "\r\n" } }"#).unwrap();
+        let settings = Settings::load(config::registry::Registry::core(), dir.join("User"), None);
+        let path = Path::new("Untitled-1");
+        assert_eq!(default_eol_in(true, &settings, path, "plaintext"), "\r\n");
+        assert_eq!(default_eol_in(false, &settings, path, "plaintext"), "\n");
+        assert_eq!(default_eol_in(true, &settings, path, "lf_lang"), "\n");
+        assert_eq!(default_eol_in(false, &settings, path, "crlf_lang"), "\r\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -157,18 +157,24 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
     0
 }
 
+fn child_env(vars: impl IntoIterator<Item = (String, String)>, cwd: &Path) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = vars
+        .into_iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "ELECTRON_RUN_AS_NODE" | "_" | "VSCODE_CWD" | "VSCODE_CLI" | "ELECTRON_NO_ATTACH_CONSOLE"))
+        .collect();
+    env.push(("VSCODE_CLI".into(), "1".into()));
+    // Always pass the CLI's working directory so a stale inherited VSCODE_CWD (e.g. from a parent IDE) does not override `rscode .`.
+    env.push(("VSCODE_CWD".into(), cwd.to_string_lossy().into_owned()));
+    env.push(("ELECTRON_NO_ATTACH_CONSOLE".into(), "1".into()));
+    env
+}
+
 /// `ELECTRON_RUN_AS_NODE` dropped and `VSCODE_CLI` set (cli.ts, `isLaunchedFromCli`); on macOS through `open -n -g`
 /// as upstream when the binary is in an app bundle, so the app starts as from the Dock (issue 102975). `--verbose`
 /// and `--status` print the app's output: upstream redirects `open`'s to temp files, the port runs the binary.
 fn spawn_app(argv: &[String], shows_output: bool) -> std::io::Result<std::process::Child> {
     let exe = std::env::current_exe()?;
-    let mut env: Vec<(String, String)> = std::env::vars().filter(|(key, _)| key != "ELECTRON_RUN_AS_NODE" && key != "_").collect();
-    env.push(("VSCODE_CLI".into(), "1".into()));
-    // bootstrap-node.ts `setupCurrentWorkingDirectory`.
-    if !env.iter().any(|(key, _)| key == "VSCODE_CWD") {
-        env.push(("VSCODE_CWD".into(), std::env::current_dir()?.to_string_lossy().into_owned()));
-    }
-    env.push(("ELECTRON_NO_ATTACH_CONSOLE".into(), "1".into()));
+    let env = child_env(std::env::vars(), &std::env::current_dir()?);
     let bundled = exe.parent().and_then(Path::parent).is_some_and(|contents| contents.join("Info.plist").is_file());
     let mut command = match bundled && !shows_output {
         true => {
@@ -498,5 +504,19 @@ mod tests {
         let profile = std::fs::read_to_string(extensions.join("extensions.json")).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(profile, "[]", "the extension is uninstalled before the CLI exits");
+    }
+
+    #[test]
+    fn child_env_overrides_inherited_vscode_cwd() {
+        let vars = [
+            ("PATH".into(), "/bin".into()),
+            ("ELECTRON_RUN_AS_NODE".into(), "1".into()),
+            ("VSCODE_CWD".into(), r"C:\Windows\System32".into()),
+        ];
+        let cwd = Path::new(r"D:\projects\rscode");
+        let env = super::child_env(vars, cwd);
+        assert!(!env.iter().any(|(key, _)| key == "ELECTRON_RUN_AS_NODE"));
+        let cwds: Vec<&str> = env.iter().filter(|(key, _)| key == "VSCODE_CWD").map(|(_, value)| value.as_str()).collect();
+        assert_eq!(cwds, [r"D:\projects\rscode"]);
     }
 }

@@ -216,7 +216,7 @@ impl Workbench {
         }
         self.save_view_customizations(&customizations);
         self.leave_moved_side_bar_container();
-        match self.panel.views.iter().find(|view| view.id == id) {
+        match self.panel.views.iter().find(|view| view.id == id).filter(|_| self.moved_panel_view(id).is_none()) {
             Some(view) => (view.open)(self, window, cx),
             None => {
                 self.show_view_container(id, cx);
@@ -233,6 +233,20 @@ impl Workbench {
             return;
         }
         self.show_view_container(id, cx);
+    }
+
+    /// A container's tab: its own view opens it, unless that view moved out and other views hold the container,
+    /// which then shows as itself instead of following the moved view.
+    pub(super) fn open_container_tab(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.panel.views.iter().find(|view| view.id == id).filter(|_| self.moved_panel_view(id).is_none()) {
+            Some(view) => (view.open)(self, window, cx),
+            // `openPaneComposite(id, true)`: the kept container shows and its content takes the focus, as a
+            // view's own open does, instead of leaving typing where it was.
+            None => {
+                self.show_view_container(id, cx);
+                self.focus_pane_composite(self.container_location(id), window, cx);
+            }
+        }
     }
 
     /// The view of a built-in panel container when it is no longer in it.
@@ -356,11 +370,14 @@ impl Workbench {
     }
 
     fn panel_tab_visible(&self, tab: &CompositeTab) -> bool {
-        self.panel.views.iter().find(|view| view.view_id == tab.view).is_none_or(|view| (view.visible)(self))
+        let eligible = |view_id: &str| self.panel.views.iter().find(|view| view.view_id == view_id).is_none_or(|view| (view.visible)(self));
+        // A kept container's tab is titled after its first held view, but a `hideIfEmpty` first view (empty
+        // Test Results) must not hide the tab while another held view (Terminal) shows.
+        eligible(tab.view) || self.views_in(tab.id).iter().any(|view| eligible(view.id))
     }
 
     /// The part's composite bar items, pinned or not (`visibleItems`): the built-in containers by registration order
-    /// while their view is in them, then the generated ones.
+    /// while any view is in them, then the generated ones.
     pub(super) fn part_composites(&self, part: Part) -> Vec<CompositeTab> {
         let tabs = self.part_containers(part).into_iter().filter(|tab| self.panel_tab_visible(tab)).collect();
         self.in_bar_order(part, tabs, |tab| tab.id)
@@ -370,9 +387,19 @@ impl Workbench {
     fn part_containers(&self, part: Part) -> Vec<CompositeTab> {
         let mut tabs = Vec::new();
         for view in &self.panel.views {
-            if self.container_location(view.id) == part && self.moved_panel_view(view.id).is_none() {
-                tabs.push(CompositeTab { id: view.id, title: super::activity_bar_menu::composite_label(view.id, view.title), view: view.view_id });
+            if self.container_location(view.id) != part {
+                continue;
             }
+            // A container stays while any view is in it: Terminal moved into Output, whose own view moved out,
+            // still opens there instead of falling back to the first tab.
+            let present = self.views_in(view.id);
+            let Some(first) = present.first() else { continue };
+            let own_view_present = present.iter().any(|in_container| in_container.id == view.view_id);
+            let tab_view = if own_view_present { view.view_id } else { first.id };
+            // viewContainerModel.ts `updateContainerInfo`: with its own view gone, the tab is titled after the
+            // first view it holds, as upstream titles it after that view's containerTitle or name.
+            let title = if own_view_present { super::activity_bar_menu::composite_label(view.id, view.title) } else { first.name };
+            tabs.push(CompositeTab { id: view.id, title, view: tab_view });
         }
         // viewsExtensionPoint.ts: an extension's panel containers order after the built-in ones and `hideIfEmpty`.
         let when_context = self.view_when_context();
@@ -608,10 +635,7 @@ impl Workbench {
             .child(self.compact_activity_icon(id, color, hover_color).h(px(TITLE_HEIGHT)))
             .child(self.panel_tab_hover(tab, window))
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-            .on_click(cx.listener(move |workbench, _, window, cx| match workbench.panel.views.iter().find(|view| view.id == id) {
-                Some(view) => (view.open)(workbench, window, cx),
-                None => workbench.show_view_container(id, cx),
-            }))
+            .on_click(cx.listener(move |workbench, _, window, cx| workbench.open_container_tab(id, window, cx)))
     }
 
     /// compositePart.ts title area under a header composite bar: the active container's title label, as the side
@@ -817,10 +841,7 @@ impl Workbench {
             .children(badge)
             .child(self.panel_tab_hover(view, window))
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-            .on_click(cx.listener(move |workbench, _, window, cx| match workbench.panel.views.iter().find(|view| view.id == id) {
-                Some(view) => (view.open)(workbench, window, cx),
-                None => workbench.show_view_container(id, cx),
-            }))
+            .on_click(cx.listener(move |workbench, _, window, cx| workbench.open_container_tab(id, window, cx)))
     }
 
     pub(super) fn connected_pane_tab_border(&self, part: Part) -> Rgba {

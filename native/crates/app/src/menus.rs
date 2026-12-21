@@ -1214,9 +1214,32 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
     items.extend(crate::workbench::scm_actions::menu_items());
     // actions.ts MenuItemAction reads the localized title, including the toggled and alternate titles.
     // Resolve only the built-in registry, before sorting or adding already-localized extension contributions.
-    // The main menu's English titles identify native menus in electron-main/menubar.ts.
     for item in &mut items {
         if item.menu == MenuId::MenubarMainMenu {
+            // AppKit's menu builder identifies menus by their English title. The custom menubar uses the
+            // mnemonicTitle from menubar.contribution.ts (Run is contributed by debug.contribution.ts).
+            if !cfg!(target_os = "macos") && let Entry::Submenu { submenu, .. } = item.entry {
+                let key = match submenu {
+                    MenuId::MenubarFileMenu => "mFile",
+                    MenuId::MenubarEditMenu => "mEdit",
+                    MenuId::MenubarSelectionMenu => "mSelection",
+                    MenuId::MenubarViewMenu => "mView",
+                    MenuId::MenubarGoMenu => "mGoto",
+                    MenuId::MenubarDebugMenu => "mRun",
+                    MenuId::MenubarTerminalMenu => "mTerminal",
+                    MenuId::MenubarHelpMenu => "mHelp",
+                    _ => continue,
+                };
+                let module = if submenu == MenuId::MenubarDebugMenu {
+                    "vs/workbench/contrib/debug/browser/debug.contribution"
+                } else {
+                    "vs/workbench/browser/parts/titlebar/menubar.contribution"
+                };
+                let title = crate::nls::localize_key(Some(&format!("{module}#{key}")), &item.title);
+                if title != item.title.as_str() {
+                    item.title = title.into_owned();
+                }
+            }
             continue;
         }
         let scope = format!("{:?}", item.menu);
@@ -1393,6 +1416,11 @@ pub fn command_icons(extensions: &[ScannedExtension]) -> std::collections::HashM
         }
     }
     icons
+}
+
+/// `MenuId.for('api:<id>')` of each contributed submenu.
+pub fn submenu_ids(extensions: &[ScannedExtension]) -> std::collections::HashMap<MenuId, String> {
+    contributed_submenus(extensions).into_iter().map(|(id, submenu, ..)| (submenu, format!("api:{id}"))).collect()
 }
 
 /// menusExtensionPoint.ts: a contributed submenu's `icon`, which its menu items show in toolbars.
@@ -1574,8 +1602,13 @@ pub fn menu_actions(registry: &[MenuItem], menu: MenuId, context: &dyn Context) 
 
 /// `menu_actions` of the groups `keep` takes, as `getActionBarActions` splits a toolbar's buttons from its `...`.
 pub fn menu_group_actions(registry: &[MenuItem], menu: MenuId, context: &dyn Context, keep: impl Fn(&str) -> bool) -> Vec<MenuAction> {
+    menu_item_actions(registry, menu, context, |item| keep(&item.group))
+}
+
+/// `menu_actions` of the items `keep` takes, their submenus whole.
+pub fn menu_item_actions(registry: &[MenuItem], menu: MenuId, context: &dyn Context, keep: impl Fn(&MenuItem) -> bool) -> Vec<MenuAction> {
     let holds = |expr: &Option<Expr>| expr.as_ref().is_none_or(|expr| expr.evaluate(context));
-    let mut items: Vec<&MenuItem> = registry.iter().filter(|item| item.menu == menu && keep(&item.group) && holds(&item.when)).collect();
+    let mut items: Vec<&MenuItem> = registry.iter().filter(|item| item.menu == menu && keep(item) && holds(&item.when)).collect();
     items.sort_by(|a, b| compare_menu_items(a, b));
     let mut actions = Vec::new();
     let mut group: Option<&str> = None;

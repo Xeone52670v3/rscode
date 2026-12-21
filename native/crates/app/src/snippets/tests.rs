@@ -565,3 +565,17 @@ fn bogus_variables_become_placeholders_in_the_code_snippet() {
     assert!(lazy.is_bogus() && !user("foo", "foo", "$TM_FILENAME $1").is_bogus());
     assert_eq!(snippet_completion(&lazy, Value::Null)["h"], "This is ${1:bogous} because it is a ${2:var}");
 }
+
+#[test]
+fn a_zed_package_s_snippets_json_is_for_every_language_and_reads_leniently() {
+    let mut files = Vec::new();
+    let contributions = [json!({ "path": "snippets.json", "zedGlobal": true }), json!({ "language": "toml", "path": "toml.json" }), json!({ "language": "elm", "path": "elm.json" })];
+    let errors = add_extension_snippet_files(&mut files, "zed-snippets", Path::new("/x/zed"), &contributions, |language| language == "toml");
+    assert_eq!(errors, ["Unknown language in `contributes.zed-snippets.language`. Provided value: elm"]);
+    assert_eq!(files, [SnippetFileLocation { location: "/x/zed/snippets.json".into(), default_scopes: None }, SnippetFileLocation { location: "/x/zed/toml.json".into(), default_scopes: Some(vec!["toml".into()]) }]);
+    let text = "{\n  // Zed reads its snippet files leniently.\n  \"Main\": { \"prefix\": \"main\", \"body\": [\"fn main() {\", \"\\t$0\", \"}\",], },\n}";
+    let file = SnippetFile::parse(SnippetSource::Extension, Path::new("/x/zed/snippets.json"), None, Some(("Zed Snippets", Path::new("/x/zed"))), text);
+    let mut bucket = Vec::new();
+    file.select("rust", &mut bucket);
+    assert_eq!(bucket.iter().map(|snippet| snippet.prefix.as_str()).collect::<Vec<_>>(), ["main"]);
+}

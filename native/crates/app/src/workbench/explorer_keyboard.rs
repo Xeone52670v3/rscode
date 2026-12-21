@@ -186,6 +186,28 @@ impl Workbench {
         }
     }
 
+    /// listService.ts `ResourceNavigator.onPointer` for a middle click (rscode#1208): the row is selected as a click
+    /// selects it and a file opens pinned with the focus kept in the Explorer; a folder toggles as a click toggles it
+    /// (abstractTree.ts `onViewPointer` takes the middle button too). With `workbench.list.openMode` `doubleClick`
+    /// nothing opens.
+    pub(super) fn explorer_row_middle_clicked(&mut self, path: &std::path::Path, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.list_click_mode();
+        window.focus(&self.explorer.focus.clone(), cx);
+        let Some(tree) = self.folder.as_mut() else { return };
+        tree.click_select(path, false, false);
+        cx.notify();
+        match is_dir {
+            true if mode.expand_on_double_click => {}
+            true => tree.toggle(path),
+            false if mode.open_on_double_click => {}
+            false => {
+                self.open_explorer_file(path.to_path_buf(), true, window, cx);
+                // `preserveFocus: true`: the pinned editor opens without taking the focus.
+                window.focus(&self.explorer.focus.clone(), cx);
+            }
+        }
+    }
+
     /// `open_file` of an Explorer item: one under a root of another scheme opens by its URI, through its provider.
     pub(super) fn open_explorer_file(&mut self, path: PathBuf, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(resource) = self.folder.as_ref().and_then(|tree| tree.provider_resource(&path)) else { return self.open_file(path, pinned, window, cx) };

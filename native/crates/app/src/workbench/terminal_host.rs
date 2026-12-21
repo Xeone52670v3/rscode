@@ -4,10 +4,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use exthost::session::ForwardedRequest;
 use gpui::{Context, Window};
 use serde_json::{Value, json};
+use storage::Storage;
 
 use super::Workbench;
 use super::terminal_editor::EditorTarget;
@@ -30,6 +32,17 @@ pub(super) struct Reported {
     executing: Option<Command>,
     /// The executing command's output, for `ITerminalCommandDto.output`.
     output: String,
+}
+
+/// Stores the newest collections handed over, if any. The storage is locked before the value is taken, so the writes
+/// land in the order their values were handed over, and the handover is locked only for the `take`: a slow write
+/// holds the storage, never the main thread handing over the next value.
+pub(super) fn store_handed_collections(storage: &Mutex<Storage>, to_write: &Mutex<Option<String>>) {
+    let mut storage = storage.lock().unwrap();
+    let serialized = to_write.lock().unwrap().take();
+    if let Some(serialized) = serialized {
+        storage.set(STORAGE_KEY, serialized);
+    }
 }
 
 impl Workbench {
@@ -57,6 +70,47 @@ impl Workbench {
         let automation = self.setting(&crate::terminal::profiles::setting("automationProfile"));
         let automation = if automation.is_object() { json!({ "profileName": "automationProfile", "path": automation["path"], "args": automation["args"], "isDefault": true }) } else { dto.clone() };
         self.host.send("ExtHostTerminalService", "$acceptDefaultProfile", vec![dto, automation]);
+    }
+
+    /// environmentVariableService.ts `@throttle(1000) _persistCollectionsEventually`: the first change is written at
+    /// once, the changes within the next second once at its end. A storage write commits to SQLite and flushes the
+    /// file, so it runs on the background executor: on the main thread the extensions' changes at startup held the window.
+    fn persist_environment_collections_eventually(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_view.host.persist_collections.is_some() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        match self.terminal_view.host.collections_persisted.map(|at| at + Duration::from_secs(1)).filter(|next| *next > now) {
+            None => self.write_environment_collections(now, cx),
+            Some(next) => {
+                self.terminal_view.host.persist_collections = Some(cx.spawn(async move |workbench, cx| {
+                    cx.background_executor().timer(next - now).await;
+                    _ = workbench.update(cx, |workbench, cx| {
+                        workbench.terminal_view.host.persist_collections = None;
+                        workbench.write_environment_collections(cx.background_executor().now(), cx);
+                    });
+                }));
+            }
+        }
+    }
+
+    /// Hands the collections to a background write, which stores the newest value handed over when it runs.
+    fn write_environment_collections(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let host = &mut self.terminal_view.host;
+        host.collections_persisted = Some(now);
+        *host.collections_to_write.lock().unwrap() = Some(host.environment_collections.serialize_persistent());
+        let (storage, to_write) = (self.workspace_storage.clone(), host.collections_to_write.clone());
+        cx.background_executor().spawn(async move { store_handed_collections(&storage, &to_write) }).detach();
+    }
+
+    /// At quit and when the window closes: a change still waiting for its write is written now, as the storage
+    /// service flushes at shutdown.
+    pub(super) fn flush_environment_collections(&mut self) {
+        let host = &mut self.terminal_view.host;
+        if host.persist_collections.take().is_some() {
+            *host.collections_to_write.lock().unwrap() = Some(host.environment_collections.serialize_persistent());
+        }
+        store_handed_collections(&self.workspace_storage, &host.collections_to_write);
     }
 
     pub fn handle_terminal_request(&mut self, request: ForwardedRequest, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
@@ -113,9 +167,7 @@ impl Workbench {
                 let collection = Some(arg(2)).filter(|collection| !collection.is_null());
                 let collections = &mut self.terminal_view.host.environment_collections;
                 collections.set(arg(0).as_str().unwrap_or_default(), arg(1) == true, collection.as_ref(), &arg(3));
-                // `_persistCollectionsEventually` debounces; the port's storage writes are cheap, so it writes now.
-                let serialized = collections.serialize_persistent();
-                self.workspace_storage.lock().unwrap().set(STORAGE_KEY, serialized);
+                self.persist_environment_collections_eventually(cx);
             }
             ("MainThreadTerminalService", "$sendProcessData") => {
                 let data = arg(1).as_str().unwrap_or_default().to_owned();

@@ -408,7 +408,7 @@ impl Workbench {
             let language = workbench.languages.language_of(&path, content.split(['\r', '\n']).next().unwrap_or_default()).to_string();
             let themes = crate::theme::default_themes(&workbench.extensions);
             let settings = workbench.settings.lock().unwrap();
-            match crate::syntax::tree_sitter::capture_syntax_tokens(&settings, &language, &content, &themes) {
+            match crate::syntax::tree_sitter::capture_syntax_tokens(workbench.languages.tree_sitter_grammar(&language, &settings), &content, &themes) {
                 Ok(tokens) => Outcome::Ready(Ok(Value::Array(tokens))),
                 Err(error) => Outcome::error(error),
             }

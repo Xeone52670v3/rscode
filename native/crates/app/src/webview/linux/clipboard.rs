@@ -43,7 +43,7 @@ pub(super) const CLIPBOARD_ISOLATED_SCRIPT: &str = r#"(() => {
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.rscodeClipboard;
   if (!handler) return;
   const send = text => {
-    if (typeof text === 'string' && text.length > 0) {
+    if (typeof text === 'string') {
       handler.postMessage(text);
     }
   };
@@ -80,17 +80,17 @@ pub(super) const CLIPBOARD_ISOLATED_SCRIPT: &str = r#"(() => {
         const custom = state.custom;
         state.copying = false;
         state.custom = null;
-        if (custom) {
+        if (custom !== null) {
           send(custom);
-        } else if (!e.defaultPrevented) {
+        } else if (!e.defaultPrevented && fallback.length > 0) {
           send(fallback);
         }
       }, 0);
     };
     w.addEventListener('__rscode_cb_data', onData, false);
     w.addEventListener('__rscode_cb_write', onWrite, false);
-    w.addEventListener('copy', onCopy, false);
-    w.addEventListener('cut', onCopy, false);
+    w.addEventListener('copy', onCopy, true);
+    w.addEventListener('cut', onCopy, true);
     const onLoad = w.__rscodeCbLoad ??= e => {
       const frame = e.target;
       if (frame instanceof w.HTMLIFrameElement && frame.contentDocument) {
@@ -127,9 +127,14 @@ pub(super) const CLIPBOARD_PAGE_SCRIPT: &str = r#"(() => {
       };
     }
     const cb = w.navigator && w.navigator.clipboard;
+    const seqState = w.__rscodeCbSeq ??= { next: 0, sent: 0 };
+    const isActive = () => !!(w.navigator && w.navigator.userActivation && w.navigator.userActivation.isActive);
     if (cb && typeof cb.writeText === 'function') {
       const orig = cb.writeText.bind(cb);
       cb.writeText = text => {
+        if (!isActive()) return orig(text);
+        const seq = ++seqState.next;
+        seqState.sent = seq;
         w.dispatchEvent(new w.CustomEvent('__rscode_cb_write', { detail: String(text) }));
         return Promise.resolve(orig(text)).catch(() => {});
       };
@@ -137,10 +142,15 @@ pub(super) const CLIPBOARD_PAGE_SCRIPT: &str = r#"(() => {
     if (cb && typeof cb.write === 'function') {
       const orig = cb.write.bind(cb);
       cb.write = items => {
+        if (!isActive()) return orig(items);
+        const seq = ++seqState.next;
         for (const item of items || []) {
           if (item && item.types && item.types.includes('text/plain')) {
             item.getType('text/plain').then(blob => blob.text()).then(text => {
-              w.dispatchEvent(new w.CustomEvent('__rscode_cb_write', { detail: String(text) }));
+              if (seq > seqState.sent) {
+                seqState.sent = seq;
+                w.dispatchEvent(new w.CustomEvent('__rscode_cb_write', { detail: String(text) }));
+              }
             }).catch(() => {});
             break;
           }
@@ -184,9 +194,6 @@ fn is_wayland(display_type: &str) -> bool {
 
 /// Queues `text` copied in a Wayland webview for `sync` to write to GPUI's clipboard.
 pub(super) fn record_copy(text: String) {
-    if text.is_empty() {
-        return;
-    }
     PENDING.with(|pending| pending.borrow_mut().copied = Some(text));
     pump::nudge_pump();
 }
@@ -331,8 +338,11 @@ mod tests {
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("e.isTrusted"));
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("userActivation"));
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("frame.contentDocument"));
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("addEventListener('copy', onCopy, true)"));
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("custom !== null"));
         assert!(!CLIPBOARD_PAGE_SCRIPT.contains("rscodeClipboard"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("cb.writeText"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("frame.contentDocument"));
+        assert!(CLIPBOARD_PAGE_SCRIPT.contains("if (!isActive()) return orig(text);"));
     }
 }

@@ -37,6 +37,19 @@ pub fn ctrl_cmd(os: Os, modifiers: gpui::Modifiers) -> bool {
     }
 }
 
+/// The platform modifier `ctrl_cmd` does not name on `os`: Ctrl on macOS, Win/Super elsewhere (`KeyMod.WinCtrl`).
+pub fn win_ctrl(os: Os, modifiers: gpui::Modifiers) -> bool {
+    match os {
+        Os::Macintosh => modifiers.control,
+        Os::Windows | Os::Linux => modifiers.platform,
+    }
+}
+
+/// `KeyMod.CtrlCmd` held alone (no Shift, Alt, or Win/Ctrl secondary modifier).
+pub fn only_ctrl_cmd(os: Os, modifiers: gpui::Modifiers) -> bool {
+    ctrl_cmd(os, modifiers) && !modifiers.shift && !modifiers.alt && !win_ctrl(os, modifiers)
+}
+
 /// The key `ctrl_cmd` answers to on this build's OS, held alone.
 #[cfg(test)]
 pub fn ctrl_cmd_key() -> gpui::Modifiers {
@@ -177,6 +190,9 @@ impl Chord {
     /// The boxes `KeybindingLabel.renderChord` draws: one per modifier, then the key.
     pub fn key_caps_in(&self, os: Os) -> Vec<String> {
         if let Some((mapper, chord)) = self.mapped(os).filter(|(mapper, chord)| mapper.label(&[*chord]).is_some()) {
+            return mapper.key_caps(&chord);
+        }
+        if let Some((mapper, chord)) = self.windows_mapped(os) {
             return mapper.key_caps(&chord);
         }
         let mut caps = Vec::new();
@@ -1095,4 +1111,22 @@ pub fn user_keybindings(path: &Path) -> Vec<Item> {
         return Vec::new();
     };
     rules.iter().filter_map(|rule| rule_item(rule, rule.get("key").and_then(Value::as_str).unwrap_or(""), false)).collect()
+}
+
+#[cfg(test)]
+mod windows_parity_tests {
+    use super::*;
+
+    #[test]
+    fn only_ctrl_cmd_matches_primary_modifier_per_os() {
+        let ctrl = gpui::Modifiers::control();
+        let cmd = gpui::Modifiers::command();
+        let ctrl_shift = gpui::Modifiers { control: true, shift: true, ..Default::default() };
+        assert!(only_ctrl_cmd(Os::Windows, ctrl));
+        assert!(!only_ctrl_cmd(Os::Windows, cmd));
+        assert!(!only_ctrl_cmd(Os::Windows, ctrl_shift));
+        assert!(only_ctrl_cmd(Os::Linux, ctrl));
+        assert!(only_ctrl_cmd(Os::Macintosh, cmd));
+        assert!(!only_ctrl_cmd(Os::Macintosh, ctrl));
+    }
 }

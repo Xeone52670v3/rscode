@@ -47,18 +47,25 @@ fn workbench_with_cells(cells: serde_json::Value, cx: &mut TestAppContext) -> (g
 }
 
 #[gpui::test]
-fn a_notebook_tab_is_named_by_its_decoded_file_name(cx: &mut TestAppContext) {
+fn a_file_backed_notebook_keeps_its_name_and_represents_its_path(cx: &mut TestAppContext) {
     let (workbench, cx, _) = workbench_with_cells(json!([]), cx);
-    let uri = json!({ "scheme": "file", "authority": "", "path": "/notes/Лабораторна 10.ipynb", "query": "", "fragment": "" });
-    let name = workbench.update_in(cx, |workbench, window, cx| {
+    let path = Path::new(if cfg!(windows) { r"c:\notes\Лабораторна 10.ipynb" } else { "/notes/Лабораторна 10.ipynb" });
+    let uri = exthost::scan::file_uri(path);
+    workbench.update_in(cx, |workbench, window, cx| {
         let key = crate::notebook::uri_string(&uri);
         workbench.host.notebooks.held.push(key.clone());
-        workbench.add_notebook(uri.clone(), "jupyter-notebook", &json!({ "cells": [], "metadata": {} }), false, cx);
+        workbench.add_notebook(uri.clone(), "jupyter-notebook", &json!({ "cells": [{ "cellKind": 2, "language": "python", "source": "x", "outputs": [], "metadata": {} }], "metadata": {} }), false, cx);
         workbench.show_notebook(&key, &json!({}), window, cx).unwrap();
         workbench.host.notebooks.held.clear();
-        workbench.editor_name(workbench.editors.active_tab().unwrap())
+        window.focus(&workbench.editor_focus, cx);
     });
-    assert_eq!(name, "Лабораторна 10.ipynb");
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, _| {
+        assert_eq!(workbench.editors.active().unwrap().document().scheme, crate::notebook::CELL_SCHEME);
+        assert_eq!(workbench.editor_name(workbench.editors.active_tab().unwrap()), "Лабораторна 10.ipynb");
+        workbench.sync_window_title(window);
+        assert_eq!(workbench.lifecycle.represented_filename.as_deref(), Some(path));
+    });
 }
 
 fn run(workbench: &gpui::Entity<Workbench>, id: &str, cx: &mut VisualTestContext) {
@@ -312,10 +319,12 @@ fn the_focused_cell_is_the_code_editor_the_workbench_edits(cx: &mut TestAppConte
     run(&workbench, "notebook.cell.insertCodeCellBelow", cx);
     run(&workbench, "type", cx);
     assert_eq!(sources(&workbench, cx), ["x", "1"]);
-    workbench.update(cx, |workbench, _| {
+    workbench.update_in(cx, |workbench, window, _| {
         workbench.update_setting("workbench.editor.showTabs", json!("none"));
         assert_eq!(workbench.window_title(), "Untitled-1.ipynb");
         assert_eq!(workbench.command_center_label(), "● Untitled-1.ipynb");
+        workbench.sync_window_title(window);
+        assert!(workbench.lifecycle.represented_filename.is_none());
     });
 }
 
@@ -1175,8 +1184,10 @@ fn the_cell_toolbar_commands(cx: &mut TestAppContext) {
     run_on_cell(&workbench, "notebook.cell.cut", 0, cx);
     assert_eq!(sources(&workbench, cx), ["c", "# T", "c"]);
     assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("a\nb"));
+    let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+    let joined = format!("c{eol}# T");
     run_on_cell(&workbench, "notebook.cell.joinBelow", 0, cx);
-    assert_eq!(sources(&workbench, cx), ["c\n# T", "c"]);
+    assert_eq!(sources(&workbench, cx), [joined.as_str(), "c"]);
     // From the toolbar the cell editor has no cursor: the split point is the start.
     run_on_cell(&workbench, "notebook.cell.split", 0, cx);
     assert_eq!(sources(&workbench, cx), ["", "c\n# T", "c"]);

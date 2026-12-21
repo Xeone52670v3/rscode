@@ -54,6 +54,7 @@ pub struct Languages {
     /// `firstLine` patterns in registration order, anchored at the line start (languagesRegistry.ts).
     first_lines: Vec<(String, onig::Regex)>,
     pub grammars: textmate::Registry,
+    zed_grammars: HashMap<String, Arc<TreeSitterGrammar>>,
     pub brackets: HashMap<String, LanguageBrackets>,
     rules: HashMap<String, LanguageRules>,
     /// Each language's configuration file, the priority 0 entry of languageConfigurationRegistry.ts.
@@ -65,7 +66,7 @@ pub struct Languages {
 
 impl Languages {
     pub fn new(extensions: &[ScannedExtension]) -> Self {
-        let mut languages = Languages { associations: Vec::new(), ids: Vec::new(), names: HashMap::new(), lowercase_names: HashMap::new(), off_side: HashMap::new(), folding_markers: HashMap::new(), block_comments: HashMap::new(), line_comments: HashMap::new(), first_lines: Vec::new(), grammars: textmate::Registry::default(), brackets: HashMap::new(), rules: HashMap::new(), file_configurations: HashMap::new(), api_configurations: Vec::new() };
+        let mut languages = Languages { associations: Vec::new(), ids: Vec::new(), names: HashMap::new(), lowercase_names: HashMap::new(), off_side: HashMap::new(), folding_markers: HashMap::new(), block_comments: HashMap::new(), line_comments: HashMap::new(), first_lines: Vec::new(), grammars: textmate::Registry::default(), zed_grammars: HashMap::new(), brackets: HashMap::new(), rules: HashMap::new(), file_configurations: HashMap::new(), api_configurations: Vec::new() };
         languages.register(&serde_json::json!({ "id": PLAINTEXT, "extensions": [".txt"], "aliases": ["Plain Text", "text"] }), None);
         // languageConfigurationRegistry.ts registers plaintext's configuration itself.
         let pairs = ["{}", "[]", "()", "<>", "\"\"", "''", "``"].map(|pair| serde_json::json!({ "open": &pair[..1], "close": &pair[1..] }));
@@ -85,7 +86,18 @@ impl Languages {
             for language in contributed {
                 match language_reject(language) {
                     Some(reject) => error(reject),
-                    None => languages.register(language, Some(&extension.location)),
+                    None => {
+                        languages.register(language, Some(&extension.location));
+                        if let (Some(id), Some(path), false) = (language["id"].as_str(), language[exthost::zed_manifest::CONFIGURATION_KEY].as_str(), language[exthost::zed_manifest::MAPPED_KEY] == true) {
+                            match exthost::zed_manifest::read_language_configuration(&extension.location.join(path)) {
+                                Ok(config) => {
+                                    languages.configure(id, &config);
+                                    languages.file_configurations.insert(id.into(), config);
+                                }
+                                Err(reason) => error(format!("{path}: {reason:#}")),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -98,12 +110,28 @@ impl Languages {
                         if let Some(warning) = warning {
                             report(crate::notifications::Severity::Warning, warning);
                         }
-                        languages.grammars.register(&extension.location, grammar);
+                        if grammar.get(exthost::zed_manifest::TREE_SITTER_KEY).is_some() {
+                            if let Some(grammar) = TreeSitterGrammar::from_zed(extension, grammar) {
+                                languages.zed_grammars.insert(grammar.language_id.clone(), Arc::new(grammar));
+                            } else {
+                                report(crate::notifications::Severity::Error, "Invalid tree-sitter grammar contribution.".into());
+                            }
+                        } else {
+                            languages.grammars.register(&extension.location, grammar);
+                        }
                     }
                 }
             }
         }
         languages
+    }
+
+    /// A Zed grammar fills a language with no TextMate grammar, independent of extension scan order.
+    pub fn tree_sitter_grammar(&self, language: &str, settings: &config::service::Settings) -> Option<Arc<TreeSitterGrammar>> {
+        tree_sitter_grammar(language, settings).or_else(|| {
+            let grammar = self.zed_grammars.get(language)?;
+            self.grammars.scope_name(language).is_none().then(|| grammar.clone())
+        })
     }
 
     /// tokenizationTextModelPart.ts `_createTokenBackend`: tree-sitter's backend where `tree_sitter_grammar` gives one,
@@ -112,7 +140,7 @@ impl Languages {
         if too_large {
             return crate::syntax::Tokenization::new(None);
         }
-        match tree_sitter_grammar(language_id, settings) {
+        match self.tree_sitter_grammar(language_id, settings) {
             Some(grammar) => crate::syntax::Tokenization::tree_sitter(grammar, lines),
             None => crate::syntax::Tokenization::new(self.grammars.grammar(language_id)),
         }

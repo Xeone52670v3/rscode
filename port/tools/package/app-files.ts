@@ -6,7 +6,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempDisposableSync, readdirSync, read
 import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
-import { inertPackages, packageDirs, portBuiltins, shippedBuiltins, shipsFetchedFile, treeSitterLanguages } from './shipped-files.ts';
+import { fetchedBuiltins, inertPackages, ownBuiltins, packageDirs, shippedBuiltins, shipsFetchedFile, treeSitterLanguages } from './shipped-files.ts';
 import { copyTsrs } from '../tsrs/package.ts';
 import { vscodeSrc } from '../lib/vscode-src.ts';
 
@@ -119,7 +119,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	};
 
 	const skipped = /(^|[/\\])(src|test|tests|node_modules|\.vscode)([/\\]|$)|\.(ts|map)$/;
-	for (const extension of shippedBuiltins(extensionsDir)) {
+	for (const extension of [...shippedBuiltins(extensionsDir), ...ownBuiltins(join(app, 'product.json'), extensionsDir)]) {
 		const target = join(app, 'extensions', basename(extension));
 		cpSync(extension, target, { recursive: true, filter: source => !skipped.test(relative(extension, source)) });
 		for (const dir of packageDirs(target)) {
@@ -127,7 +127,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 		}
 	}
 	// The Open VSX ones ship their bundled node_modules.
-	for (const extension of portBuiltins(`${platform}-${arch}`)) {
+	for (const extension of fetchedBuiltins(`${platform}-${arch}`)) {
 		cpSync(extension, join(app, 'extensions', basename(extension)), { recursive: true, filter: source => shipsFetchedFile(source, `${platform}-${arch}`) });
 	}
 	for (const patch of new Bun.Glob('port/patches/extensions-*.patch').scanSync(root)) {

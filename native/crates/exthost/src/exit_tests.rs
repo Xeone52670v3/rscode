@@ -130,6 +130,7 @@ fn quit_reaps_hosts_paused_during_startup() {
         let dir = test_dir("paused-launch");
         let entry = dir.join("paused.cjs");
         std::fs::write(&entry, r#"
+            require('fs').writeFileSync(process.env.MARKER + '.editor', process.env.VSCODE_PID ?? '');
             const paused = () => require('fs').writeFileSync(process.env.MARKER, String(process.pid));
             if (process.env.PHASE === 'connect') {
                 paused();
@@ -171,6 +172,7 @@ fn quit_reaps_hosts_paused_during_startup() {
         }
         assert!(start.join().unwrap().is_err(), "shutdown cancels the startup");
         assert!(!alive(pid), "the session reaped its paused host");
+        assert_eq!(read(&dir, "pid.editor"), std::process::id().to_string());
         std::fs::remove_dir_all(&dir).unwrap();
         return;
     }

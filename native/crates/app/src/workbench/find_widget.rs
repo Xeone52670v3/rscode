@@ -597,13 +597,13 @@ impl Workbench {
             }
     }
 
-    /// `_onFindInputKeyDown` and `_onReplaceInputKeyDown`: Tab moves between the inputs, Cmd+Down to the editor.
+    /// `_onFindInputKeyDown` and `_onReplaceInputKeyDown`: Tab moves between the inputs, Cmd/Ctrl+Down to the editor.
     pub(super) fn find_input_key(&mut self, id: InputId, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
-            "down" if modifiers.platform && !modifiers.shift && !modifiers.alt => window.focus(&self.editor_focus, cx),
-            "tab" if id == InputId::Find && !modifiers.shift && self.replace_visible() => self.focus_find_input(InputId::Replace, window, cx),
-            "tab" if id == InputId::Replace && modifiers.shift => self.focus_find_input(InputId::Find, window, cx),
+            "down" if crate::keybindings::only_ctrl_cmd(crate::keybindings::OS, modifiers) => window.focus(&self.editor_focus, cx),
+            "tab" if id == InputId::Find && !modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform && self.replace_visible() => self.focus_find_input(InputId::Replace, window, cx),
+            "tab" if id == InputId::Replace && modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform => self.focus_find_input(InputId::Find, window, cx),
             _ => return false,
         }
         true
@@ -1330,7 +1330,6 @@ fn find_match_index(value: &str, matches_count: usize) -> Option<usize> {
     }
 }
 
-#[cfg(test)]
 #[test]
 fn go_to_match_parses_like_parse_int() {
     assert_eq!(find_match_index("2", 4), Some(1));

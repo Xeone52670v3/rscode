@@ -12,3 +12,4 @@ RUN bun run build
 FROM nginx:1.29-alpine-slim
 COPY --from=build /repo/site/out /usr/share/nginx/html
 COPY site/nginx.conf /etc/nginx/conf.d/default.conf
+VOLUME ["/srv/registry"]

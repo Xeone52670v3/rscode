@@ -91,19 +91,20 @@ impl Workbench {
         self.application_storage.lock().unwrap().set(ZERO_BASED_OFFSET_STORAGE_KEY, checked.to_string());
     }
 
-    /// gotoLineQuickAccess.ts `gotoLocation`: with Alt, Cmd and `openEditorPinned`, or the pick's side button, the
+    /// gotoLineQuickAccess.ts `gotoLocation`: with Alt, Cmd/Ctrl and `openEditorPinned`, or the pick's side button, the
     /// active editor opens in SIDE_GROUP at the position (this one's view state restored by the picker's hide).
     pub(super) fn go_to_location(&mut self, position: Position, in_background: bool, force_side_by_side: bool, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = window.modifiers();
         let open_editor_pinned = self.setting("workbench.editor.enablePreviewFromQuickOpen") != serde_json::json!(true) || self.setting("workbench.editor.enablePreview") == serde_json::json!(false);
-        if !(modifiers.alt || open_editor_pinned && modifiers.platform || force_side_by_side) {
+        let (side_by_side, pinned) = go_to_location_flags(crate::keybindings::OS, modifiers, open_editor_pinned, force_side_by_side);
+        if !side_by_side {
             return self.go_to_position(position, in_background, window, cx);
         }
         let Some(editor) = self.editors.active() else { return };
         let uri = editor.document().uri();
         let (line, column) = (position.line + 1, crate::editor::utf16_column(&editor.document().lines[position.line], position.column) + 1);
         let selection = serde_json::json!({ "startLineNumber": line, "startColumn": column, "endLineNumber": line, "endColumn": column });
-        let options = serde_json::json!({ "selection": selection, "pinned": modifiers.platform || open_editor_pinned, "preserveFocus": in_background, "position": super::super::webview_panels::SIDE_GROUP });
+        let options = serde_json::json!({ "selection": selection, "pinned": pinned, "preserveFocus": in_background, "position": super::super::webview_panels::SIDE_GROUP });
         let _ = self.try_show_text_document(&uri, &options, window, cx);
     }
 
@@ -231,6 +232,11 @@ fn position_at(lines: &[String], eol_length: usize, offset: i64) -> Position {
     unreachable!("a document has a line")
 }
 
+fn go_to_location_flags(os: crate::keybindings::Os, modifiers: gpui::Modifiers, open_editor_pinned: bool, force_side_by_side: bool) -> (bool, bool) {
+    let primary = crate::keybindings::ctrl_cmd(os, modifiers);
+    (modifiers.alt || open_editor_pinned && primary || force_side_by_side, primary || open_editor_pinned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +296,17 @@ mod tests {
             ("2:1", 2, 1), ("2:2", 2, 1), ("2:3", 2, 1), ("2:4", 2, 2), ("2:5", 2, 2), ("2:8", 2, 3), ("2:9", 2, 3), ("2:11", 2, 5),
         ];
         assert_parses(&["\tline 1", "\t\tline 2", "\tline 3"], &cases.map(|(input, line, column)| (input, line, column, false)));
+    }
+
+    #[test]
+    fn go_to_location_flags_use_ctrl_cmd_per_os() {
+        use crate::keybindings::Os;
+        let ctrl = gpui::Modifiers::control();
+        let cmd = gpui::Modifiers::command();
+        assert_eq!(go_to_location_flags(Os::Windows, ctrl, true, false), (true, true));
+        assert_eq!(go_to_location_flags(Os::Windows, cmd, true, false), (false, true));
+        assert_eq!(go_to_location_flags(Os::Windows, ctrl, false, false), (false, true));
+        assert_eq!(go_to_location_flags(Os::Macintosh, cmd, true, false), (true, true));
+        assert_eq!(go_to_location_flags(Os::Macintosh, ctrl, true, false), (false, true));
     }
 }

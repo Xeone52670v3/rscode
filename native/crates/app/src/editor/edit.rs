@@ -407,10 +407,12 @@ impl OpenEditor {
         let selection = self.selection();
         let (start, end) = (selection.start(), selection.end());
         let document = self.document();
-        let text = &document.lines[start.line];
-        let word_pattern = document.word_pattern.as_deref().unwrap_or(&super::in_place_replace::DEFAULT_WORD_REGEXP);
-        let word = super::smart_select::pattern_word_at(word_pattern, text, start.column).filter(|word| start.line == end.line && word.start <= start.column && end.column <= word.end);
-        let word = word.map(|range| text.chars().skip(range.start).take(range.len()).collect::<String>());
+        // A highlight command can run after another pane edits the shared model, before this cursor follows the edit.
+        let word = document.lines.get(start.line).and_then(|text| {
+            let pattern = document.word_pattern.as_deref().unwrap_or(&super::in_place_replace::DEFAULT_WORD_REGEXP);
+            let range = super::smart_select::pattern_word_at(pattern, text, start.column).filter(|word| start.line == end.line && word.start <= start.column && end.column <= word.end)?;
+            Some(text.chars().skip(range.start).take(range.len()).collect::<String>())
+        });
         drop(document);
         let Some(word) = word else {
             self.highlights = Vec::new();
@@ -740,7 +742,7 @@ impl OpenEditor {
             return self.apply_between_stops(edits, reason);
         }
         // `_simplePaste`: one non-empty selection turns `pasteOnNewLine` off for the cursors after it.
-        let mut on_new_line = paste_on_new_line && text.find('\n') == Some(text.len() - 1);
+        let mut on_new_line = paste_on_new_line && !text.is_empty() && text.find('\n') == Some(text.len() - 1);
         let mut edits = Vec::new();
         for &selection in &self.selections {
             on_new_line &= selection.is_empty();
@@ -1608,6 +1610,13 @@ pub(super) mod tests {
         assert_eq!((undone.reason, undone.is_undoing, model.document().eol, model.is_dirty()), (EditReason::EolChange, true, "\n", false));
         model.redo().expect("and on the redo stack");
         assert_eq!((model.document().eol, model.is_dirty()), ("\r\n", true));
+    }
+
+    #[test]
+    fn paste_empty_text_with_paste_on_new_line_does_not_underflow() {
+        let mut model = editor("abc", "\n");
+        model.paste(Pasted { text: "", paste_on_new_line: true, multicursor_text: None, is_block: false }, false, false);
+        assert_eq!(model.document().lines, ["abc"]);
     }
 
     pub(crate) fn editor(text: &str, eol: &'static str) -> OpenEditor {

@@ -168,6 +168,12 @@ pub(super) struct HostTerminals {
     /// `$startSendingCommandEvents`: finished commands go to the host (`onDidExecuteTerminalCommand`).
     pub command_events: bool,
     pub environment_collections: EnvironmentCollections,
+    /// `_persistCollectionsEventually`: the write at the end of the second after the last one, when one waits.
+    pub persist_collections: Option<gpui::Task<()>>,
+    /// When the collections were last handed to a write.
+    pub collections_persisted: Option<std::time::Instant>,
+    /// The serialized collections a background write has yet to store.
+    pub collections_to_write: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub reported: HashMap<u32, super::terminal_host::Reported>,
     /// `$registerProfileProvider`: the extension and profile id of each provider.
     pub profile_providers: Vec<(String, String)>,
@@ -2189,7 +2195,6 @@ impl Workbench {
             .min_w_0()
             .h_full()
             .relative()
-            .cursor_text()
             .when(border_left, |pane| pane.border_l_1().border_color(border))
             .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| entity.update(cx, |workbench, cx| workbench.paint_terminal_pane(id, bounds, window, cx))).size_full())
             .child(self.terminal_scrollbar(id, cx))

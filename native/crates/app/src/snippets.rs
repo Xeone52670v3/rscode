@@ -281,7 +281,8 @@ pub fn add_extension_snippet_files(files: &mut Vec<SnippetFileLocation>, extensi
     errors
 }
 
-/// `snippetExt.toValidSnippet`: the contributed language (when a non-empty string) and the file's location.
+/// `snippetExt.toValidSnippet`: the contributed language (when a non-empty string) and the file's location. A Zed
+/// package's `snippets.json` is for every language, as a `.code-snippets` file is.
 fn to_valid_snippet(extension_name: &str, extension_root: &Path, snippet: &Value, is_registered_language: &impl Fn(&str) -> bool) -> Result<(Option<String>, PathBuf), String> {
     let shown = |value: Option<&Value>| value.map_or("undefined".to_owned(), |value| value.as_str().map_or_else(|| value.to_string(), String::from));
     let path = snippet.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty());
@@ -289,7 +290,8 @@ fn to_valid_snippet(extension_name: &str, extension_root: &Path, snippet: &Value
         return Err(crate::nls::localize_args("vs/workbench/contrib/snippets/browser/snippetsService#invalid.path.0", "Expected string in `contributes.{0}.path`. Provided value: {1}", &[extension_name, &shown(snippet.get("path"))]));
     };
     let language = snippet.get("language").and_then(Value::as_str).filter(|language| !language.trim().is_empty());
-    if language.is_none() && !path.ends_with(".code-snippets") {
+    let global = path.ends_with(".code-snippets") || snippet[exthost::zed_manifest::GLOBAL_SNIPPETS_KEY] == true;
+    if language.is_none() && !global {
         return Err(crate::nls::localize_args("vs/workbench/contrib/snippets/browser/snippetsService#invalid.language.0", "When omitting the language, the value of `contributes.{0}.path` must be a `.code-snippets`-file. Provided value: {1}", &[extension_name, path]));
     }
     if let Some(language) = language

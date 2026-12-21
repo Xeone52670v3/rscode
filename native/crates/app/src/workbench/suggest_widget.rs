@@ -339,7 +339,6 @@ impl Workbench {
         context.insert("acceptSuggestionOnEnter".into(), json!(matches!(accept_on_enter.as_str(), Some("on" | "smart") | None)));
         context.insert("suggestionInsertMode".into(), self.suggest_setting(editor, "editor.suggest.insertMode"));
         let head = editor.selection().head;
-        let line = editor.document().lines[head.line].clone();
         let smart = accept_on_enter == "smart";
         let visible = self.suggest_widget_visible();
         let auto = self.suggest.session.as_ref().is_some_and(|session| session.options.auto);
@@ -353,7 +352,8 @@ impl Workbench {
             let mut makes_text_edit = true;
             let typed = head.column.saturating_sub(item.edit_start.column);
             if smart && auto && item.additional_text_edits.is_null() && item.insert_text_rules & crate::suggest::INSERT_AS_SNIPPET == 0 && typed == item.insert_text.chars().count() {
-                let old: String = line.chars().skip(item.edit_start.column).take(typed).collect();
+                // The typed chars alone: the context keys are gathered several times a frame.
+                let old: String = editor.document().lines[head.line].chars().skip(item.edit_start.column).take(typed).collect();
                 makes_text_edit = old != item.insert_text;
             }
             context.insert("suggestionMakesTextEdit".into(), json!(makes_text_edit));

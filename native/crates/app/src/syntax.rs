@@ -16,6 +16,7 @@ use crate::languages::{Languages, TreeSitterGrammar};
 use crate::theme::{Theme, ThemeKind};
 
 mod invalid_lines;
+pub mod outline;
 pub mod tree_sitter;
 use invalid_lines::InvalidLines;
 use tree_sitter::{TreeSitterBackend, TreeSitterJob, TreeSitterResult};
@@ -159,12 +160,32 @@ impl Tokenization {
     }
 
     /// The tokens of `lines` from a tree-sitter grammar, parsed by the background.
-    pub fn tree_sitter(grammar: &'static TreeSitterGrammar, lines: &[String]) -> Self {
+    pub fn tree_sitter(grammar: Arc<TreeSitterGrammar>, lines: &[String]) -> Self {
         Tokenization { backend: Backend::TreeSitter(RefCell::new(TreeSitterBackend::new(grammar, lines))), ..Default::default() }
     }
 
     fn has_grammar(&self) -> bool {
         !matches!(self.backend, Backend::None)
+    }
+
+    pub fn outline_grammar(&self) -> Option<Arc<TreeSitterGrammar>> {
+        let Backend::TreeSitter(backend) = &self.backend else { return None };
+        let backend = backend.borrow();
+        backend.grammar.zed.as_ref()?.outline.as_ref()?;
+        Some(backend.grammar.clone())
+    }
+
+    pub fn tree_text(&self) -> Option<tree_sitter::TreeText> {
+        let Backend::TreeSitter(backend) = &self.backend else { return None };
+        Some(backend.borrow_mut().tree_text())
+    }
+
+    pub fn uses_tree_sitter(&self, grammar: Option<&Arc<TreeSitterGrammar>>) -> bool {
+        match (&self.backend, grammar) {
+            (Backend::TreeSitter(backend), Some(grammar)) => Arc::ptr_eq(&backend.borrow().grammar, grammar),
+            (Backend::TreeSitter(_), None) => false,
+            (_, grammar) => grammar.is_none(),
+        }
     }
 
     pub fn is_tree_sitter(&self) -> bool {

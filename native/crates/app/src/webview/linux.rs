@@ -60,14 +60,31 @@ pub fn supported() -> bool {
     SUPPORTED.with(|supported| *supported.get_or_init(|| std::thread::current().name() == Some("main") && init_gtk()))
 }
 
-/// `gtk::init` on GPUI's backend: in GPUI's X11 session GDK is held to X11 before GTK opens a display (a Wayland
-/// desktop with `WAYLAND_DISPLAY` unset still offers GTK `wayland-0`), so message boxes can be transient for GPUI's
-/// window (`gpui_x_window`).
+/// `gtk::init` with the backends of `gdk_backends`, set before GTK opens a display.
 fn init_gtk() -> bool {
-    if !gtk::is_initialized() && crate::guess_compositor() == "X11" {
-        gdk::set_allowed_backends("x11");
+    if !gtk::is_initialized() {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        if let Some(backends) = gdk_backends(crate::guess_compositor(), &desktop) {
+            gdk::set_allowed_backends(backends);
+        }
     }
     gtk::init().is_ok()
+}
+
+/// The GDK backends to try, in order, for GPUI's `compositor` and `$XDG_CURRENT_DESKTOP`; `None` for GDK's own choice.
+/// In GPUI's X11 session GDK is held to X11 (a Wayland desktop with `WAYLAND_DISPLAY` unset still offers GTK
+/// `wayland-0`), so message boxes can be transient for GPUI's window (`gpui_x_window`). On GNOME's Wayland, X11
+/// (Xwayland) comes first: Mutter cancels the selection of a client without the keyboard, and GTK then drops the
+/// contents `clipboard::sync` gave it before WebKit pastes them (rscode#864). Other compositors keep GDK's choice:
+/// wlroots refuses an X client the selection unless an X window has the focus, and GPUI's is a Wayland one. Phosh and
+/// Budgie name GNOME too (`Phosh:GNOME`, `Budgie:GNOME`) but run on wlroots compositors.
+fn gdk_backends(compositor: &str, desktop: &str) -> Option<&'static str> {
+    let named = |name: &str| desktop.split(':').any(|entry| entry.eq_ignore_ascii_case(name));
+    match compositor {
+        "X11" => Some("x11"),
+        "Wayland" if named("GNOME") && !named("Phosh") && !named("Budgie") => Some("x11,wayland"),
+        _ => None,
+    }
 }
 
 /// Runs GTK's pending events from GPUI's loop, which has no glib main context to share, then uploads what the views
@@ -1428,6 +1445,18 @@ mod tests {
         assert!(super::lacks_image_paste((2, 54, 0)));
         assert!(!super::lacks_image_paste((2, 54, 1)));
         assert!(!super::lacks_image_paste((2, 56, 0)));
+    }
+
+    /// rscode#864: only GNOME's Wayland session puts GDK on Xwayland; other compositors keep GDK's own choice.
+    #[test]
+    fn gdk_prefers_xwayland_on_gnome_only() {
+        assert_eq!(super::gdk_backends("X11", "KDE"), Some("x11"));
+        assert_eq!(super::gdk_backends("Wayland", "GNOME"), Some("x11,wayland"));
+        assert_eq!(super::gdk_backends("Wayland", "ubuntu:GNOME"), Some("x11,wayland"));
+        for desktop in ["KDE", "sway", "Phosh:GNOME", "Budgie:GNOME", ""] {
+            assert_eq!(super::gdk_backends("Wayland", desktop), None);
+        }
+        assert_eq!(super::gdk_backends("headless", "GNOME"), None);
     }
 
     /// rscode#402: a paste key never goes back to WebKit as a key, which pastes only through the keymap.

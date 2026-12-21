@@ -122,6 +122,10 @@ fn folders_added_and_removed_in_a_workspace_reach_its_file_the_explorer_settings
         icons
     });
     assert_eq!(icons, [(Some(dir.join("a")), true), (Some(dir.join("c")), true)]);
+
+    std::fs::remove_file(&file).unwrap();
+    let error = workbench.update_in(cx, |workbench, window, cx| workbench.add_workspace_folders(vec![file_folder_to_add(dir.join("b"), None)], None, window, cx)).unwrap_err();
+    assert!(error.contains(file.to_str().unwrap()), "the failed workspace file, not the selected folder: {error}");
 }
 
 /// fileCommands.ts REMOVE_ROOT_FOLDER_COMMAND_ID with a folder's URI, then configurationService.ts `doUpdateFolders`:
@@ -934,4 +938,44 @@ fn entering_an_untrusted_workspace_shows_the_workspace_trust_prompt(cx: &mut Tes
     });
     assert_eq!((trusted, prompt_open, dialogs), (true, false, 0), "newly persisted shared_storage trust entries are recognized");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// rscode#1373: `default_workspace_path` ignores untitled workspace files (matching upstream `isSavedWorkspace`), and
+/// `delete_untitled_workspace` removes only `workspace.json` and an empty folder so a `.code-workspace` saved in that
+/// folder is never deleted.
+#[gpui::test]
+fn save_workspace_as_does_not_default_into_or_delete_untitled_workspace_siblings(cx: &mut TestAppContext) {
+    use config::workspace::UNTITLED_WORKSPACE_NAME;
+    use super::delete_untitled_workspace;
+    let (dir, workbench, cx) = workbench_with_folders("save-ws-as", &["first", "second"], json!({}), cx);
+    let user_data = dir.join("user-data");
+    let untitled_dir = user_data.join("Workspaces/12345");
+    std::fs::create_dir_all(&untitled_dir).unwrap();
+    let untitled_file = untitled_dir.join(UNTITLED_WORKSPACE_NAME);
+    std::fs::write(&untitled_file, json!({ "folders": [{ "path": dir.join("first") }, { "path": dir.join("second") }] }).to_string()).unwrap();
+
+    workbench.update(cx, |workbench, _| {
+        if let Some(tree) = workbench.folder.as_mut() {
+            tree.workspace.file = Some(untitled_file.clone());
+        }
+    });
+    let default_path = workbench.read_with(cx, |workbench, _| workbench.default_workspace_path());
+    assert_ne!(default_path, untitled_dir, "Save Workspace As must not default into the untitled workspace folder");
+    assert_eq!(default_path, dir);
+
+    // Even if a user explicitly saves a `.code-workspace` inside `Workspaces/<id>`, deleting the old untitled workspace
+    // removes `workspace.json` while keeping the saved file intact.
+    let saved_sibling = untitled_dir.join("saved.code-workspace");
+    std::fs::write(&saved_sibling, "{}").unwrap();
+    delete_untitled_workspace(&user_data, &untitled_file);
+    assert!(!untitled_file.exists(), "workspace.json is deleted");
+    assert!(saved_sibling.exists(), "a saved workspace file in the same folder is preserved");
+
+    // When no sibling file remains, the empty untitled folder is cleaned up.
+    std::fs::remove_file(&saved_sibling).unwrap();
+    std::fs::write(&untitled_file, "{}").unwrap();
+    delete_untitled_workspace(&user_data, &untitled_file);
+    assert!(!untitled_dir.exists(), "an empty untitled workspace folder is removed");
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

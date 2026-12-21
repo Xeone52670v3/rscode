@@ -422,12 +422,20 @@
 			"contribEditorContentMenu"
 		]
 	},
+	"extensionDistribution": {},
 	"extensionStores": [
 		{
 			"id": "open-vsx",
 			"name": "Open VSX",
 			"type": "vscode",
 			"url": "https://open-vsx.org/vscode/gallery"
+		},
+		{
+			"id": "zed-community",
+			"name": "Zed Community",
+			"type": "zed",
+			"url": "https://github.com/zed-industries/extensions",
+			"verify": "none"
 		}
 	],
 	"portBuiltInExtensions": [

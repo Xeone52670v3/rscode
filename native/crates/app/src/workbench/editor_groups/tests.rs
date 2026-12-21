@@ -628,6 +628,84 @@ fn the_grid_and_its_editors_come_back_from_workspace_storage(cx: &mut TestAppCon
     assert_eq!(active, "b.txt");
 }
 
+#[gpui::test]
+fn editors_mru_restores_interleaved_recency_across_groups(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("part-state-mru", &["a.txt", "b.txt"], cx);
+    let c_path = dir.join("c.txt");
+    std::fs::write(&c_path, "c").unwrap();
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-\\"));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let doc = workbench.read_document("file", &c_path).unwrap();
+        workbench.editors.open(doc, false);
+        workbench.send_host_changes();
+        cx.notify();
+        let _ = window;
+    });
+    // Interleave activations across both groups:
+    // oldest: group 0 a.txt, then group 1 c.txt, then group 0 b.txt, newest: group 1 b.txt.
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        workbench.editors.activate(0);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    run(&workbench, "workbench.action.focusSecondEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        let c_idx = workbench.editors.editors.iter().position(|e| e.document().name() == "c.txt").unwrap();
+        workbench.editors.activate(c_idx);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        workbench.editors.activate(1);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    run(&workbench, "workbench.action.focusSecondEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        let b_idx = workbench.editors.editors.iter().position(|e| e.document().name() == "b.txt").unwrap();
+        workbench.editors.activate(b_idx);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    // Focusing group 0 again promotes its active tab (b.txt) while leaving a.txt oldest:
+    // true interleaved order is (0, b.txt), (1, b.txt), (1, c.txt), (0, a.txt).
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+
+    let order = |workbench: &Workbench| {
+        let cols = workbench.editors.column_ids();
+        let mut tabs: Vec<(u64, usize, String)> = cols
+            .iter()
+            .enumerate()
+            .flat_map(|(col, &group)| workbench.editors.group_tabs(group).0.iter().map(move |editor| (editor.last_active, col, editor.document().name())))
+            .collect();
+        tabs.sort_by(|a, b| b.0.cmp(&a.0));
+        tabs.into_iter().map(|(_, col, name)| (col, name)).collect::<Vec<_>>()
+    };
+    let (saved_state, saved_mru, expected) = workbench.read_with(cx, |workbench, _| {
+        let storage = workbench.workspace_storage.lock().unwrap();
+        let state = storage.get("memento/workbench.parts.editor").map(str::to_owned).unwrap();
+        let mru = storage.get("editors.mru").map(str::to_owned).unwrap();
+        (state, mru, order(workbench))
+    });
+    let parsed_mru: serde_json::Value = serde_json::from_str(&saved_mru).unwrap();
+    assert!(parsed_mru["entries"].as_array().is_some_and(|entries| entries.len() == expected.len()));
+    assert_eq!(expected, [(0, "b.txt".to_string()), (1, "b.txt".to_string()), (1, "c.txt".to_string()), (0, "a.txt".to_string())]);
+
+    run(&workbench, "workbench.action.closeAllEditors", cx);
+    let storage = std::sync::Arc::new(std::sync::Mutex::new(storage::Storage::in_memory()));
+    {
+        let mut storage = storage.lock().unwrap();
+        storage.set("memento/workbench.parts.editor", saved_state);
+        storage.set("editors.mru", saved_mru);
+    }
+    workbench.update(cx, |workbench, _| workbench.restore_workspace_state(storage));
+    let restored = workbench.read_with(cx, |workbench, _| order(workbench));
+    assert_eq!(restored, expected);
+}
+
 /// editorCommands.ts `moveEditorToRightGroup` (the tab menu's Split & Move > Move Right): a new group when there is
 /// none that way, the existing one after.
 #[gpui::test]

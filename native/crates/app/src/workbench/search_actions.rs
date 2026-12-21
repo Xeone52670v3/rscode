@@ -1100,6 +1100,19 @@ impl Workbench {
         }
     }
 
+    /// listService.ts `ResourceNavigator.onPointer` for a middle click (rscode#1208): the row is selected as a click
+    /// selects it, a match opens pinned with the focus kept in the view (searchView.ts opens only matches), and a
+    /// folder or file row toggles as a click toggles it (abstractTree.ts `onViewPointer` takes the middle button too).
+    pub(super) fn search_row_middle_clicked(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search.focus.clone(), cx);
+        self.search.focus_and_select(Some(key.clone()));
+        cx.notify();
+        match key {
+            RowKey::Match(..) => self.open_search_row(key, true, true, window, cx),
+            _ => self.toggle_search_row(key, cx),
+        }
+    }
+
     fn toggle_search_row(&mut self, key: &RowKey, cx: &mut Context<Self>) {
         let rows = self.search.rows(&self.search_folders(), Some(&self.collapse_results()));
         let collapsed = rows.iter().find(|row| row.key == *key).and_then(|row| match row.kind {

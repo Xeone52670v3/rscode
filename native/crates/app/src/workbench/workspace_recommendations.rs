@@ -71,6 +71,14 @@ impl Workbench {
                 }
             }
         });
+        self.commands.register("_extensions.productRecommendations.review", |workbench, args, window, cx| {
+            if let [Value::String(source), Value::String(id)] = args.as_slice()
+                && workbench.product_recommendations().iter().any(|(store, extension)| store == source && extension == id)
+            {
+                workbench.search_extensions(&format!("@store:{source} @id:{id}"), window, cx);
+            }
+            Outcome::done()
+        });
         self.commands.register("_extensions.workspaceRecommendations.dontShowAgain", |workbench, _, _, _| {
             workbench.workspace_storage.lock().unwrap().set(recommendations::DONOT_SHOW_WORKSPACE_RECOMMENDATIONS_KEY, "true".into());
             Outcome::done()
@@ -100,15 +108,54 @@ impl Workbench {
         }
     }
 
-    /// `promptWorkspaceRecommendations`, 5 s after startup: unless the repository or the settings opted out, the
-    /// recommendations not installed yet that Open VSX knows.
+    fn product_recommendations(&self) -> Vec<(String, String)> {
+        recommendations::product_recommendations(crate::product::get("extensionDistribution"), crate::product::get("extensionStores"), &self.stores)
+    }
+
+    fn prompt_product_recommendations(&mut self, tips: Vec<(String, String)>, cx: &mut Context<Self>) {
+        if self.ignores_recommendation_notifications() {
+            return;
+        }
+        for (source, id) in tips {
+            if self.extensions_viewlet.installed.iter().any(|extension| extension.id.eq_ignore_ascii_case(&id)) {
+                continue;
+            }
+            let Some(key) = recommendations::pending_product_tip(&self.profile_storage.lock().unwrap(), &source, &id) else { continue };
+            let mut notification = Notification::new(Severity::Info, format!("RSCode recommends the '{id}' extension from '{source}'."));
+            notification.sticky = true;
+            notification.primary = vec![Action {
+                id: "workbench.notification.choice.0".into(),
+                label: "Show Extension".into(),
+                run: Run::Command("_extensions.productRecommendations.review".into(), vec![json!(source), json!(id)]),
+            }];
+            if self.notify(notification).is_some() {
+                self.profile_storage.lock().unwrap().set(&key, "true".into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Share the upstream workspace prompt delay. Product tips need no workspace or startup query.
     pub(super) fn schedule_workspace_recommendations_prompt(&mut self, cx: &mut Context<Self>) {
-        if self.settings.lock().unwrap().workspace.is_none() {
+        let product = crate::product::get("extensionDistribution").as_object().is_some_and(|rules| !rules.is_empty());
+        let workspace = self.settings.lock().unwrap().workspace.is_some();
+        if !workspace && !product {
             return;
         }
         cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(PROMPT_DELAY).await;
-            let _ = workbench.update(cx, |workbench, cx| workbench.prompt_workspace_recommendations(cx));
+            let Ok(delay) = workbench.update(cx, |workbench, cx| {
+                if product {
+                    workbench.prompt_product_recommendations(workbench.product_recommendations(), cx);
+                }
+                workbench.registry_startup_delay(cx)
+            }) else { return };
+            if workspace {
+                if !delay.is_zero() {
+                    cx.background_executor().timer(delay).await;
+                }
+                let _ = workbench.update(cx, |workbench, cx| workbench.prompt_workspace_recommendations(cx));
+            }
         })
         .detach();
     }
@@ -319,4 +366,35 @@ fn write_recommendation(file: &Path, prefix: &[&str], id: &str, add: bool) -> st
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(file, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_sync::HostSync;
+    use crate::languages::Languages;
+    use crate::theme::load_theme;
+    use exthost::scan::scan_extension;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn product_distribution_offers_review_once_and_skips_builtins(cx: &mut TestAppContext) {
+        let root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let builtin = scan_extension(&root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = load_theme(std::slice::from_ref(&builtin), "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, root, None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let tips = vec![("test".into(), builtin.id.clone()), ("test".into(), "pub.theme".into())];
+            workbench.extensions_viewlet.installed.push(builtin);
+            let before = workbench.notifications.model.items.len();
+            workbench.prompt_product_recommendations(tips.clone(), cx);
+            assert_eq!(workbench.notifications.model.items.len(), before + 1);
+            let item = &workbench.notifications.model.items[0];
+            assert_eq!(item.primary.len(), 1);
+            assert_eq!(item.primary[0].run, Run::Command("_extensions.productRecommendations.review".into(), vec![json!("test"), json!("pub.theme")]));
+            workbench.close_notification(item.key, window, cx);
+            workbench.prompt_product_recommendations(tips, cx);
+            assert_eq!(workbench.notifications.model.items.len(), before);
+        });
+    }
 }

@@ -23,6 +23,7 @@ pub(crate) mod auxiliary_windows;
 mod history_actions;
 mod configuration_resolver;
 mod context_menu;
+mod menu_hide;
 mod appearance_customization;
 pub mod custom_editors;
 mod call_stack_menu;
@@ -315,6 +316,8 @@ mod workspace_editing;
 mod workspace_trust_editor;
 mod workspace_trust_view;
 mod workspace_watcher;
+mod rscode_wasm;
+mod zed_code;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -327,7 +330,7 @@ use config::service::Settings;
 use config::workspace::Workspace;
 use storage::Storage;
 
-use gpui::{ClickEvent, Context, Div, DragMoveEvent, ExternalPaths, FocusHandle, FontFeatures, FontWeight, MouseButton, MouseDownEvent, Rgba, Stateful, Task, Window, canvas, div, point, prelude::*, px, rgb, svg, transparent_black};
+use gpui::{ClickEvent, Context, Div, DragMoveEvent, ExternalPaths, FocusHandle, FontFeatures, FontWeight, MouseButton, MouseDownEvent, MouseUpEvent, Rgba, Stateful, Task, Window, canvas, div, point, prelude::*, px, rgb, svg, transparent_black};
 use serde_json::Value;
 
 use crate::commands::Commands;
@@ -586,6 +589,10 @@ pub struct Workbench {
     /// `contributes.commands` icons, for the view toolbars.
     pub command_icons: HashMap<String, crate::menus::CommandIcon>,
     pub submenu_icons: HashMap<crate::menus::MenuId, crate::menus::CommandIcon>,
+    /// `MenuId.id` of the contributed submenus, which a toolbar hides them by.
+    pub submenu_ids: HashMap<crate::menus::MenuId, String>,
+    /// `PersistedMenuHideState._data`: the toolbar items by menu whose hidden state is not their default.
+    hidden_commands: serde_json::Map<String, Value>,
     webview_views: webview_views::WebviewViews,
     pub extensions_viewlet: extensions_view::ExtensionsViewlet,
     pub extension_editors: Vec<extension_editor::ExtensionEditor>,
@@ -665,6 +672,8 @@ pub struct Workbench {
     /// The panes of moved views, built with `&mut self` before a container draws them.
     moved_view_panes: std::cell::RefCell<Vec<view_panes::ViewPane>>,
     pub workspace_trust: crate::workspace_trust::WorkspaceTrust,
+    rscode_wasm: Vec<rscode_wasm::Running>,
+    pub(crate) zed_code: zed_code::ZedCode,
     /// fileCommands.ts `globalResourceToCompare`, set by Select for Compare (`resourceSelectedForCompare`).
     resource_to_compare: Option<crate::diff_editor::Side>,
     /// fileActions.ts `CompareWithClipboardAction.SCHEME_COUNTER`.
@@ -1034,6 +1043,8 @@ impl Workbench {
             github_clients: Default::default(),
             command_icons: HashMap::new(),
             submenu_icons: HashMap::new(),
+            submenu_ids: HashMap::new(),
+            hidden_commands: Default::default(),
             webview_views: Default::default(),
             extensions_viewlet: extensions_view::ExtensionsViewlet::new(cx),
             extension_editors: Vec::new(),
@@ -1087,6 +1098,8 @@ impl Workbench {
             generated_panes: HashMap::new(),
             moved_view_panes: Default::default(),
             workspace_trust: Default::default(),
+            rscode_wasm: Vec::new(),
+            zed_code: Default::default(),
             resource_to_compare: None,
             clipboard_compare_count: 0,
             shared_storage: Arc::new(Mutex::new(Storage::in_memory())),
@@ -1217,6 +1230,7 @@ impl Workbench {
         workbench.register_definition_link_commands();
         workbench.register_document_highlight_commands();
         workbench.register_document_symbol_commands();
+        workbench.register_zed_extension_commands();
         workbench.register_references_peek_commands();
         workbench.register_hierarchy_commands();
         workbench.register_define_keybinding_command();
@@ -1304,6 +1318,7 @@ impl Workbench {
             workbench.save_editor_part_state();
             workbench.save_pending_comments();
             workbench.persist_terminal_state();
+            workbench.flush_environment_collections();
             workbench.store_editor_resolver_cache();
             workbench.store_active_side_bar_container();
             workbench.save_named_layout_on_shutdown();
@@ -1312,6 +1327,7 @@ impl Workbench {
         .detach();
         cx.on_release(|workbench, cx| {
             workbench.extension_locks.dispose(cx);
+            workbench.flush_environment_collections();
             workbench.store_explorer_view_state();
             workbench.store_scm_repositories_view_state();
             workbench.store_scm_view_state();
@@ -1331,13 +1347,14 @@ impl Workbench {
     }
 
     /// Switches to the profile's and the application's storage and reads the command history, the quick input
-    /// position and the notification filters from them.
+    /// position, the notification filters and the hidden toolbar items from them.
     pub fn restore_profile_state(&mut self, profile: Arc<Mutex<Storage>>, application: Arc<Mutex<Storage>>) {
         self.profile_storage = profile;
         self.application_storage = application;
         self.load_command_history();
         self.load_quick_input_view_state();
         self.load_notification_filters();
+        self.load_hidden_commands();
         self.leave_moved_side_bar_container();
     }
 
@@ -1781,8 +1798,6 @@ impl Workbench {
             .flex_grow(1.)
             .flex_basis(px(0.))
             .pt(px(7.5 - lift))
-            // On Windows and in a frameless Linux window the toolbar ends at the window controls.
-            .pr(px(if OS == Os::Windows || linux_controls { 138. + 12. } else { 12. }))
             .opacity(opacity)
             .flex()
             .justify_end()
@@ -1796,9 +1811,30 @@ impl Workbench {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(!compact, |actions| actions.children(self.update_title_bar_entry(update_bar, !auxiliary, cx)))
                     .child(title_bar_toolbar(actions_bar, div().flex().gap(px(4.)).children(actions), cx)),
-            );
+            )
+            // On Windows and in a frameless Linux window the toolbar ends at the window controls. A child, not
+            // padding: with the 0 flex basis a padding is the area's floor, so the right area would take that much
+            // more than the left and push the center off the middle (titlebarpart.css gives both 20%).
+            .child(div().flex_none().w(px(if OS == Os::Windows || linux_controls { 138. + 12. } else { 12. })));
         // titlebarPart.ts `updateStyles`: an auxiliary title bar keeps `titleBar.border` under the modern UI.
         let border = self.theme.color("titleBar.border").filter(|_| auxiliary);
+        let left = if OS == Os::Windows && !auxiliary && command_center_visible {
+            let workbench = cx.entity();
+            let min_width = self.title_bar_left_min_width(window);
+            let menu_context = context.into_inner();
+            // Use the actual flex allocation before the center toolbar, including the space its navigation buttons
+            // and the right-side controls take. The menu titles must not set the left area's intrinsic width.
+            gpui::container_query(move |size, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    workbench.title_bar_left(false, foreground, menu_context.as_ref(), Some(size.width), window, cx).w_full().h_full().opacity(opacity)
+                })
+            })
+            .flex_grow(1.).flex_basis(px(0.)).min_w(min_width).h_full().into_any_element()
+        } else if OS != Os::Macintosh {
+            self.title_bar_left(auxiliary, foreground, global_context, None, window, cx).flex_grow(1.).flex_basis(px(0.)).h_full().opacity(opacity).into_any_element()
+        } else {
+            div().flex_grow(1.).flex_basis(px(0.)).into_any_element()
+        };
         div()
             .debug_selector(|| "titlebar".into())
             .relative()
@@ -1809,10 +1845,7 @@ impl Workbench {
             .when_some(border, |bar, border| bar.border_b_1().border_color(border))
             // titlebarPart.ts `createContentArea` off macOS: the app icon and the custom menu bar (`title_bar_left`)
             // in the growing left area; on macOS an empty area of the same weight keeps the center centered.
-            .map(|bar| match OS != Os::Macintosh {
-                true => bar.child(self.title_bar_left(auxiliary, foreground, global_context, window, cx).flex_grow(1.).flex_basis(px(0.)).h_full().opacity(opacity)),
-                false => bar.child(div().flex_grow(1.).flex_basis(px(0.))),
-            })
+            .child(left)
             .child(center)
             .child(right)
             // titlebarPart.ts on Windows: the window controls at the right, and the rest of the bar Windows' caption,
@@ -2320,6 +2353,10 @@ impl Workbench {
                         }
                         workbench.show_explorer_context_menu(Some(&target), event.position, window, cx);
                     }))
+                    .on_mouse_up(MouseButton::Middle, {
+                        let path = path.clone();
+                        cx.listener(move |workbench, _: &MouseUpEvent, window, cx| workbench.explorer_row_middle_clicked(&path, is_dir, window, cx))
+                    })
                     .on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
                         let modifiers = event.modifiers();
                         let mode = workbench.list_click_mode();
@@ -2444,7 +2481,7 @@ impl Workbench {
             Some(_) => (self.color("statusBar.foreground"), self.color("statusBar.background")),
             None => (self.color("statusBar.noFolderForeground"), self.color("statusBar.noFolderBackground")),
         };
-        let matches_shell = self.status_bar_matches_shell(background, window.is_window_active());
+        let matches_shell = self.status_bar_matches_shell(background);
         let duration = std::time::Duration::from_millis(150);
         let (background, moving) = transition::follow(&self.status_bar_background, transition::rgba_values(background), duration, transition::ease_out, !self.is_motion_reduced());
         let background = transition::values_rgba(background);
@@ -2513,10 +2550,9 @@ impl Workbench {
         Some(EdgeCorners { inline, block_end, radii: (f32::max(4., frame - inline), f32::max(4., frame - block_end)) })
     }
 
-    /// statusbarPart.ts `isPaintedWithShellBackground`: the bar, made opaque over the shell, is the shell's color; compact
-    /// density has no gap above the bar to merge with.
-    fn status_bar_matches_shell(&self, background: Rgba, active: bool) -> bool {
-        let shell = self.shell_background(active);
+    /// Use the active shell for statusbarPart.ts `isPaintedWithShellBackground` so focus never changes the inset.
+    fn status_bar_matches_shell(&self, background: Rgba) -> bool {
+        let shell = self.shell_background(true);
         let bytes = |color: Rgba| [color.r, color.g, color.b].map(|channel| (channel * 255.).round() as u8);
         !self.compact_density() && bytes(crate::theme::make_opaque(background, shell)) == bytes(shell)
     }

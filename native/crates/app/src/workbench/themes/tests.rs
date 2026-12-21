@@ -352,12 +352,39 @@ fn moved(before: &(Vec<String>, Vec<String>), after: &(Vec<String>, Vec<String>)
     format!("\n  was {gone:?}\n  now {new:?}")
 }
 
+#[gpui::test]
+fn status_bar_items_stay_in_place_when_the_window_loses_focus(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = laid_out_workbench(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        window.activate_window();
+        workbench.theme.set_customizations(&json!({
+            "modernUI.shellBackground": "#0d1117",
+            "modernUI.inactiveShellBackground": "#010409",
+            "statusBar.background": "#0d1117"
+        }), &Value::Null);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let positions = |workbench: &Workbench, _: &gpui::App| workbench.status_entry_bounds.borrow().iter().map(|(.., bounds)| bounds.origin.y).collect::<Vec<_>>();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    let active = workbench.read_with(cx, positions);
+    assert!(!active.is_empty());
+    workbench.read_with(cx, |workbench, _| workbench.status_entry_bounds.borrow_mut().clear());
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    assert_eq!(workbench.read_with(cx, positions), active);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // Upstream's parts keep their size and place across non-high-contrast themes: a border color a theme leaves
 // undefined still lays out, or is drawn as an outline that takes no space (workbench/browser/media/part.css).
 #[gpui::test]
 fn switching_the_color_theme_moves_nothing(cx: &mut TestAppContext) {
     use super::SettingTarget;
     let (workbench, cx, dir) = laid_out_workbench(cx);
+    let matches_shell = |workbench: &Workbench, _: &gpui::App| workbench.status_bar_matches_shell(workbench.color("statusBar.background"));
+    let dark_modern_matches = workbench.read_with(cx, matches_shell);
     let dark_modern = drawn_layout(cx);
     assert!(dark_modern.1.len() > 50, "{:?}", dark_modern.1);
     let status_bar_top = workbench.update_in(cx, |workbench, window, _| window.viewport_size().height - gpui::px(workbench.status_bar_height()));
@@ -368,7 +395,7 @@ fn switching_the_color_theme_moves_nothing(cx: &mut TestAppContext) {
         workbench.update(cx, |workbench, cx| workbench.set_color_theme(theme, SettingTarget::Preview, cx));
         cx.run_until_parked();
         // floatingPanels.css `.matches-shell-background` (#350004): a status bar of the shell's color centers its items in its band and the gap above it.
-        let status_bar_moves = workbench.update_in(cx, |workbench, window, _| workbench.status_bar_matches_shell(workbench.color("statusBar.background"), window.is_window_active()));
+        let status_bar_moves = workbench.read_with(cx, matches_shell) != dark_modern_matches;
         let diff = match status_bar_moves {
             true => moved(&dark_modern_above_status_bar, &drawn_layout_above(cx, status_bar_top)),
             false => moved(&dark_modern, &drawn_layout(cx)),

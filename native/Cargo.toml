@@ -33,6 +33,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Tree-sitter with its wasm grammar loader on wasmtime; wasmtime stays at the 48.x tree-sitter's C API pins, so Cargo builds one copy.
 tree-sitter = { version = "0.27.3", features = ["wasm"] }
 wasmtime = { version = "48.0.12", default-features = false }
+wasmtime-wasi = { version = "48.0.12", default-features = false }
 # GPUI from gpui-fast, a Zed GPUI fork with Retained Mode (port/notes.md "GPUI on gpui-fast"); each crate used is Apache-2.0 (port/tools/ci/check-licenses).
 gpui = { git = "https://github.com/longbridge/gpui-fast", rev = "c606fa619ddeed9fb6b2635a9a3ecba31b70f99e" }
 gpui_platform = { git = "https://github.com/longbridge/gpui-fast", rev = "c606fa619ddeed9fb6b2635a9a3ecba31b70f99e" }

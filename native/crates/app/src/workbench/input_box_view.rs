@@ -730,6 +730,34 @@ impl Workbench {
         }))
     }
 
+    /// Caret / composition bounds of an input box for the OS IME candidate window (`bounds_for_range`).
+    pub(super) fn input_bounds_for_range(&self, id: InputId, range: Range<usize>) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let input = self.input_box(id)?;
+        let view = self.input_view(id);
+        let text = view.text.borrow();
+        let row_pitch = text.line_height;
+        let bounds_height = row_pitch.max(16.);
+        let start_char = utf16_to_chars(&input.value, range.start);
+        let end_char = utf16_to_chars(&input.value, range.end);
+        let (x, y, width) = match text.line_of(start_char, view.row_end) {
+            Some((row, line, byte)) => {
+                let start_x = shaped_x_for_byte(line, &line.text, byte);
+                let width = if end_char > start_char {
+                    match text.line_of(end_char, view.row_end) {
+                        Some((end_row, end_line, end_byte)) if end_row == row => (shaped_x_for_byte(end_line, &end_line.text, end_byte) - start_x).max(1.),
+                        _ => 1.,
+                    }
+                } else {
+                    1.
+                };
+                // `text.top` already includes `- text.scroll_y`.
+                (text.left + start_x - text.scroll, text.top + row as f32 * row_pitch, width)
+            }
+            None => (text.left, text.top, 1.),
+        };
+        Some(gpui::Bounds::new(point(px(x), px(y)), size(px(width), px(bounds_height))))
+    }
+
     /// Keys of the input element that no keybinding took: caret moves and deletes.
     fn input_key_down(&mut self, id: InputId, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
@@ -750,23 +778,6 @@ impl Workbench {
         if self.input_view(id).marked.is_some() {
             return;
         }
-        if modifiers.control {
-            if let Some(edit) = ctrl_edit(&keystroke.key, modifiers) {
-                cx.stop_propagation();
-                self.edit_input_box(id, window, cx, edit);
-            }
-            return;
-        }
-        let word = modifiers.alt;
-        let line = modifiers.platform;
-        let motion = |back: bool| match (back, line, word) {
-            (true, true, _) => Motion::Home,
-            (false, true, _) => Motion::End,
-            (true, false, true) => Motion::WordLeft,
-            (false, false, true) => Motion::WordRight,
-            (true, false, false) => Motion::Left,
-            (false, false, false) => Motion::Right,
-        };
         if let InputId::Search(field) = id
             && self.search_input_key(field, keystroke, window, cx)
         {
@@ -779,6 +790,27 @@ impl Workbench {
             cx.stop_propagation();
             return;
         }
+        if matches!(id, InputId::Find | InputId::Replace) && self.find_input_key(id, keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.control {
+            if let Some(edit) = ctrl_edit(&keystroke.key, modifiers) {
+                cx.stop_propagation();
+                self.edit_input_box(id, window, cx, edit);
+            }
+            return;
+        }
+        let word = OS == Os::Macintosh && modifiers.alt;
+        let line = OS == Os::Macintosh && modifiers.platform;
+        let motion = |back: bool| match (back, line, word) {
+            (true, true, _) => Motion::Home,
+            (false, true, _) => Motion::End,
+            (true, false, true) => Motion::WordLeft,
+            (false, false, true) => Motion::WordRight,
+            (true, false, false) => Motion::Left,
+            (false, false, false) => Motion::Right,
+        };
         if id == InputId::Explorer && self.explorer_input_key(&keystroke.key, window, cx) {
             cx.stop_propagation();
             return;
@@ -807,12 +839,11 @@ impl Workbench {
             cx.stop_propagation();
             return;
         }
-        if matches!(id, InputId::Find | InputId::Replace) && self.find_input_key(id, keystroke, window, cx) {
+        if matches!(id, InputId::NotebookFind | InputId::NotebookReplace) && self.notebook_find_input_key(id, keystroke, window, cx) {
             cx.stop_propagation();
             return;
         }
-        if matches!(id, InputId::NotebookFind | InputId::NotebookReplace) && self.notebook_find_input_key(id, keystroke, window, cx) {
-            cx.stop_propagation();
+        if OS != Os::Macintosh && (modifiers.alt || modifiers.platform) {
             return;
         }
         let extend = modifiers.shift;
@@ -1341,4 +1372,100 @@ pub fn utf16_to_chars(text: &str, offset: usize) -> usize {
 
 pub fn chars_to_utf16(text: &str, chars: usize) -> usize {
     text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+#[cfg(test)]
+mod input_bounds_tests {
+    use std::path::Path;
+
+    use gpui::{Bounds, EntityInputHandler, TestAppContext};
+
+    use super::*;
+
+    #[gpui::test]
+    fn ime_bounds_for_range_returns_caret_bounds_for_focused_input_box(cx: &mut TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("rscode-input-ime-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| {
+            let (sender, _) = std::sync::mpsc::channel();
+            let mut workbench = Workbench::new(
+                theme,
+                app_root.clone(),
+                None,
+                crate::languages::Languages::new(&[]),
+                crate::default_settings(),
+                crate::host_sync::HostSync::new(sender),
+                cx,
+            );
+            workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+            workbench
+        });
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.execute_command("workbench.action.quickOpen", Vec::new(), window, cx));
+            workbench.apply_input_edit(InputId::QuickInput, window, cx, |input| {
+                input.set_value("hello".into());
+                input.select(2, 2);
+            });
+        });
+        cx.run_until_parked();
+        let bounds = workbench.update_in(cx, |workbench, window, cx| workbench.bounds_for_range(2..2, Bounds::default(), window, cx));
+        let bounds = bounds.expect("focused input box returns IME candidate bounds");
+        assert!(bounds.size.width >= px(1.) && bounds.size.height >= px(16.));
+        assert!(bounds.origin.x > px(0.) && bounds.origin.y > px(0.));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn ime_bounds_for_range_uses_painted_row_pitch_for_small_scm_font(cx: &mut TestAppContext) {
+        use serde_json::{Value, json};
+
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("rscode-scm-ime-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(
+            config::registry::Registry::with_extensions(&[]),
+            dir.join("User"),
+            None,
+        )));
+        let (workbench, cx) = cx.add_window_view(|_, cx| {
+            let (sender, _) = std::sync::mpsc::channel();
+            Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx)
+        });
+        cx.simulate_resize(size(px(1024.), px(768.)));
+        workbench.update_in(cx, |workbench, window, cx| {
+            // scm.inputFontSize = 8 -> painted row pitch is (8 * 1.5).round() = 12px (< 16px floor).
+            workbench.update_user_setting("scm.inputFontSize", json!(8));
+            let input = json!({ "scheme": "vscode-scm", "path": "git/scm0/input" });
+            let register = vec![json!(0), Value::Null, json!("git"), json!("Git"), json!({ "scheme": "file", "path": "/w/repo" }), Value::Null, input];
+            drop(workbench.handle_scm_request("$registerSourceControl", &register, window, cx));
+            drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+            workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+            workbench.focus_scm_input(window, cx);
+            workbench.apply_input_edit(InputId::ScmInput, window, cx, |input| {
+                input.set_value("first\nsecond\nthird".into());
+                input.select(13, 13);
+            });
+        });
+        cx.run_until_parked();
+        let (row0, row1, row2) = workbench.update_in(cx, |workbench, window, cx| {
+            (
+                workbench.bounds_for_range(0..0, Bounds::default(), window, cx).expect("row 0 IME bounds"),
+                workbench.bounds_for_range(6..6, Bounds::default(), window, cx).expect("row 1 IME bounds"),
+                workbench.bounds_for_range(13..13, Bounds::default(), window, cx).expect("row 2 IME bounds"),
+            )
+        });
+        assert_eq!(row1.origin.y - row0.origin.y, px(12.));
+        assert_eq!(row2.origin.y - row0.origin.y, px(24.));
+        assert_eq!(row0.size.height, px(16.));
+        assert_eq!(row1.size.height, px(16.));
+        assert_eq!(row2.size.height, px(16.));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
