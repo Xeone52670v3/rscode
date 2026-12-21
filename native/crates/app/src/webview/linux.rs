@@ -662,10 +662,14 @@ impl Offscreen {
     }
 }
 
-/// Monotonic millisecond timestamp for synthetic GDK events, never 0 (`GDK_CURRENT_TIME`): WebKitGTK's `ClickCounter`
-/// measures double- and triple-click intervals from `event->time`, so a constant 0 makes clicks seconds apart count as
-/// a double or triple click and breaks drag-selection near a previous click.
+/// Monotonic millisecond timestamp for synthetic GDK events on `GdkWaylandDisplay`, never 0 (`GDK_CURRENT_TIME`):
+/// WebKitGTK's `ClickCounter` measures double- and triple-click intervals from `event->time`, so a constant 0 makes
+/// clicks seconds apart count as a double or triple click and breaks drag-selection near a previous click. On X11
+/// returns 0 so synthetic events do not disagree with the X server clock.
 fn event_time() -> u32 {
+    if !clipboard::bridged() {
+        return 0;
+    }
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     event_time_ms(START.get_or_init(std::time::Instant::now).elapsed())
 }
@@ -973,8 +977,16 @@ impl Native {
         content.add_script(&UserScript::for_world(press_order::PRESS_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, press_order::PRESS_WORLD, &[], &[]));
         let bridge_clipboard = clipboard::bridged();
         if bridge_clipboard {
-            content.register_script_message_handler(clipboard::CLIPBOARD_HANDLER);
-            content.add_script(&UserScript::new(clipboard::CLIPBOARD_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+            content.register_script_message_handler_in_world(clipboard::CLIPBOARD_HANDLER, clipboard::CLIPBOARD_WORLD);
+            content.add_script(&UserScript::for_world(
+                clipboard::CLIPBOARD_ISOLATED_SCRIPT,
+                UserContentInjectedFrames::AllFrames,
+                UserScriptInjectionTime::Start,
+                clipboard::CLIPBOARD_WORLD,
+                &[],
+                &[],
+            ));
+            content.add_script(&UserScript::new(clipboard::CLIPBOARD_PAGE_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
         }
 
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();

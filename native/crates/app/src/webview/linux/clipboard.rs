@@ -11,9 +11,10 @@
 //! Instead, when GDK runs on Wayland (`bridged`):
 //! - Paste reads GPUI's clipboard in `sync` and dispatches a DOM `ClipboardEvent('paste')` directly into the focused
 //!   element of the content frame (`paste_script`), falling back to `execCommand('insertText')` when the page leaves it.
-//! - Copy and Cut are captured in the page by `CLIPBOARD_SCRIPT` (`navigator.clipboard.writeText`/`write`, `copy`/`cut`
-//!   events, including `execCommand('copy')` and WebKit's own Copy/Cut commands) and sent over `CLIPBOARD_HANDLER` to
-//!   `record_copy`, which `sync` writes into GPUI's clipboard (whose Wayland connection has the keyboard).
+//! - Copy and Cut are captured in an isolated script world (`CLIPBOARD_WORLD`) by `CLIPBOARD_ISOLATED_SCRIPT` (trusted
+//!   `copy`/`cut` events, plus `navigator.clipboard.writeText`/`write` relayed from `CLIPBOARD_PAGE_SCRIPT` while
+//!   `navigator.userActivation.isActive` holds) and sent over `CLIPBOARD_HANDLER` to `record_copy`, which `sync` writes
+//!   into GPUI's clipboard (whose Wayland connection has the keyboard).
 //! On X11 GTK's connection reads and owns the X selection as any client does, and none of this runs.
 
 use std::cell::{Cell, RefCell};
@@ -26,13 +27,19 @@ use webkit2gtk::WebViewExt;
 
 use super::{Offscreen, pump};
 
-/// The script message handler a Wayland webview's page posts copied text to (`CLIPBOARD_SCRIPT`).
+/// The script message handler a Wayland webview's isolated world posts copied text to (`CLIPBOARD_ISOLATED_SCRIPT`),
+/// and the isolated world both live in so page scripts cannot reach the handler directly.
 pub(super) const CLIPBOARD_HANDLER: &str = "rscodeClipboard";
+pub(super) const CLIPBOARD_WORLD: &str = "rscode-clipboard";
 
-/// Captures text copied or cut in a Wayland webview — via `navigator.clipboard.writeText`/`write`, `execCommand('copy')`,
-/// or WebKit's Copy/Cut editing commands — and sends it to `CLIPBOARD_HANDLER` so GPUI can publish it on the Wayland
-/// clipboard. Re-patches child iframes on `load` because `document.open` drops earlier listeners on `active-frame`.
-pub(super) const CLIPBOARD_SCRIPT: &str = r#"(() => {
+/// Isolated-world script that captures text copied or cut in a Wayland webview (WebKit's Copy/Cut editing commands,
+/// `execCommand('copy')`, and `navigator.clipboard.writeText`/`write` relayed from `CLIPBOARD_PAGE_SCRIPT`) and sends
+/// it to `CLIPBOARD_HANDLER` so GPUI can publish it on the Wayland clipboard.
+///
+/// Only trusted `copy`/`cut` events (`e.isTrusted`) and user-activated `writeText`/`write` relays
+/// (`navigator.userActivation.isActive`) are accepted. Re-adds listeners on child iframe `load` because
+/// `document.open` drops earlier window listeners on `active-frame` while keeping properties on the window.
+pub(super) const CLIPBOARD_ISOLATED_SCRIPT: &str = r#"(() => {
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.rscodeClipboard;
   if (!handler) return;
   const send = text => {
@@ -51,31 +58,79 @@ pub(super) const CLIPBOARD_SCRIPT: &str = r#"(() => {
     return sel ? sel.toString() : '';
   };
   const patch = w => {
-    if (!w || w.__rscodeClipboardPatched) return;
-    w.__rscodeClipboardPatched = true;
-    const written = new WeakMap();
+    if (!w) return;
+    const state = w.__rscodeCbState ??= { copying: false, custom: null };
+    const onData = w.__rscodeCbData ??= e => {
+      if (state.copying && typeof e.detail === 'string') {
+        state.custom = e.detail;
+      }
+    };
+    const onWrite = w.__rscodeCbWrite ??= e => {
+      const ua = w.navigator && w.navigator.userActivation;
+      if (ua && ua.isActive && typeof e.detail === 'string') {
+        send(e.detail);
+      }
+    };
+    const onCopy = w.__rscodeCbCopy ??= e => {
+      if (!e.isTrusted) return;
+      const fallback = selectedText(w);
+      state.copying = true;
+      state.custom = null;
+      w.setTimeout(() => {
+        const custom = state.custom;
+        state.copying = false;
+        state.custom = null;
+        if (custom) {
+          send(custom);
+        } else if (!e.defaultPrevented) {
+          send(fallback);
+        }
+      }, 0);
+    };
+    w.addEventListener('__rscode_cb_data', onData, false);
+    w.addEventListener('__rscode_cb_write', onWrite, false);
+    w.addEventListener('copy', onCopy, false);
+    w.addEventListener('cut', onCopy, false);
+    const onLoad = w.__rscodeCbLoad ??= e => {
+      const frame = e.target;
+      if (frame instanceof w.HTMLIFrameElement && frame.contentDocument) {
+        patch(frame.contentWindow);
+      }
+    };
+    w.document.addEventListener('load', onLoad, true);
+  };
+  patch(window);
+})();"#;
+
+/// Page-world helper that relays `DataTransfer.prototype.setData('text/plain', ...)` and
+/// `navigator.clipboard.writeText`/`write` to the isolated world (`CLIPBOARD_ISOLATED_SCRIPT`), which enforces
+/// `isTrusted` and `userActivation.isActive` before forwarding to GPUI.
+pub(super) const CLIPBOARD_PAGE_SCRIPT: &str = r#"(() => {
+  const patch = w => {
+    if (!w) return;
+    const onLoad = w.__rscodeCbPageLoad ??= e => {
+      const frame = e.target;
+      if (frame instanceof w.HTMLIFrameElement && frame.contentDocument) {
+        patch(frame.contentWindow);
+      }
+    };
+    w.document.addEventListener('load', onLoad, true);
+    if (w.__rscodeCbPagePatched) return;
+    w.__rscodeCbPagePatched = true;
     const origSetData = w.DataTransfer && w.DataTransfer.prototype.setData;
     if (origSetData) {
       w.DataTransfer.prototype.setData = function(type, data) {
-        if (type === 'text/plain' || type === 'text') written.set(this, String(data));
+        if (type === 'text/plain' || type === 'text') {
+          w.dispatchEvent(new w.CustomEvent('__rscode_cb_data', { detail: String(data) }));
+        }
         return origSetData.apply(this, arguments);
       };
     }
-    const onCopy = e => {
-      const custom = e.clipboardData && (written.get(e.clipboardData) ?? e.clipboardData.getData('text/plain'));
-      if (custom) {
-        send(custom);
-        return;
-      }
-      if (!e.defaultPrevented) send(selectedText(w));
-    };
-    w.addEventListener('copy', onCopy, false);
-    w.addEventListener('cut', onCopy, false);
     const cb = w.navigator && w.navigator.clipboard;
     if (cb && typeof cb.writeText === 'function') {
       const orig = cb.writeText.bind(cb);
       cb.writeText = text => {
-        send(String(text));
+        w.dispatchEvent(new w.CustomEvent('__rscode_cb_write', { detail: String(text) }));
         return Promise.resolve(orig(text)).catch(() => {});
       };
     }
@@ -84,17 +139,15 @@ pub(super) const CLIPBOARD_SCRIPT: &str = r#"(() => {
       cb.write = items => {
         for (const item of items || []) {
           if (item && item.types && item.types.includes('text/plain')) {
-            item.getType('text/plain').then(blob => blob.text()).then(send).catch(() => {});
+            item.getType('text/plain').then(blob => blob.text()).then(text => {
+              w.dispatchEvent(new w.CustomEvent('__rscode_cb_write', { detail: String(text) }));
+            }).catch(() => {});
             break;
           }
         }
         return Promise.resolve(orig(items)).catch(() => {});
       };
     }
-    w.document.addEventListener('load', e => {
-      const frame = e.target;
-      if (frame instanceof w.HTMLIFrameElement && frame.contentWindow) patch(frame.contentWindow);
-    }, true);
   };
   patch(window);
 })();"#;
@@ -174,15 +227,15 @@ pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>) -> 
     let image_line = match image {
         Some((mime, bytes)) => {
             let encoded = glib::base64_encode(bytes);
-            let mime = serde_json::to_string(mime).expect("a mime string serializes");
-            let filename = match mime.as_str() {
-                "\"image/png\"" => "image.png",
-                "\"image/jpeg\"" => "image.jpg",
-                "\"image/webp\"" => "image.webp",
-                "\"image/gif\"" => "image.gif",
-                "\"image/bmp\"" => "image.bmp",
+            let filename = match mime {
+                "image/png" => "image.png",
+                "image/jpeg" => "image.jpg",
+                "image/webp" => "image.webp",
+                "image/gif" => "image.gif",
+                "image/bmp" => "image.bmp",
                 _ => "image",
             };
+            let mime = serde_json::to_string(mime).expect("a mime string serializes");
             format!("  data.items.add(new w.File([Uint8Array.from(w.atob('{encoded}'), c => c.charCodeAt(0))], '{filename}', {{ type: {mime} }}));\n")
         }
         None => String::new(),
@@ -240,7 +293,7 @@ impl Offer {
 mod tests {
     use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 
-    use super::{CLIPBOARD_SCRIPT, Offer, is_wayland, paste_script};
+    use super::{CLIPBOARD_ISOLATED_SCRIPT, CLIPBOARD_PAGE_SCRIPT, Offer, is_wayland, paste_script};
 
     #[test]
     fn only_gdks_wayland_display_has_a_clipboard_apart_from_gpuis() {
@@ -268,14 +321,18 @@ mod tests {
 
         let image_only = paste_script(Some(("image/png", b"PNG")), None);
         assert!(image_only.contains("new w.File"));
+        assert!(image_only.contains("'image.png'"));
         assert!(image_only.contains("const text = null;"));
     }
 
     #[test]
-    fn clipboard_script_covers_write_text_and_copy_cut_events() {
-        assert!(CLIPBOARD_SCRIPT.contains("rscodeClipboard"));
-        assert!(CLIPBOARD_SCRIPT.contains("cb.writeText"));
-        assert!(CLIPBOARD_SCRIPT.contains("addEventListener('copy'"));
-        assert!(CLIPBOARD_SCRIPT.contains("addEventListener('cut'"));
+    fn clipboard_scripts_isolate_handler_and_gate_on_trust_and_activation() {
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("rscodeClipboard"));
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("e.isTrusted"));
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("userActivation"));
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("frame.contentDocument"));
+        assert!(!CLIPBOARD_PAGE_SCRIPT.contains("rscodeClipboard"));
+        assert!(CLIPBOARD_PAGE_SCRIPT.contains("cb.writeText"));
+        assert!(CLIPBOARD_PAGE_SCRIPT.contains("frame.contentDocument"));
     }
 }
