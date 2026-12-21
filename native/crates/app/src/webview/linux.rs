@@ -481,6 +481,7 @@ impl Offscreen {
         let Some(target) = self.web.window() else { return };
         let zoom = self.state.borrow().zoom;
         let (x, y) = (f64::from(f32::from(position.x)) * zoom, f64::from(f32::from(position.y)) * zoom);
+        let time = event_time();
         // SAFETY: a new event of `kind`, whose union member matches it; the event owns the window reference it is
         // given and frees it with the event.
         unsafe {
@@ -488,15 +489,15 @@ impl Offscreen {
             match kind {
                 gdk::ffi::GDK_MOTION_NOTIFY => {
                     let motion = &mut (*event).motion;
-                    (motion.window, motion.send_event, motion.x, motion.y, motion.x_root, motion.y_root, motion.state) = (target.to_glib_full(), 1, x, y, x, y, state);
+                    (motion.window, motion.send_event, motion.time, motion.x, motion.y, motion.x_root, motion.y_root, motion.state) = (target.to_glib_full(), 1, time, x, y, x, y, state);
                 }
                 gdk::ffi::GDK_LEAVE_NOTIFY => {
                     let crossing = &mut (*event).crossing;
-                    (crossing.window, crossing.send_event, crossing.x, crossing.y, crossing.x_root, crossing.y_root) = (target.to_glib_full(), 1, x, y, x, y);
+                    (crossing.window, crossing.send_event, crossing.time, crossing.x, crossing.y, crossing.x_root, crossing.y_root) = (target.to_glib_full(), 1, time, x, y, x, y);
                 }
                 _ => {
                     let press = &mut (*event).button;
-                    (press.window, press.send_event, press.x, press.y, press.x_root, press.y_root, press.button, press.state) = (target.to_glib_full(), 1, x, y, x, y, button, state);
+                    (press.window, press.send_event, press.time, press.x, press.y, press.x_root, press.y_root, press.button, press.state) = (target.to_glib_full(), 1, time, x, y, x, y, button, state);
                 }
             }
             dispatch(event, false);
@@ -507,11 +508,12 @@ impl Offscreen {
         let Some(target) = self.web.window() else { return };
         let zoom = self.state.borrow().zoom;
         let (x, y) = (f64::from(f32::from(position.x)) * zoom, f64::from(f32::from(position.y)) * zoom);
+        let time = event_time();
         // SAFETY: a new scroll event, filled through its union member; it owns the window reference.
         unsafe {
             let event = gdk::ffi::gdk_event_new(gdk::ffi::GDK_SCROLL);
             let scroll = &mut (*event).scroll;
-            (scroll.window, scroll.send_event, scroll.x, scroll.y, scroll.x_root, scroll.y_root, scroll.state) = (target.to_glib_full(), 1, x, y, x, y, gdk_state(modifiers));
+            (scroll.window, scroll.send_event, scroll.time, scroll.x, scroll.y, scroll.x_root, scroll.y_root, scroll.state) = (target.to_glib_full(), 1, time, x, y, x, y, gdk_state(modifiers));
             (scroll.direction, scroll.delta_x, scroll.delta_y) = (gdk::ffi::GDK_SCROLL_SMOOTH, delta_x, delta_y);
             dispatch(event, false);
         }
@@ -646,17 +648,30 @@ impl Offscreen {
         }
         let keymap = gdk::Keymap::for_display(&target.display());
         let keycode = keymap.and_then(|keymap| keymap.entries_for_keyval(keyval).first().map(|key| key.keycode())).unwrap_or(0);
+        let time = event_time();
         for kind in [gdk::ffi::GDK_KEY_PRESS, gdk::ffi::GDK_KEY_RELEASE] {
             // SAFETY: a new key event, filled through its union member; it owns the window reference.
             unsafe {
                 let event = gdk::ffi::gdk_event_new(kind);
                 let key = &mut (*event).key;
-                (key.window, key.send_event, key.keyval, key.hardware_keycode, key.state) = (target.to_glib_full(), 1, keyval, keycode as u16, gdk_state(keystroke.modifiers));
+                (key.window, key.send_event, key.time, key.keyval, key.hardware_keycode, key.state) = (target.to_glib_full(), 1, time, keyval, keycode as u16, gdk_state(keystroke.modifiers));
                 dispatch(event, true);
             }
         }
         true
     }
+}
+
+/// Monotonic millisecond timestamp for synthetic GDK events, never 0 (`GDK_CURRENT_TIME`): WebKitGTK's `ClickCounter`
+/// measures double- and triple-click intervals from `event->time`, so a constant 0 makes clicks seconds apart count as
+/// a double or triple click and breaks drag-selection near a previous click.
+fn event_time() -> u32 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    event_time_ms(START.get_or_init(std::time::Instant::now).elapsed())
+}
+
+fn event_time_ms(elapsed: Duration) -> u32 {
+    (elapsed.as_millis() as u32).max(1)
 }
 
 /// Hands `event` to GTK, with the seat's keyboard or pointer as its device (a headless compositor has no seat), then
@@ -812,22 +827,7 @@ fn lacks_image_paste(version: (u32, u32, u32)) -> bool {
 /// text; a script-made event has no default action, so the script inserts the text itself when the page left it (a
 /// LibreOffice Calc cell offers an image beside its text: a plain input still gets the text).
 fn paste_image_script(png: &[u8], text: Option<&str>) -> String {
-    let png = glib::base64_encode(png);
-    let text = text.map_or("null".to_owned(), |text| serde_json::to_string(text).expect("a string serializes"));
-    format!(
-        r#"(() => {{
-  const frame = document.getElementById('active-frame');
-  const w = frame ? frame.contentWindow : window;
-  let target = w.document.activeElement || w.document.body;
-  while (target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
-  const data = new w.DataTransfer();
-  data.items.add(new w.File([Uint8Array.from(w.atob('{png}'), c => c.charCodeAt(0))], 'image.png', {{ type: 'image/png' }}));
-  const text = {text};
-  if (text !== null) data.setData('text/plain', text);
-  const pasted = target.dispatchEvent(new w.ClipboardEvent('paste', {{ clipboardData: data, bubbles: true, cancelable: true, composed: true }}));
-  if (pasted && text !== null) w.document.execCommand('insertText', false, text);
-}})()"#
-    )
+    clipboard::paste_script(Some(("image/png", png)), text)
 }
 
 /// `gdk_keyval_from_name`, `None` for GDK_KEY_VoidSymbol.
@@ -971,6 +971,11 @@ impl Native {
         content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
         content.register_script_message_handler_in_world(press_order::PRESS_HANDLER, press_order::PRESS_WORLD);
         content.add_script(&UserScript::for_world(press_order::PRESS_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, press_order::PRESS_WORLD, &[], &[]));
+        let bridge_clipboard = clipboard::bridged();
+        if bridge_clipboard {
+            content.register_script_message_handler(clipboard::CLIPBOARD_HANDLER);
+            content.add_script(&UserScript::new(clipboard::CLIPBOARD_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+        }
 
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
         // The host of the committed page: `uri()` names a requested page from the start of its load, while the old document
@@ -985,15 +990,27 @@ impl Native {
                 }
             }
         });
-        content.connect_script_message_received(Some(MESSAGE_HANDLER), move |_, result| {
-            // Only the host page talks to the workbench, not a site the top frame navigated to, as windows.rs checks the source.
-            // shortcut: WebKitGTK 2.x gives no sender frame, so a cross-origin subframe of the host page is not told apart; check the frame once the API has it.
-            if !committed.get() {
-                return;
+        content.connect_script_message_received(Some(MESSAGE_HANDLER), {
+            let committed = committed.clone();
+            move |_, result| {
+                // Only the host page talks to the workbench, not a site the top frame navigated to, as windows.rs checks the source.
+                // shortcut: WebKitGTK 2.x gives no sender frame, so a cross-origin subframe of the host page is not told apart; check the frame once the API has it.
+                if !committed.get() {
+                    return;
+                }
+                let Some(text) = result.js_value().map(|value| value.to_string()) else { return };
+                resources.receive(&text);
             }
-            let Some(text) = result.js_value().map(|value| value.to_string()) else { return };
-            resources.receive(&text);
         });
+        if bridge_clipboard {
+            content.connect_script_message_received(Some(clipboard::CLIPBOARD_HANDLER), move |_, result| {
+                if !committed.get() {
+                    return;
+                }
+                let Some(text) = result.js_value().map(|value| value.to_string()) else { return };
+                clipboard::record_copy(text);
+            });
+        }
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
         load_with_http_rules(&web, &content, url);
@@ -1480,5 +1497,12 @@ mod tests {
         assert!(!super::resize_to(&mut given, (803, 931)), "the same size again");
         assert!(super::resize_to(&mut given, (803, 900)));
         assert_eq!(given, Some((803, 900)));
+    }
+
+    #[test]
+    fn synthetic_event_time_is_monotonic_and_never_zero() {
+        assert_eq!(super::event_time_ms(std::time::Duration::ZERO), 1);
+        assert_eq!(super::event_time_ms(std::time::Duration::from_millis(500)), 500);
+        assert!(super::event_time_ms(std::time::Duration::from_millis(1200)) > super::event_time_ms(std::time::Duration::from_millis(500)));
     }
 }
