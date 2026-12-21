@@ -539,23 +539,20 @@ impl Workbench {
         if !multi && !modifiers.shift {
             return false;
         }
-        let rows = if self.problems_table_mode() {
-            let resources = self.problems_resources();
-            self.problems_table_items(&resources)
-                .into_iter()
-                .filter_map(|item| {
-                    let resource = resources.iter().find(|candidate| candidate.resource == item.marker.resource)?;
-                    let index = resource.markers.iter().position(|candidate| Arc::ptr_eq(candidate, &item.marker))?;
-                    Some(Row::Marker(resource.resource.clone(), index))
-                })
-                .collect()
-        } else {
-            self.problems_rows()
-        };
-        let clicked = rows.iter().position(|candidate| candidate == row);
-        let anchor = self.problems.anchor.as_ref().and_then(|anchor| rows.iter().position(|candidate| candidate == anchor));
-        match (modifiers.shift, anchor, clicked) {
-            (true, Some(anchor), Some(clicked)) => {
+        if modifiers.shift {
+            let rows = if self.problems_table_mode() {
+                let resources = self.problems_resources();
+                let by_ptr: std::collections::HashMap<*const Marker, Row> = resources
+                    .iter()
+                    .flat_map(|resource| resource.markers.iter().enumerate().map(|(index, marker)| (Arc::as_ptr(marker), Row::Marker(resource.resource.clone(), index))))
+                    .collect();
+                self.problems_table_items(&resources).into_iter().filter_map(|item| by_ptr.get(&Arc::as_ptr(&item.marker)).cloned()).collect()
+            } else {
+                self.problems_rows()
+            };
+            let clicked = rows.iter().position(|candidate| candidate == row);
+            let anchor = self.problems.anchor.as_ref().and_then(|anchor| rows.iter().position(|candidate| candidate == anchor));
+            if let (Some(anchor), Some(clicked)) = (anchor, clicked) {
                 let range = rows[anchor.min(clicked)..=anchor.max(clicked)].to_vec();
                 if multi {
                     self.problems.selection.retain(|selected| !range.contains(selected));
@@ -563,14 +560,19 @@ impl Workbench {
                 } else {
                     self.problems.selection = range;
                 }
-            }
-            _ => {
+            } else {
                 match self.problems.selection.iter().position(|selected| selected == row) {
                     Some(position) => drop(self.problems.selection.remove(position)),
                     None => self.problems.selection.push(row.clone()),
                 }
                 self.problems.anchor = Some(row.clone());
             }
+        } else {
+            match self.problems.selection.iter().position(|selected| selected == row) {
+                Some(position) => drop(self.problems.selection.remove(position)),
+                None => self.problems.selection.push(row.clone()),
+            }
+            self.problems.anchor = Some(row.clone());
         }
         self.problems.selected = Some(row.clone());
         cx.notify();
@@ -599,6 +601,10 @@ impl Workbench {
         let resource = self.problems_resources().into_iter().find(|resource| resource.resource == target.resource)?;
         let index = resource.markers.iter().position(|marker| Arc::ptr_eq(marker, target))?;
         Some(Row::Marker(resource.resource, index))
+    }
+
+    pub(super) fn problems_row_selection(&self, row: &Row) -> (bool, bool) {
+        (self.problems.selection.contains(row), self.problems.selected.as_ref() == Some(row))
     }
 
     /// markersView.ts `onContextMenu` (`getMenuActions` + `MenuId.ProblemsPanelContext`): any quick fixes for a marker

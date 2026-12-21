@@ -50,11 +50,11 @@ GitHub recorded over 27,000 downloads of [RSCode 1.151.0.4 packages](https://git
 ## Coverage
 
 <!-- coverage:start -->
-![659 of 683 items done. 419 of the 442 parts of VS Code 1.151.0 the port covers match upstream 1:1.](port/assets/coverage.svg)
+![660 of 683 items done. 420 of the 442 parts of VS Code 1.151.0 the port covers match upstream 1:1.](port/assets/coverage.svg)
 
 The [ledger](port/ledger.md) tracks 442 parts and 241 milestone tasks. 1 work item is still open: 1 for Windows. A part matches VS Code 1:1 when upstream tests or a named check against VS Code pass. The count excludes 156 parts left out by design.
 
-<details><summary>23 parts with open gaps · Area and milestone details</summary>
+<details><summary>22 parts with open gaps · Area and milestone details</summary>
 
 Each part counts once, even when several issues describe its gaps.
 
@@ -74,7 +74,6 @@ Each part counts once, even when several issues describe its gaps.
 - `platform/files` · 1 gap · [#301](https://github.com/rokartur/rscode/issues/301)
 - `platform/window` · 1 gap · [#393](https://github.com/rokartur/rscode/issues/393)
 - `seam/bun-runtime` · 1 gap · [#226](https://github.com/rokartur/rscode/issues/226)
-- `workbench/contrib/markers` · 1 gap · [#451](https://github.com/rokartur/rscode/issues/451)
 - `workbench/contrib/testing` · 1 gap · [#466](https://github.com/rokartur/rscode/issues/466)
 - `workbench/parts/views` · 1 gap · [#452](https://github.com/rokartur/rscode/issues/452)
 - `workbench/services/contextmenu` · 1 gap · [#716](https://github.com/rokartur/rscode/issues/716)
@@ -85,7 +84,7 @@ Each part counts once, even when several issues describe its gaps.
 **Parts by area**
 
 - Built-in extensions: languages, themes, Git, Markdown, npm · 89 verified, 1 with gaps, 6 left out
-- Workbench features: debug, Git, terminal, search, settings, extensions view · 67 verified, 6 with gaps, 34 left out
+- Workbench features: debug, Git, terminal, search, settings, extensions view · 68 verified, 5 with gaps, 34 left out
 - Platform services: files, configuration, keybindings, windows, updates · 65 verified, 4 with gaps, 43 left out
 - Workbench services: editors, views, layout, themes, storage · 62 verified, 5 with gaps, 30 left out
 - Extension API: the calls extensions make into the editor · 57 verified, 2 with gaps, 31 left out

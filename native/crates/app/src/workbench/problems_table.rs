@@ -120,9 +120,10 @@ impl Workbench {
         let view = self.list_view_range("problems-tree", window);
         let first = ((view.start / ROW_HEIGHT).floor().max(0.) as usize).min(items.len());
         let end = ((view.end / ROW_HEIGHT).ceil().max(0.) as usize).clamp(first, items.len());
+        let focused = self.problems_focus.is_focused(window);
         let space = |rows: usize| div().h(px(ROW_HEIGHT * rows as f32)).flex_none().into_any_element();
         let mut rows: Vec<AnyElement> = vec![space(first)];
-        rows.extend(items[first..end].iter().enumerate().map(|(index, item)| self.problems_table_row(first + index, item, &columns, cx)));
+        rows.extend(items[first..end].iter().enumerate().map(|(index, item)| self.problems_table_row(first + index, item, &columns, focused, cx)));
         rows.push(space(items.len() - end));
         let mut sashes = Vec::new();
         let mut x = 0.;
@@ -150,8 +151,9 @@ impl Workbench {
     }
 
     /// A row: severity icon, `source(code)` (else "-"), message, relative file with `[Ln, Col]`, source.
-    fn problems_table_row(&self, index: usize, item: &TableItem, columns: &[f32], cx: &mut Context<Self>) -> AnyElement {
+    fn problems_table_row(&self, index: usize, item: &TableItem, columns: &[f32], focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let marker = &item.marker;
+        let (selected, is_focus) = self.problems_row_for_marker(marker).map_or((false, false), |row| self.problems_row_selection(&row));
         let highlight = self.color("list.highlightForeground");
         let (icon, color) = match marker.severity {
             ERROR => ("error", self.color("problemsErrorIcon.foreground")),
@@ -171,7 +173,7 @@ impl Workbench {
         let marker_for_click = marker.clone();
         let marker_for_menu = marker.clone();
         let target = json!({ "resource": crate::debug::uri_from_string(&marker.resource), "startLineNumber": marker.start_line, "startColumn": marker.start_column });
-        div()
+        let row_element = div()
             .id(("problems-table-row", index))
             .debug_selector(move || format!("problems-table-row-{index}"))
             .h(px(ROW_HEIGHT))
@@ -182,7 +184,6 @@ impl Workbench {
             .rounded(px(4.))
             .overflow_hidden()
             .cursor_pointer()
-            .hover(|row| row.bg(self.color("list.hoverBackground")))
             .child(cell(columns[0]).child(self.icon(icon, 16., 16., color)))
             .child(cell(columns[1]).child(code))
             .child(cell(columns[2]).child(highlighted(&marker.message, &item.message, highlight)))
@@ -197,8 +198,8 @@ impl Workbench {
                 if let Some(row) = workbench.problems_row_for_marker(&marker_for_menu) {
                     workbench.show_problems_context_menu(row, event.position, window, cx);
                 }
-            }))
-            .into_any_element()
+            }));
+        self.list_row_selection(row_element, selected, is_focus, focused).into_any_element()
     }
 
     /// The sash after column `index` (table.css): the column border below the header, `sash.hoverBorder` once
