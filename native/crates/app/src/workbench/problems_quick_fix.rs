@@ -7,11 +7,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{AnyWindowHandle, Bounds, Context, Pixels, Task, Window};
+use gpui::{AnyWindowHandle, Bounds, Context, Pixels, Point, Task, Window};
 use serde_json::json;
 
 use super::Workbench;
 use super::code_actions::CodeActionSet;
+use super::problems_view::Row;
 use crate::commands::Outcome;
 use crate::markers::Marker;
 use crate::menus::MenuAction;
@@ -19,12 +20,14 @@ use crate::menus::MenuAction;
 /// `MarkersViewModel.hoverDelayer`.
 const HOVER_DELAY: Duration = Duration::from_millis(300);
 
-/// An open Problems context menu waiting for async quick fixes to arrive.
-#[derive(Clone)]
-pub(super) struct PendingProblemsMenu {
-    pub(super) shown: usize,
+/// A Problems context menu deferred until its marker's in-flight quick-fix request completes, so the menu opens once
+/// with the full action list instead of shifting items under an already displayed menu.
+pub(super) struct DeferredProblemsMenu {
+    pub(super) token: usize,
+    pub(super) row: Row,
     pub(super) marker: Arc<Marker>,
-    pub(super) anchor: Bounds<Pixels>,
+    pub(super) copy_markers: Vec<Arc<Marker>>,
+    pub(super) position: Point<Pixels>,
     pub(super) window: AnyWindowHandle,
 }
 
@@ -37,8 +40,9 @@ pub(super) struct ProblemsQuickFixes {
     hover: Option<Task<()>>,
     /// The marker whose fixes the menu lists.
     menu: Option<Arc<Marker>>,
-    /// An open Problems context menu waiting for async quick fixes.
-    pub(super) context_menu: Option<PendingProblemsMenu>,
+    /// A Problems context menu waiting for its marker's quick-fix request to settle before opening.
+    pub(super) deferred_menu: Option<DeferredProblemsMenu>,
+    pub(super) deferred_menu_token: usize,
     /// The `problems.quickFix.<index>` commands registered so far.
     commands: usize,
 }
@@ -47,6 +51,7 @@ pub(super) struct ProblemsQuickFixes {
 struct MarkerFixes {
     marker: Arc<Marker>,
     request: Option<Task<()>>,
+    settled: bool,
     set: Option<Rc<CodeActionSet>>,
 }
 
@@ -76,7 +81,7 @@ impl Workbench {
     pub(super) fn show_problems_light_bulb(&mut self, marker: &Arc<Marker>, cx: &mut Context<Self>) {
         let fixes = &mut self.problems_quick_fixes.markers;
         if !fixes.iter().any(|fixes| Arc::ptr_eq(&fixes.marker, marker)) {
-            fixes.push(MarkerFixes { marker: marker.clone(), request: None, set: None });
+            fixes.push(MarkerFixes { marker: marker.clone(), request: None, settled: false, set: None });
         }
         self.request_problems_quick_fixes(marker, cx);
     }
@@ -97,6 +102,9 @@ impl Workbench {
         if fixes.hovered.as_ref().is_some_and(|hovered| resources.contains(&hovered.resource)) {
             fixes.hovered = None;
         }
+        if fixes.deferred_menu.as_ref().is_some_and(|deferred| resources.contains(&deferred.marker.resource)) {
+            fixes.deferred_menu = None;
+        }
         for set in dropped.into_iter().filter_map(|fixes| fixes.set) {
             self.release_code_action_set(set);
         }
@@ -109,28 +117,32 @@ impl Workbench {
         let marker = marker.clone();
         self.problems_quick_fixes.markers[index].request = Some(cx.spawn(async move |workbench, cx| {
             let set = request.await;
-            let pending = workbench
+            let deferred = workbench
                 .update(cx, |workbench, cx| {
                     let fixes = workbench.problems_quick_fixes.markers.iter_mut().find(|fixes| Arc::ptr_eq(&fixes.marker, &marker));
-                    let pending = match fixes {
-                        Some(fixes) if !set.valid.is_empty() => {
-                            fixes.set = Some(Rc::new(set));
-                            workbench.problems_quick_fixes.context_menu.clone().filter(|pending| Arc::ptr_eq(&pending.marker, &marker))
+                    match fixes {
+                        Some(fixes) => {
+                            fixes.settled = true;
+                            if !set.valid.is_empty() {
+                                fixes.set = Some(Rc::new(set));
+                            } else {
+                                workbench.release_code_action_set(Rc::new(set));
+                            }
                         }
-                        _ => {
-                            workbench.release_code_action_set(Rc::new(set));
-                            None
-                        }
-                    };
+                        None => workbench.release_code_action_set(Rc::new(set)),
+                    }
+                    let deferred = workbench.problems_quick_fixes.deferred_menu.take_if(|deferred| Arc::ptr_eq(&deferred.marker, &marker));
                     cx.notify();
-                    pending
+                    deferred
                 })
                 .ok()
                 .flatten();
-            if let Some(pending) = pending {
-                let _ = pending.window.update(cx, |_, window, cx| {
+            if let Some(deferred) = deferred {
+                let _ = deferred.window.update(cx, |_, window, cx| {
                     let _ = workbench.update(cx, |workbench, cx| {
-                        workbench.refresh_problems_context_menu(&marker, window, cx);
+                        if workbench.context_menu.is_none() && workbench.problems_quick_fixes.deferred_menu_token == deferred.token {
+                            workbench.open_problems_context_menu(&deferred.row, Some(&deferred.marker), deferred.copy_markers, None, deferred.position, window, cx);
+                        }
                     });
                 });
             }
@@ -182,42 +194,9 @@ impl Workbench {
         self.apply_code_action(item, set, false, false, window.window_handle(), cx).detach();
     }
 
-    /// Reopens an open Problems context menu for `marker` with newly-arrived quick fixes prepended so placement is
-    /// recalculated for the taller menu and pending mouse-up events from the previous frame cannot fire shifted rows.
-    pub(super) fn refresh_problems_context_menu(&mut self, marker: &Arc<Marker>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.problems_quick_fixes.context_menu.clone() else { return };
-        if !Arc::ptr_eq(&pending.marker, marker) {
-            return;
-        }
-        let already_has_fixes = self.context_menu.as_ref().is_none_or(|menu| {
-            menu.shown != pending.shown
-                || menu.levels.first().is_none_or(|level| {
-                    level.actions.iter().any(|action| matches!(action, MenuAction::Command { id, .. } if id.starts_with("problems.quickFix.")))
-                })
-        });
-        if already_has_fixes {
-            return;
-        }
-        let mut actions = self.problems_quick_fix_actions(marker);
-        if actions.is_empty() {
-            return;
-        }
-        actions.push(MenuAction::Separator);
-        let added = actions.len();
-        let Some(old) = self.context_menu.take().filter(|menu| menu.shown == pending.shown) else { return };
-        let Some(old_level) = old.levels.into_iter().next() else { return };
-        actions.extend(old_level.actions);
-        let context = self.key_context(window);
-        self.show_context_menu_actions(actions, &context, pending.anchor, Vec::new(), window, cx);
-        self.problems_quick_fixes.context_menu = Some(PendingProblemsMenu { shown: self.context_menus_shown, ..pending });
-        if let Some(menu) = self.context_menu.as_mut() {
-            menu.item_runs = old.item_runs;
-            menu.keyboard_navigation = old.keyboard_navigation;
-            menu.focus_to_return = old.focus_to_return;
-            if let Some(level) = menu.levels.first_mut() {
-                level.focused = old_level.focused.map(|index| index + added);
-            }
-        }
+    /// Whether `marker` has an in-flight quick-fix request that has not settled yet.
+    pub(super) fn problems_quick_fix_pending(&self, marker: &Arc<Marker>) -> bool {
+        self.problems_quick_fixes.markers.iter().any(|fixes| Arc::ptr_eq(&fixes.marker, marker) && fixes.request.is_some() && !fixes.settled)
     }
 
     fn problems_quick_fix_set(&self, marker: &Arc<Marker>) -> Option<Rc<CodeActionSet>> {

@@ -609,7 +609,8 @@ impl Workbench {
 
     /// markersView.ts `onContextMenu` (`getMenuActions` + `MenuId.ProblemsPanelContext`): any quick fixes for a marker
     /// first, then a separator, then Copy (omitted on related-information rows per `!relatedInformationFocus`) and Copy
-    /// Message.
+    /// Message. When a marker's quick-fix request is in flight, defers opening the menu until it settles so the menu
+    /// opens once with the full action list.
     pub(super) fn show_problems_context_menu(&mut self, row: Row, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.problems.selection.contains(&row) {
             self.select_problems_row(Some(row.clone()), cx);
@@ -621,16 +622,7 @@ impl Workbench {
             cx.notify();
         }
         window.focus(&self.problems_focus, cx);
-        let command = |id: &str, title: &str| crate::menus::MenuAction::Command { id: id.into(), title: title.into(), enabled: true, checked: false, alt: None };
-        let mut actions = Vec::new();
         let marker = if matches!(row, Row::Marker(..)) { self.problems_row_marker(&row) } else { None };
-        if let Some(marker) = &marker {
-            let fixes = self.problems_quick_fix_actions(marker);
-            if !fixes.is_empty() {
-                actions.extend(fixes);
-                actions.push(crate::menus::MenuAction::Separator);
-            }
-        }
         // Snapshot copy targets at menu-open time so diagnostic updates before clicking Copy cannot redirect it.
         let copy_markers = self.selected_problem_markers();
         let related_message = match &row {
@@ -642,10 +634,39 @@ impl Workbench {
                 .and_then(|marker| related_information(&marker).get(*related).and_then(|info| info["message"].as_str()).map(str::to_owned)),
             _ => None,
         };
+        self.problems_quick_fixes.deferred_menu = None;
+        self.problems_quick_fixes.deferred_menu_token += 1;
+        if let Some(marker) = marker.clone()
+            && self.problems_quick_fix_pending(&marker)
+        {
+            self.problems_quick_fixes.deferred_menu = Some(super::problems_quick_fix::DeferredProblemsMenu {
+                token: self.problems_quick_fixes.deferred_menu_token,
+                row,
+                marker,
+                copy_markers,
+                position,
+                window: window.window_handle(),
+            });
+            return;
+        }
+        self.open_problems_context_menu(&row, marker.as_ref(), copy_markers, related_message, position, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "row identity, snapshotted copy targets, anchor position, and GPUI window/context")]
+    pub(super) fn open_problems_context_menu(&mut self, row: &Row, marker: Option<&Arc<Marker>>, copy_markers: Vec<Arc<Marker>>, related_message: Option<String>, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let command = |id: &str, title: &str| crate::menus::MenuAction::Command { id: id.into(), title: title.into(), enabled: true, checked: false, alt: None };
+        let mut actions = Vec::new();
+        if let Some(marker) = marker {
+            let fixes = self.problems_quick_fix_actions(marker);
+            if !fixes.is_empty() {
+                actions.extend(fixes);
+                actions.push(crate::menus::MenuAction::Separator);
+            }
+        }
         if !matches!(row, Row::Related(..)) {
             actions.push(command("problems.action.copy", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMarker"), "Copy")));
         }
-        match &row {
+        match row {
             Row::Marker(..) => {
                 actions.push(command("problems.action.copyMessage", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMessage"), "Copy Message")));
             }
@@ -657,12 +678,6 @@ impl Workbench {
         let anchor = gpui::Bounds::new(position, Default::default());
         let context = self.key_context(window);
         self.show_context_menu_actions(actions, &context, anchor, Vec::new(), window, cx);
-        self.problems_quick_fixes.context_menu = marker.map(|marker| super::problems_quick_fix::PendingProblemsMenu {
-            shown: self.context_menus_shown,
-            marker,
-            anchor,
-            window: window.window_handle(),
-        });
         if let Some(menu) = self.context_menu.as_mut() {
             let copy_json = copy_markers.clone();
             menu.item_runs.insert(
