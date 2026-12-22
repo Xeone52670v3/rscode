@@ -615,20 +615,33 @@ impl Workbench {
             self.select_problems_row(Some(row.clone()), cx);
         } else {
             self.problems.selected = Some(row.clone());
+            if let Some(marker) = self.problems_row_marker(&row) {
+                self.show_problems_light_bulb(&marker, cx);
+            }
             cx.notify();
         }
         window.focus(&self.problems_focus, cx);
         let command = |id: &str, title: &str| crate::menus::MenuAction::Command { id: id.into(), title: title.into(), enabled: true, checked: false, alt: None };
         let mut actions = Vec::new();
-        if matches!(row, Row::Marker(..))
-            && let Some(marker) = self.problems_row_marker(&row)
-        {
-            let fixes = self.problems_quick_fix_actions(&marker);
+        let marker = if matches!(row, Row::Marker(..)) { self.problems_row_marker(&row) } else { None };
+        if let Some(marker) = &marker {
+            let fixes = self.problems_quick_fix_actions(marker);
             if !fixes.is_empty() {
                 actions.extend(fixes);
                 actions.push(crate::menus::MenuAction::Separator);
             }
         }
+        // Snapshot copy targets at menu-open time so diagnostic updates before clicking Copy cannot redirect it.
+        let copy_markers = self.selected_problem_markers();
+        let related_message = match &row {
+            Row::Related(uri, index, related) => self
+                .problems_resources()
+                .into_iter()
+                .find(|resource| resource.resource == *uri)
+                .and_then(|resource| resource.markers.get(*index).cloned())
+                .and_then(|marker| related_information(&marker).get(*related).and_then(|info| info["message"].as_str()).map(str::to_owned)),
+            _ => None,
+        };
         if !matches!(row, Row::Related(..)) {
             actions.push(command("problems.action.copy", &crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMarker"), "Copy")));
         }
@@ -643,6 +656,37 @@ impl Workbench {
         }
         let context = self.key_context(window);
         self.show_context_menu_actions(actions, &context, gpui::Bounds::new(position, Default::default()), Vec::new(), window, cx);
+        self.problems_quick_fixes.context_menu = marker.map(|marker| (self.context_menus_shown, marker));
+        if let Some(menu) = self.context_menu.as_mut() {
+            let copy_json = copy_markers.clone();
+            menu.item_runs.insert(
+                "problems.action.copy".into(),
+                Rc::new(move |_, _, cx| {
+                    let markers: Vec<String> = copy_json.iter().map(|marker| marker_json(marker)).collect();
+                    if !markers.is_empty() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("[{}]", markers.join(","))));
+                    }
+                }),
+            );
+            let copy_messages = copy_markers;
+            menu.item_runs.insert(
+                "problems.action.copyMessage".into(),
+                Rc::new(move |_, _, cx| {
+                    let messages: Vec<String> = copy_messages.iter().map(|marker| marker.message.clone()).collect();
+                    if !messages.is_empty() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(messages.join("\n")));
+                    }
+                }),
+            );
+            menu.item_runs.insert(
+                "problems.action.copyRelatedInformationMessage".into(),
+                Rc::new(move |_, _, cx| {
+                    if let Some(message) = &related_message {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(message.clone()));
+                    }
+                }),
+            );
+        }
     }
 
     fn problems_row_marker(&self, row: &Row) -> Option<Arc<Marker>> {
@@ -1542,6 +1586,18 @@ mod tests {
         cx.simulate_event(MouseDownEvent { position: table_row, modifiers: Modifiers::none(), button: MouseButton::Right, click_count: 1, first_mouse: false });
         cx.run_until_parked();
         assert_eq!(menu_items(cx), Some(vec![("problems.action.copy".into(), "Copy".into()), ("problems.action.copyMessage".into(), "Copy Message".into())]));
-        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Marker(resource, 0)));
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Marker(resource.clone(), 0)));
+
+        // Reorder diagnostics while the context menu is open: choosing Copy must still copy the snapshotted marker.
+        workbench.update(cx, |workbench, cx| {
+            let reordered_first = json!({ "severity": ERROR, "message": "new first", "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 2 });
+            let reordered_second = json!({ "severity": ERROR, "message": "bad 1", "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 2 });
+            workbench.diagnostics.service.change_one("test", &resource, &[reordered_first, reordered_second], false);
+            cx.notify();
+        });
+        workbench.update_in(cx, |workbench, window, cx| workbench.run_context_menu_item(0, 1, false, window, cx));
+        cx.run_until_parked();
+        let copied_msg = cx.read_from_clipboard().and_then(|item| item.text()).expect("Copy Message copied the snapshotted marker");
+        assert_eq!(copied_msg, "bad 1", "reordering diagnostics while the menu is open must not redirect Copy");
     }
 }

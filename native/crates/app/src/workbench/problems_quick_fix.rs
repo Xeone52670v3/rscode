@@ -28,6 +28,8 @@ pub(super) struct ProblemsQuickFixes {
     hover: Option<Task<()>>,
     /// The marker whose fixes the menu lists.
     menu: Option<Arc<Marker>>,
+    /// An open Problems context menu (`context_menus_shown`, target marker) waiting for async quick fixes.
+    pub(super) context_menu: Option<(usize, Arc<Marker>)>,
     /// The `problems.quickFix.<index>` commands registered so far.
     commands: usize,
 }
@@ -101,7 +103,10 @@ impl Workbench {
             let _ = workbench.update(cx, |workbench, cx| {
                 let fixes = workbench.problems_quick_fixes.markers.iter_mut().find(|fixes| Arc::ptr_eq(&fixes.marker, &marker));
                 match fixes {
-                    Some(fixes) if !set.valid.is_empty() => fixes.set = Some(Rc::new(set)),
+                    Some(fixes) if !set.valid.is_empty() => {
+                        fixes.set = Some(Rc::new(set));
+                        workbench.refresh_problems_context_menu(&marker);
+                    }
                     _ => workbench.release_code_action_set(Rc::new(set)),
                 }
                 cx.notify();
@@ -152,6 +157,38 @@ impl Workbench {
         let target = json!({ "resource": crate::debug::uri_from_string(&marker.resource), "startLineNumber": marker.start_line, "startColumn": marker.start_column });
         self.open_marker_related(&target, window, cx);
         self.apply_code_action(item, set, false, false, window.window_handle(), cx).detach();
+    }
+
+    /// Prepends newly-arrived quick fixes into an open Problems context menu for `marker`.
+    pub(super) fn refresh_problems_context_menu(&mut self, marker: &Arc<Marker>) {
+        let Some((shown, menu_marker)) = self.problems_quick_fixes.context_menu.clone() else { return };
+        if !Arc::ptr_eq(&menu_marker, marker) {
+            return;
+        }
+        let already_has_fixes = self.context_menu.as_ref().is_none_or(|menu| {
+            menu.shown != shown
+                || menu.levels.first().is_none_or(|level| {
+                    level.actions.iter().any(|action| matches!(action, MenuAction::Command { id, .. } if id.starts_with("problems.quickFix.")))
+                })
+        });
+        if already_has_fixes {
+            return;
+        }
+        let mut fixes = self.problems_quick_fix_actions(marker);
+        if fixes.is_empty() {
+            return;
+        }
+        fixes.push(MenuAction::Separator);
+        let added = fixes.len();
+        if let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.shown == shown)
+            && let Some(level) = menu.levels.first_mut()
+        {
+            fixes.append(&mut level.actions);
+            level.actions = fixes;
+            if let Some(focused) = &mut level.focused {
+                *focused += added;
+            }
+        }
     }
 
     fn problems_quick_fix_set(&self, marker: &Arc<Marker>) -> Option<Rc<CodeActionSet>> {
