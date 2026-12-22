@@ -211,6 +211,11 @@ struct PendingPaste {
     uri: Option<String>,
 }
 
+/// Pure predicate deciding whether a queued paste still targets the same committed document.
+fn should_deliver_paste(committed: bool, current_generation: u64, current_uri: Option<&str>, queued_generation: u64, queued_uri: Option<&str>) -> bool {
+    committed && current_generation == queued_generation && current_uri == queued_uri
+}
+
 /// Whether GTK's clipboard is apart from GPUI's: GDK on Wayland (`gdk::Display`'s type), whatever GPUI runs on.
 pub(super) fn bridged() -> bool {
     BRIDGED.with(|bridged| match bridged.get() {
@@ -267,10 +272,7 @@ pub(super) fn sync(cx: &mut App) {
     }
     for queued in pastes {
         let Some(view) = queued.view.upgrade() else { continue };
-        if !view.committed.get()
-            || view.document_generation.get() != queued.generation
-            || view.web.uri().as_deref() != queued.uri.as_deref()
-        {
+        if !should_deliver_paste(view.committed.get(), view.document_generation.get(), view.web.uri().as_deref(), queued.generation, queued.uri.as_deref()) {
             continue;
         }
         let script = match Offer::of(cx.read_from_clipboard().as_ref()) {
@@ -364,7 +366,7 @@ impl Offer {
 mod tests {
     use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 
-    use super::{CLIPBOARD_ISOLATED_SCRIPT, CLIPBOARD_PAGE_SCRIPT, Offer, is_wayland, paste_script};
+    use super::{CLIPBOARD_ISOLATED_SCRIPT, CLIPBOARD_PAGE_SCRIPT, Offer, is_wayland, paste_script, should_deliver_paste};
 
     #[test]
     fn only_gdks_wayland_display_has_a_clipboard_apart_from_gpuis() {
@@ -414,5 +416,14 @@ mod tests {
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("cb.writeText"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("frame.contentDocument"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("if (!isActive()) return orig(text);"));
+    }
+
+    #[test]
+    fn queued_paste_is_cancelled_on_navigation_or_content_change() {
+        let uri = Some("https://example.invalid/index.html");
+        assert!(should_deliver_paste(true, 3, uri, 3, uri), "unchanged committed document delivers paste");
+        assert!(!should_deliver_paste(false, 3, uri, 3, uri), "uncommitted document cancels paste");
+        assert!(!should_deliver_paste(true, 4, uri, 3, uri), "load start/commit or content replacement cancels paste");
+        assert!(!should_deliver_paste(true, 3, Some("https://other.invalid/"), 3, uri), "URI change cancels paste");
     }
 }
