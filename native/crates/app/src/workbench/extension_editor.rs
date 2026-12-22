@@ -234,6 +234,10 @@ impl Workbench {
         }
     }
 
+    pub(super) fn extension_editor_has_keyboard(&self, id: &str) -> bool {
+        self.extension_editors.iter().find(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id).and_then(|editor| editor.webview.as_ref()).is_some_and(|(_, webview)| webview.has_keyboard())
+    }
+
     /// A webview event of an extension editor.
     pub(super) fn handle_extension_editor_event(&mut self, id: &str, channel: &str, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.extension_editors.iter_mut().find(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id) else { return };

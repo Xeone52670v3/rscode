@@ -9,7 +9,7 @@ use std::rc::Rc;
 use exthost::session::{URL_PROTOCOL, VSBUFFER_KEY};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{App, Bounds, Context, Div, Keystroke, Modifiers, Pixels, Window, canvas, div, prelude::*};
+use gpui::{Bounds, Context, Div, Keystroke, Modifiers, Pixels, Window, canvas, div, prelude::*};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -579,7 +579,7 @@ impl Workbench {
         }
         // A panel's view may be an element (macOS), which GPUI already gave its keys; the other webviews never are.
         if event.channel == "did-keydown" && self.webview_panel_mut(&event.id).is_none() {
-            return page_keydown(&event.data, false, window, cx);
+            return self.dispatch_page_keydown(&event.id, &event.data, false, window, cx);
         }
         if event.id.starts_with("extension-editor-") {
             return self.handle_extension_editor_event(&event.id, &event.channel, &event.data, window, cx);
@@ -659,11 +659,17 @@ impl Workbench {
                         extension.map(|extension| markdown_forwarded_keys(&extension.description)).unwrap_or_default()
                     });
                     if keys.contains(&crate::keybindings::Chord::from_keystroke(&key)) {
-                        window.defer(cx, move |window, cx| webview::dispatch_page_keystroke(window, key, cx));
+                        let sender_id = event.id;
+                        let workbench = cx.entity().downgrade();
+                        window.defer(cx, move |window, cx| {
+                            if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id)) {
+                                webview::dispatch_page_keystroke(window, key, cx);
+                            }
+                        });
                         return;
                     }
                 }
-                page_keydown(&data, element, window, cx);
+                self.dispatch_page_keydown(&event.id, &data, element, window, cx);
             }
             "find-focus" => {
                 panel.find_focused = data["focused"] == true;
@@ -956,6 +962,38 @@ impl Workbench {
         }
     }
 
+    /// Whether the webview that sent a `did-keydown` event (`id`) still owns the keyboard.
+    pub(super) fn webview_owns_keyboard(&self, id: &str) -> bool {
+        if let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == id) {
+            return panel.webview.as_ref().is_some_and(Webview::has_keyboard);
+        }
+        if id.starts_with(super::editor_insets::INSET_ID_PREFIX) {
+            return self.inset_has_keyboard(id);
+        }
+        if let Some(tab) = id.strip_prefix(super::notebook_editor::WEBVIEW_ID_PREFIX).and_then(|tab| tab.parse().ok()) {
+            return self.notebook_views.webview_has_keyboard(tab);
+        }
+        if id.starts_with("extension-editor-") {
+            return self.extension_editor_has_keyboard(id);
+        }
+        false
+    }
+
+    /// webview.ts `handleKeyEvent`: defers a host-page `did-keydown` to keybindings only if the sending webview (`id`)
+    /// still owns the keyboard when the deferred dispatch runs, preventing a background webview from triggering paste
+    /// into another focused webview.
+    pub(super) fn dispatch_page_keydown(&self, id: &str, data: &Value, element: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(keystroke) = keystroke(data).filter(|_| !element || prevented_by_host_page(data)) {
+            let sender_id = id.to_owned();
+            let workbench = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id)) {
+                    webview::dispatch_page_keystroke(window, keystroke, cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn webview_panel_mut(&mut self, handle: &str) -> Option<&mut WebviewPanel> {
         self.webview_panels.panels.iter_mut().find(|panel| panel.handle == handle)
     }
@@ -1087,18 +1125,6 @@ fn prevented_by_host_page(data: &Value) -> bool {
     let key_code = data["keyCode"].as_u64().unwrap_or_default();
     // keyCode of Z, Y, P, F, S, C, V, X; 45 is Insert, Shift+Insert pastes.
     (meta && [90, 89, 80, 70, 83, 67, 86, 88].contains(&key_code)) || (data["shiftKey"] == true && key_code == 45)
-}
-
-/// webview.ts `handleKeyEvent`: every webview hands a key its host page sent back (`did-keydown`) to the keybindings.
-/// The extension editor's README, the welcome page's media, an editor inset and a notebook's outputs included: on Linux
-/// their view takes its keys from GPUI (`webview::page_takes_keystroke`), so this is the only way a key typed into them
-/// reaches a keybinding. An `element`'s view leaves GPUI each key its page did not prevent, and GPUI dispatches that
-/// from the element: dispatching it here too would run its binding twice (Cmd+W would close two editors).
-pub(super) fn page_keydown(data: &Value, element: bool, window: &mut Window, cx: &mut App) {
-    // Deferred: the keystroke interceptors update the workbench, which the webview's event handler is updating.
-    if let Some(keystroke) = keystroke(data).filter(|_| !element || prevented_by_host_page(data)) {
-        window.defer(cx, move |window, cx| webview::dispatch_page_keystroke(window, keystroke, cx));
-    }
 }
 
 /// A `did-keydown` from the host page as the keystroke GPUI would have seen: index.html forwards the keys its

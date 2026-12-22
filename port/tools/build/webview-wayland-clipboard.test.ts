@@ -1,0 +1,192 @@
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+
+const clipboardRs = readFileSync(
+	join(import.meta.dir, '../../../native/crates/app/src/webview/linux/clipboard.rs'),
+	'utf8',
+);
+
+function extractRawConst(name: string): string {
+	const match = clipboardRs.match(new RegExp(`const ${name}: &str = r#"([\\s\\S]*?)"#;`));
+	if (!match) throw new Error(`Missing ${name} in clipboard.rs`);
+	return match[1];
+}
+
+const ISOLATED_SCRIPT = extractRawConst('CLIPBOARD_ISOLATED_SCRIPT');
+const PAGE_SCRIPT = extractRawConst('CLIPBOARD_PAGE_SCRIPT');
+
+interface Listener {
+	fn: (event: any) => void;
+	capture: boolean;
+}
+
+function createHarness(selection: string) {
+	const posted: string[] = [];
+	const relayed: Array<{ type: string; detail?: unknown }> = [];
+	const timers: Array<() => void> = [];
+	const listeners = new Map<string, Listener[]>();
+
+	class FakeDataTransfer {
+		store = new Map<string, string>();
+		setData(type: string, data: string) {
+			this.store.set(type, String(data));
+		}
+		clearData(type?: string) {
+			if (type === undefined) this.store.clear();
+			else this.store.delete(type);
+		}
+	}
+
+	class FakeCustomEvent {
+		type: string;
+		detail: unknown;
+		constructor(type: string, init?: { detail?: unknown }) {
+			this.type = type;
+			this.detail = init?.detail;
+		}
+	}
+
+	const win: any = {
+		DataTransfer: FakeDataTransfer,
+		CustomEvent: FakeCustomEvent,
+		HTMLIFrameElement: class {},
+		document: {
+			activeElement: null,
+			addEventListener: () => {},
+		},
+		navigator: {
+			userActivation: { isActive: false },
+			clipboard: {
+				writeText: async () => {},
+				write: async () => {},
+			},
+		},
+		webkit: {
+			messageHandlers: {
+				rscodeClipboard: {
+					postMessage: (text: string) => posted.push(text),
+				},
+			},
+		},
+		getSelection: () => ({ toString: () => selection }),
+		setTimeout: (fn: () => void) => {
+			timers.push(fn);
+			return timers.length;
+		},
+		addEventListener: (type: string, fn: (e: any) => void, capture = false) => {
+			const list = listeners.get(type) ?? [];
+			list.push({ fn, capture: Boolean(capture) });
+			listeners.set(type, list);
+		},
+		dispatchEvent: (event: any) => {
+			if (event.type === '__rscode_cb_data' || event.type === '__rscode_cb_clear') {
+				relayed.push({ type: event.type, detail: event.detail });
+			}
+			const list = listeners.get(event.type) ?? [];
+			for (const l of list) {
+				if (l.capture) l.fn(event);
+			}
+			for (const l of list) {
+				if (!l.capture) l.fn(event);
+			}
+		},
+	};
+	win.window = win;
+
+	runInNewContext(ISOLATED_SCRIPT, { window: win });
+	runInNewContext(PAGE_SCRIPT, { window: win });
+
+	const flushTimers = () => {
+		while (timers.length > 0) {
+			const fn = timers.shift()!;
+			fn();
+		}
+	};
+
+	const dispatchCopy = (opts: { isTrusted: boolean; onCopy?: (event: any) => void }) => {
+		const clipboardData = new win.DataTransfer();
+		const event = {
+			type: 'copy',
+			isTrusted: opts.isTrusted,
+			defaultPrevented: false,
+			clipboardData,
+			preventDefault() {
+				this.defaultPrevented = true;
+			},
+		};
+		const pageListener = opts.onCopy ? { fn: opts.onCopy, capture: false } : null;
+		const list = listeners.get('copy') ?? [];
+		if (pageListener) list.push(pageListener);
+		try {
+			win.dispatchEvent(event);
+		} finally {
+			if (pageListener) {
+				const idx = list.indexOf(pageListener);
+				if (idx >= 0) list.splice(idx, 1);
+			}
+		}
+		flushTimers();
+	};
+
+	return { win, posted, relayed, dispatchCopy };
+}
+
+test('canceled trusted copy publishes active clipboardData and ignores unrelated DataTransfer', () => {
+	const { win, posted, relayed, dispatchCopy } = createHarness('SELECTED');
+	dispatchCopy({
+		isTrusted: true,
+		onCopy: (e) => {
+			e.preventDefault();
+			e.clipboardData.setData('text/plain', 'A');
+			// Synchronously mutate an unrelated DataTransfer before setTimeout clears pageState.active.
+			const unrelated = new win.DataTransfer();
+			unrelated.setData('text/plain', 'SPOOF');
+			unrelated.clearData('text/plain');
+		},
+	});
+	expect(relayed).toEqual([{ type: '__rscode_cb_data', detail: 'A' }]);
+	expect(posted).toEqual(['A']);
+});
+
+test('uncanceled trusted copy publishes selection even if custom clipboardData was written', () => {
+	const { posted, dispatchCopy } = createHarness('SELECTED');
+	dispatchCopy({
+		isTrusted: true,
+		onCopy: (e) => {
+			e.clipboardData.setData('text/plain', 'CUSTOM');
+		},
+	});
+	expect(posted).toEqual(['SELECTED']);
+});
+
+test('clearData on active clipboardData clears pending custom text during canceled copy', () => {
+	const { posted, relayed, dispatchCopy } = createHarness('SELECTED');
+	dispatchCopy({
+		isTrusted: true,
+		onCopy: (e) => {
+			e.preventDefault();
+			e.clipboardData.setData('text/plain', 'A');
+			e.clipboardData.clearData('text/plain');
+		},
+	});
+	expect(relayed).toEqual([
+		{ type: '__rscode_cb_data', detail: 'A' },
+		{ type: '__rscode_cb_clear', detail: undefined },
+	]);
+	expect(posted).toEqual([]);
+});
+
+test('untrusted copy events are ignored', () => {
+	const { posted, relayed, dispatchCopy } = createHarness('SELECTED');
+	dispatchCopy({
+		isTrusted: false,
+		onCopy: (e) => {
+			e.preventDefault();
+			e.clipboardData.setData('text/plain', 'SPOOF');
+		},
+	});
+	expect(relayed).toEqual([]);
+	expect(posted).toEqual([]);
+});
