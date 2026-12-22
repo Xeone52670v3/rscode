@@ -132,7 +132,7 @@ impl Workbench {
         // at `"top"`, `"center"`, `"bottom"`, or minimally (`Simple`), leaving cursors untouched (rscode#1227).
         self.commands.register_with_constraints("revealLine", &[reveal_line_arguments], |workbench, args, _, cx| {
             let Some(arg) = args.first() else {
-                return Outcome::Ready(Err("revealLine requires an argument".into()));
+                return Outcome::error("revealLine requires an argument");
             };
             let Some(editor) = workbench.editors.active() else {
                 return Outcome::done();

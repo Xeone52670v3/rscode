@@ -159,7 +159,8 @@ fn focus_side_bar_shows_the_hidden_side_bar(cx: &mut TestAppContext) {
 /// at `"top"`, `"center"`, `"bottom"`, or minimally, clamping out-of-range lines and leaving the cursor untouched.
 #[gpui::test]
 fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx: &mut TestAppContext) {
-    let text: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+    let padding = "x".repeat(240);
+    let text: String = (1..=200).map(|i| format!("line {i} {padding}\n")).collect();
     let (workbench, cx, _, _) = open(cx, "reveal-line", &text);
     let reveal = |args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
         let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", vec![args], window, cx));
@@ -229,7 +230,10 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);
 
     let empty_outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", Vec::new(), window, cx));
-    assert!(matches!(empty_outcome, Outcome::Ready(Err(_))), "argument-free revealLine must be rejected");
+    match empty_outcome {
+        Outcome::Ready(Err(err)) => assert_eq!(err.get("message").and_then(serde_json::Value::as_str), Some("revealLine requires an argument")),
+        _ => panic!("argument-free revealLine must return an error object"),
+    }
     for bad in [json!({}), json!({ "lineNumber": 5, "at": 3 })] {
         let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", vec![bad], window, cx));
         assert!(matches!(outcome, Outcome::Ready(Err(_))), "invalid revealLine args must be rejected");
