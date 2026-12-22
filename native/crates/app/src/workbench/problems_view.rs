@@ -654,9 +654,15 @@ impl Workbench {
             }
             Row::Resource(..) => {}
         }
+        let anchor = gpui::Bounds::new(position, Default::default());
         let context = self.key_context(window);
-        self.show_context_menu_actions(actions, &context, gpui::Bounds::new(position, Default::default()), Vec::new(), window, cx);
-        self.problems_quick_fixes.context_menu = marker.map(|marker| (self.context_menus_shown, marker));
+        self.show_context_menu_actions(actions, &context, anchor, Vec::new(), window, cx);
+        self.problems_quick_fixes.context_menu = marker.map(|marker| super::problems_quick_fix::PendingProblemsMenu {
+            shown: self.context_menus_shown,
+            marker,
+            anchor,
+            window: window.window_handle(),
+        });
         if let Some(menu) = self.context_menu.as_mut() {
             let copy_json = copy_markers.clone();
             menu.item_runs.insert(

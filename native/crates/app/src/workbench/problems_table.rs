@@ -158,7 +158,7 @@ impl Workbench {
     }
 
     /// A row: severity icon, `source(code)` (else "-"), message, relative file with `[Ln, Col]`, source.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "table row layout, marker identity, selection state, and focus context")]
     fn problems_table_row(&self, index: usize, item: &TableItem, columns: &[f32], selected: bool, is_focus: bool, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let marker = &item.marker;
         let highlight = self.color("list.highlightForeground");

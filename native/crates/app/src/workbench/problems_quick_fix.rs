@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Bounds, Context, Pixels, Task, Window};
+use gpui::{AnyWindowHandle, Bounds, Context, Pixels, Task, Window};
 use serde_json::json;
 
 use super::Workbench;
@@ -19,6 +19,15 @@ use crate::menus::MenuAction;
 /// `MarkersViewModel.hoverDelayer`.
 const HOVER_DELAY: Duration = Duration::from_millis(300);
 
+/// An open Problems context menu waiting for async quick fixes to arrive.
+#[derive(Clone)]
+pub(super) struct PendingProblemsMenu {
+    pub(super) shown: usize,
+    pub(super) marker: Arc<Marker>,
+    pub(super) anchor: Bounds<Pixels>,
+    pub(super) window: AnyWindowHandle,
+}
+
 #[derive(Default)]
 pub(super) struct ProblemsQuickFixes {
     /// `markersViewStates`: the markers asked for their fixes, by identity, as upstream keys them by `Marker.id`.
@@ -28,8 +37,8 @@ pub(super) struct ProblemsQuickFixes {
     hover: Option<Task<()>>,
     /// The marker whose fixes the menu lists.
     menu: Option<Arc<Marker>>,
-    /// An open Problems context menu (`context_menus_shown`, target marker) waiting for async quick fixes.
-    pub(super) context_menu: Option<(usize, Arc<Marker>)>,
+    /// An open Problems context menu waiting for async quick fixes.
+    pub(super) context_menu: Option<PendingProblemsMenu>,
     /// The `problems.quickFix.<index>` commands registered so far.
     commands: usize,
 }
@@ -100,17 +109,31 @@ impl Workbench {
         let marker = marker.clone();
         self.problems_quick_fixes.markers[index].request = Some(cx.spawn(async move |workbench, cx| {
             let set = request.await;
-            let _ = workbench.update(cx, |workbench, cx| {
-                let fixes = workbench.problems_quick_fixes.markers.iter_mut().find(|fixes| Arc::ptr_eq(&fixes.marker, &marker));
-                match fixes {
-                    Some(fixes) if !set.valid.is_empty() => {
-                        fixes.set = Some(Rc::new(set));
-                        workbench.refresh_problems_context_menu(&marker);
-                    }
-                    _ => workbench.release_code_action_set(Rc::new(set)),
-                }
-                cx.notify();
-            });
+            let pending = workbench
+                .update(cx, |workbench, cx| {
+                    let fixes = workbench.problems_quick_fixes.markers.iter_mut().find(|fixes| Arc::ptr_eq(&fixes.marker, &marker));
+                    let pending = match fixes {
+                        Some(fixes) if !set.valid.is_empty() => {
+                            fixes.set = Some(Rc::new(set));
+                            workbench.problems_quick_fixes.context_menu.clone().filter(|pending| Arc::ptr_eq(&pending.marker, &marker))
+                        }
+                        _ => {
+                            workbench.release_code_action_set(Rc::new(set));
+                            None
+                        }
+                    };
+                    cx.notify();
+                    pending
+                })
+                .ok()
+                .flatten();
+            if let Some(pending) = pending {
+                let _ = pending.window.update(cx, |_, window, cx| {
+                    let _ = workbench.update(cx, |workbench, cx| {
+                        workbench.refresh_problems_context_menu(&marker, window, cx);
+                    });
+                });
+            }
         }));
     }
 
@@ -159,14 +182,15 @@ impl Workbench {
         self.apply_code_action(item, set, false, false, window.window_handle(), cx).detach();
     }
 
-    /// Prepends newly-arrived quick fixes into an open Problems context menu for `marker`.
-    pub(super) fn refresh_problems_context_menu(&mut self, marker: &Arc<Marker>) {
-        let Some((shown, menu_marker)) = self.problems_quick_fixes.context_menu.clone() else { return };
-        if !Arc::ptr_eq(&menu_marker, marker) {
+    /// Reopens an open Problems context menu for `marker` with newly-arrived quick fixes prepended so placement is
+    /// recalculated for the taller menu and pending mouse-up events from the previous frame cannot fire shifted rows.
+    pub(super) fn refresh_problems_context_menu(&mut self, marker: &Arc<Marker>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.problems_quick_fixes.context_menu.clone() else { return };
+        if !Arc::ptr_eq(&pending.marker, marker) {
             return;
         }
         let already_has_fixes = self.context_menu.as_ref().is_none_or(|menu| {
-            menu.shown != shown
+            menu.shown != pending.shown
                 || menu.levels.first().is_none_or(|level| {
                     level.actions.iter().any(|action| matches!(action, MenuAction::Command { id, .. } if id.starts_with("problems.quickFix.")))
                 })
@@ -174,19 +198,24 @@ impl Workbench {
         if already_has_fixes {
             return;
         }
-        let mut fixes = self.problems_quick_fix_actions(marker);
-        if fixes.is_empty() {
+        let mut actions = self.problems_quick_fix_actions(marker);
+        if actions.is_empty() {
             return;
         }
-        fixes.push(MenuAction::Separator);
-        let added = fixes.len();
-        if let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.shown == shown)
-            && let Some(level) = menu.levels.first_mut()
-        {
-            fixes.append(&mut level.actions);
-            level.actions = fixes;
-            if let Some(focused) = &mut level.focused {
-                *focused += added;
+        actions.push(MenuAction::Separator);
+        let added = actions.len();
+        let Some(old) = self.context_menu.take().filter(|menu| menu.shown == pending.shown) else { return };
+        let Some(old_level) = old.levels.into_iter().next() else { return };
+        actions.extend(old_level.actions);
+        let context = self.key_context(window);
+        self.show_context_menu_actions(actions, &context, pending.anchor, Vec::new(), window, cx);
+        self.problems_quick_fixes.context_menu = Some(PendingProblemsMenu { shown: self.context_menus_shown, ..pending });
+        if let Some(menu) = self.context_menu.as_mut() {
+            menu.item_runs = old.item_runs;
+            menu.keyboard_navigation = old.keyboard_navigation;
+            menu.focus_to_return = old.focus_to_return;
+            if let Some(level) = menu.levels.first_mut() {
+                level.focused = old_level.focused.map(|index| index + added);
             }
         }
     }
