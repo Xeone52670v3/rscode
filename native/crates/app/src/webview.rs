@@ -186,6 +186,10 @@ impl Webview {
 
     /// `webviewElement.ts` `_send`: posts `{ channel, args }` on the host page's port.
     pub fn send(&mut self, channel: &str, data: Value) {
+        if channel == "content" {
+            #[cfg(target_os = "linux")]
+            self.native.invalidate_pending_paste();
+        }
         let script = format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data);
         match &mut self.pending {
             Some(pending) => pending.push(script),

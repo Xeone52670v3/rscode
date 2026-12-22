@@ -190,6 +190,10 @@ pub struct Offscreen {
     state: RefCell<OffscreenState>,
     /// The keys typed since the last press until its page reports it (`PressOrder`).
     order: RefCell<press_order::PressOrder<Keystroke>>,
+    /// Whether the currently committed top-level document is the host page.
+    pub(super) committed: Rc<Cell<bool>>,
+    /// Monotonically incremented whenever the view navigates or its host page replaces inner content.
+    pub(super) document_generation: Rc<Cell<u64>>,
 }
 
 #[derive(Default)]
@@ -248,7 +252,7 @@ fn resize_to(given: &mut Option<(i32, i32)>, size: (i32, i32)) -> bool {
 }
 
 impl Offscreen {
-    fn new(web: webkit2gtk::WebView) -> Rc<Self> {
+    fn new(web: webkit2gtk::WebView, committed: Rc<Cell<bool>>, document_generation: Rc<Cell<u64>>) -> Rc<Self> {
         let window = gtk::OffscreenWindow::new();
         // An alpha visual and no theme background let the editor show through the transparent page, as through
         // upstream's transparent iframe; without them GTK paints Adwaita's light gray behind the page.
@@ -257,7 +261,7 @@ impl Offscreen {
         }
         window.set_app_paintable(true);
         window.add(&web);
-        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }), order: RefCell::default() });
+        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }), order: RefCell::default(), committed, document_generation });
         view.follow_press_reports();
         let weak = Rc::downgrade(&view);
         view.window.connect_damage_event(move |window, event| {
@@ -848,7 +852,7 @@ fn lacks_image_paste(version: (u32, u32, u32)) -> bool {
 /// text; a script-made event has no default action, so the script inserts the text itself when the page left it (a
 /// LibreOffice Calc cell offers an image beside its text: a plain input still gets the text).
 fn paste_image_script(png: &[u8], text: Option<&str>) -> String {
-    clipboard::paste_script(Some(("image/png", png)), text)
+    clipboard::paste_script(Some(("image/png", png)), text, None)
 }
 
 /// `gdk_keyval_from_name`, `None` for GDK_KEY_VoidSymbol.
@@ -1011,9 +1015,14 @@ impl Native {
         // still runs, so only `Committed` says which document is the one posting.
         let origin = url::Url::parse(&url).expect("host page URL");
         let committed = Rc::new(Cell::new(false));
+        let document_generation = Rc::new(Cell::new(0u64));
         web.connect_load_changed({
             let committed = committed.clone();
+            let document_generation = document_generation.clone();
             move |web, event| {
+                if matches!(event, webkit2gtk::LoadEvent::Started | webkit2gtk::LoadEvent::Committed) {
+                    document_generation.set(document_generation.get().wrapping_add(1));
+                }
                 if event == webkit2gtk::LoadEvent::Committed {
                     committed.set(web.uri().is_some_and(|uri| is_host_page(&origin, &uri)));
                 }
@@ -1032,6 +1041,7 @@ impl Native {
             }
         });
         if bridge_clipboard {
+            let committed = committed.clone();
             content.connect_script_message_received(Some(clipboard::CLIPBOARD_HANDLER), move |_, result| {
                 if !committed.get() {
                     return;
@@ -1044,7 +1054,7 @@ impl Native {
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
         load_with_http_rules(&web, &content, url);
         pump::nudge_pump();
-        Native { view: Offscreen::new(web), content, proxy }
+        Native { view: Offscreen::new(web, committed, document_generation), content, proxy }
     }
 
     pub(super) fn view(&self) -> View {
@@ -1099,6 +1109,12 @@ impl Native {
     pub(super) fn evaluate(&self, script: &str) {
         self.view.web.evaluate_javascript(script, None, None, None::<&gio::Cancellable>, |_| {});
         pump::nudge_pump();
+    }
+
+    /// Invalidates queued Wayland pastes when the host page replaces the webview's inner content.
+    pub(super) fn invalidate_pending_paste(&self) {
+        self.view.document_generation.set(self.view.document_generation.get().wrapping_add(1));
+        clipboard::cancel_pastes(&self.view);
     }
 }
 

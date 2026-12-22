@@ -200,8 +200,15 @@ thread_local! {
 
 #[derive(Default)]
 struct Pending {
-    pastes: Vec<Weak<Offscreen>>,
+    pastes: Vec<PendingPaste>,
     copied: Option<String>,
+}
+
+/// A queued Wayland paste bound to the exact committed document (`generation` and `uri`) that requested it.
+struct PendingPaste {
+    view: Weak<Offscreen>,
+    generation: u64,
+    uri: Option<String>,
 }
 
 /// Whether GTK's clipboard is apart from GPUI's: GDK on Wayland (`gdk::Display`'s type), whatever GPUI runs on.
@@ -227,14 +234,29 @@ pub(super) fn record_copy(text: String) {
     pump::nudge_pump();
 }
 
-/// Pastes GPUI's clipboard into `view` at the next `sync`, which has the `App`.
+/// Pastes GPUI's clipboard into `view` at the next `sync`, which has the `App`, bound to `view`'s current document.
 pub(super) fn paste(view: &Rc<Offscreen>) {
-    PENDING.with(|pending| pending.borrow_mut().pastes.push(Rc::downgrade(view)));
+    if !view.committed.get() {
+        return;
+    }
+    let pending_paste = PendingPaste {
+        view: Rc::downgrade(view),
+        generation: view.document_generation.get(),
+        uri: view.web.uri().map(|uri| uri.to_string()),
+    };
+    PENDING.with(|pending| pending.borrow_mut().pastes.push(pending_paste));
     pump::nudge_pump();
 }
 
+/// Drops any queued pastes targeting `view` (e.g. when its inner document is being replaced).
+pub(super) fn cancel_pastes(view: &Rc<Offscreen>) {
+    PENDING.with(|pending| {
+        pending.borrow_mut().pastes.retain(|queued| queued.view.upgrade().is_none_or(|queued_view| !Rc::ptr_eq(&queued_view, view)));
+    });
+}
+
 /// Run by `pump_gtk` after GTK's events, with the `App`: hands GPUI the text a page copied, and pastes GPUI's
-/// clipboard directly into each waiting view.
+/// clipboard directly into each waiting view whose committed document has not changed since queueing.
 pub(super) fn sync(cx: &mut App) {
     let (pastes, copied) = PENDING.with(|pending| {
         let mut pending = pending.borrow_mut();
@@ -243,12 +265,18 @@ pub(super) fn sync(cx: &mut App) {
     if let Some(text) = copied {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
-    for view in pastes {
-        let Some(view) = view.upgrade() else { continue };
+    for queued in pastes {
+        let Some(view) = queued.view.upgrade() else { continue };
+        if !view.committed.get()
+            || view.document_generation.get() != queued.generation
+            || view.web.uri().as_deref() != queued.uri.as_deref()
+        {
+            continue;
+        }
         let script = match Offer::of(cx.read_from_clipboard().as_ref()) {
             Offer::Empty => continue,
-            Offer::Text(text) => paste_script(None, Some(&text)),
-            Offer::Image { mime, bytes } => paste_script(Some((mime, &bytes)), None),
+            Offer::Text(text) => paste_script(None, Some(&text), queued.uri.as_deref()),
+            Offer::Image { mime, bytes } => paste_script(Some((mime, &bytes)), None, queued.uri.as_deref()),
         };
         view.web.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
         pump::nudge_pump();
@@ -259,7 +287,14 @@ pub(super) fn sync(cx: &mut App) {
 /// optional `text/plain` at the focused element of the content frame (`active-frame`, following nested same-origin
 /// iframes and open shadow roots). Because a script-dispatched paste event has no browser default action, inserts
 /// `text` via `execCommand('insertText')` when the page does not cancel the event.
-pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>) -> String {
+pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>, expected_uri: Option<&str>) -> String {
+    let uri_guard = match expected_uri {
+        Some(uri) => {
+            let uri = serde_json::to_string(uri).expect("a URI string serializes");
+            format!("  if (window.location.href !== {uri}) return;\n")
+        }
+        None => String::new(),
+    };
     let image_line = match image {
         Some((mime, bytes)) => {
             let encoded = glib::base64_encode(bytes);
@@ -279,7 +314,7 @@ pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>) -> 
     let text = text.map_or("null".to_owned(), |text| serde_json::to_string(text).expect("a string serializes"));
     format!(
         r#"(() => {{
-  const frame = document.getElementById('active-frame');
+{uri_guard}  const frame = document.getElementById('active-frame');
   let w = frame ? frame.contentWindow : window;
   let target = w.document.activeElement || w.document.body;
   while (target && target.tagName === 'IFRAME' && target.contentWindow) {{
@@ -349,13 +384,15 @@ mod tests {
 
     #[test]
     fn paste_script_dispatches_paste_event_for_text_and_images() {
-        let text_only = paste_script(None, Some("hello\nworld"));
+        let text_only = paste_script(None, Some("hello\nworld"), Some("https://example.invalid/index.html"));
+        assert!(text_only.contains(r#"if (window.location.href !== "https://example.invalid/index.html") return;"#));
         assert!(!text_only.contains("new w.File"));
         assert!(text_only.contains(r#"const text = "hello\nworld";"#));
         assert!(text_only.contains("data.setData('text/plain', text)"));
         assert!(text_only.contains("execCommand('insertText', false, text)"));
 
-        let image_only = paste_script(Some(("image/png", b"PNG")), None);
+        let image_only = paste_script(Some(("image/png", b"PNG")), None, None);
+        assert!(!image_only.contains("window.location.href"));
         assert!(image_only.contains("new w.File"));
         assert!(image_only.contains("'image.png'"));
         assert!(image_only.contains("const text = null;"));

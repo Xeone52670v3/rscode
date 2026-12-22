@@ -235,7 +235,9 @@ impl Workbench {
     }
 
     pub(super) fn extension_editor_has_keyboard(&self, id: &str) -> bool {
-        self.extension_editors.iter().find(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id).and_then(|editor| editor.webview.as_ref()).is_some_and(|(_, webview)| webview.has_keyboard())
+        self.extension_editors
+            .iter()
+            .any(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id && editor.webview.as_ref().is_some_and(|(_, webview)| webview.has_keyboard()))
     }
 
     /// A webview event of an extension editor.

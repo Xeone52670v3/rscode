@@ -190,3 +190,10 @@ test('untrusted copy events are ignored', () => {
 	expect(relayed).toEqual([]);
 	expect(posted).toEqual([]);
 });
+
+test('untrusted copy with no page handler does not publish the selection', () => {
+	const { posted, relayed, dispatchCopy } = createHarness('SELECTED');
+	dispatchCopy({ isTrusted: false });
+	expect(relayed).toEqual([]);
+	expect(posted).toEqual([]);
+});
