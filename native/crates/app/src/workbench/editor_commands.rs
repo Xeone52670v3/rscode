@@ -131,11 +131,13 @@ impl Workbench {
         // coreCommands.ts `RevealLine`: scrolls the active editor to a 0-based `lineNumber` (number or numeric string)
         // at `"top"`, `"center"`, `"bottom"`, or minimally (`Simple`), leaving cursors untouched (rscode#1227).
         self.commands.register_with_constraints("revealLine", &[reveal_line_arguments], |workbench, args, _, cx| {
+            let Some(arg) = args.first() else {
+                return Outcome::Ready(Err("revealLine requires an argument".into()));
+            };
             let Some(editor) = workbench.editors.active() else {
                 return Outcome::done();
             };
-            let arg = args.first();
-            let line = match arg.and_then(|value| value.get("lineNumber")) {
+            let line = match arg.get("lineNumber") {
                 Some(Value::Number(number)) => number.as_f64().map_or(0, |n| n as i64),
                 Some(Value::String(text)) => parse_int_prefix(text),
                 _ => 0,
@@ -143,7 +145,7 @@ impl Workbench {
             let last_line = editor.document().lines.len().saturating_sub(1);
             let line = line.clamp(0, last_line as i64) as usize;
             let last_col = crate::editor::cursor::line_len(&editor.document().lines, line);
-            let reveal = match arg.and_then(|value| value.get("at")).and_then(Value::as_str) {
+            let reveal = match arg.get("at").and_then(Value::as_str) {
                 Some("top") => VerticalReveal::Top,
                 Some("center") => VerticalReveal::Center,
                 Some("bottom") => VerticalReveal::Bottom,
@@ -807,17 +809,24 @@ fn reveal_line_arguments(args: &Value) -> bool {
     args.get("lineNumber").is_some_and(|line| line.is_number() || line.is_string()) && args.get("at").is_none_or(Value::is_string)
 }
 
-/// Leading base-10 integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine`
-/// with saturating overflow so large positive prefixes still clamp to the last line.
+/// Leading integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine` (base 16
+/// after `0x`/`0X`, else base 10) with saturating overflow so large positive prefixes still clamp to the last line.
 fn parse_int_prefix(text: &str) -> i64 {
     let trimmed = text.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}');
     let negative = trimmed.starts_with('-');
     let sign = (negative || trimmed.starts_with('+')) as usize;
-    let digits = trimmed[sign..].find(|c: char| !c.is_ascii_digit()).unwrap_or(trimmed.len() - sign);
+    let body = &trimmed[sign..];
+    let (radix, rest) = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) if hex.starts_with(|c: char| c.is_ascii_hexdigit()) => (16, hex),
+        _ => (10, body),
+    };
+    let digits = rest.find(|c: char| !c.is_digit(radix)).unwrap_or(rest.len());
     if digits == 0 {
         return 0;
     }
-    trimmed[..sign + digits].parse::<i64>().unwrap_or(if negative { i64::MIN } else { i64::MAX })
+    let prefix = &rest[..digits];
+    let parsed = if negative { format!("-{prefix}") } else { prefix.to_owned() };
+    i64::from_str_radix(&parsed, radix).unwrap_or(if negative { i64::MIN } else { i64::MAX })
 }
 
 #[cfg(test)]

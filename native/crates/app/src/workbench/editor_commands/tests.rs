@@ -218,10 +218,18 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     let (_, _, nel_prefix) = reveal(json!({ "lineNumber": "\u{85}100", "at": "top" }), cx);
     assert_eq!(nel_prefix, 0., "U+0085 NEL is not ECMAScript whitespace so it falls back to line 0");
 
+    let (_, _, hex_scroll) = reveal(json!({ "lineNumber": "0x10", "at": "top" }), cx);
+    let (_, _, dec16_scroll) = reveal(json!({ "lineNumber": 16, "at": "top" }), cx);
+    assert_eq!(hex_scroll, dec16_scroll, "0x10 parses as hexadecimal line 16");
+    let (_, _, neg_hex) = reveal(json!({ "lineNumber": "-0x10", "at": "top" }), cx);
+    assert_eq!(neg_hex, 0., "-0x10 parses as -16 and clamps to line 0");
+
     let (_, _, no_digits) = reveal(json!({ "lineNumber": "abc", "at": "top" }), cx);
     assert_eq!(no_digits, 0., "string with no leading digits reveals line 0");
     let (_, _, clamped_end) = reveal(json!({ "lineNumber": 9999, "at": "bottom" }), cx);
 
+    let empty_outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", Vec::new(), window, cx));
+    assert!(matches!(empty_outcome, Outcome::Ready(Err(_))), "argument-free revealLine must be rejected");
     for bad in [json!({}), json!({ "lineNumber": 5, "at": 3 })] {
         let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("revealLine", vec![bad], window, cx));
         assert!(matches!(outcome, Outcome::Ready(Err(_))), "invalid revealLine args must be rejected");
