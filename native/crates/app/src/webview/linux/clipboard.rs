@@ -368,8 +368,12 @@ mod tests {
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("userActivation"));
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("frame.contentDocument"));
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("addEventListener('copy', onCopy, true)"));
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("if (e.defaultPrevented)"));
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("custom !== null"));
         assert!(!CLIPBOARD_PAGE_SCRIPT.contains("rscodeClipboard"));
+        assert!(CLIPBOARD_PAGE_SCRIPT.contains("pageState.active = e.clipboardData;"));
+        assert!(CLIPBOARD_PAGE_SCRIPT.contains("this === pageState.active && isPlainText(type)"));
+        assert!(CLIPBOARD_PAGE_SCRIPT.contains("this === pageState.active && (type === undefined || isPlainText(type))"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("cb.writeText"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("frame.contentDocument"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("if (!isActive()) return orig(text);"));
