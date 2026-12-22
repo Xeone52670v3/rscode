@@ -101,7 +101,7 @@ impl Default for ProblemsTable {
 
 impl Workbench {
     /// The header with the column sashes over the scrolling rows.
-    pub(super) fn problems_table(&mut self, items: &[TableItem], list: Stateful<Div>, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn problems_table(&mut self, resources: &[super::problems_view::ResourceMarkers], items: &[TableItem], list: Stateful<Div>, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let width = f32::from(self.problems.table_view.bounds.get().size.width);
         if width > 0. && self.problems.table_view.columns.size() != width {
             self.problems.table_view.columns.layout(width);
@@ -121,9 +121,16 @@ impl Workbench {
         let first = ((view.start / ROW_HEIGHT).floor().max(0.) as usize).min(items.len());
         let end = ((view.end / ROW_HEIGHT).ceil().max(0.) as usize).clamp(first, items.len());
         let focused = self.problems_focus.is_focused(window);
+        let by_ptr: std::collections::HashMap<*const Marker, super::problems_view::Row> = resources
+            .iter()
+            .flat_map(|resource| resource.markers.iter().enumerate().map(|(index, marker)| (Arc::as_ptr(marker), super::problems_view::Row::Marker(resource.resource.clone(), index))))
+            .collect();
         let space = |rows: usize| div().h(px(ROW_HEIGHT * rows as f32)).flex_none().into_any_element();
         let mut rows: Vec<AnyElement> = vec![space(first)];
-        rows.extend(items[first..end].iter().enumerate().map(|(index, item)| self.problems_table_row(first + index, item, &columns, focused, cx)));
+        rows.extend(items[first..end].iter().enumerate().map(|(index, item)| {
+            let (selected, is_focus) = by_ptr.get(&Arc::as_ptr(&item.marker)).map_or((false, false), |row| self.problems_row_selection(row));
+            self.problems_table_row(first + index, item, &columns, selected, is_focus, focused, cx)
+        }));
         rows.push(space(items.len() - end));
         let mut sashes = Vec::new();
         let mut x = 0.;
@@ -151,9 +158,9 @@ impl Workbench {
     }
 
     /// A row: severity icon, `source(code)` (else "-"), message, relative file with `[Ln, Col]`, source.
-    fn problems_table_row(&self, index: usize, item: &TableItem, columns: &[f32], focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn problems_table_row(&self, index: usize, item: &TableItem, columns: &[f32], selected: bool, is_focus: bool, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let marker = &item.marker;
-        let (selected, is_focus) = self.problems_row_for_marker(marker).map_or((false, false), |row| self.problems_row_selection(&row));
         let highlight = self.color("list.highlightForeground");
         let (icon, color) = match marker.severity {
             ERROR => ("error", self.color("problemsErrorIcon.foreground")),

@@ -847,7 +847,7 @@ impl Workbench {
             return div().flex_1().min_h_0().flex().flex_col().child(self.scrollable("problems-tree", None, list, cx).flex_1());
         }
         if let Some(items) = table {
-            return div().flex_1().min_h_0().flex().flex_col().child(self.problems_table(&items, list, window, cx));
+            return div().flex_1().min_h_0().flex().flex_col().child(self.problems_table(&resources, &items, list, window, cx));
         }
         let selected = |row: Row| self.problems.selection.contains(&row);
         let is_focus = |row: &Row| self.problems.selected.as_ref() == Some(row);
