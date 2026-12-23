@@ -105,7 +105,7 @@ function createHarness(selection: string) {
 		}
 	};
 
-	const dispatchCopy = (opts: { isTrusted: boolean; onCopy?: (event: any) => void }) => {
+	const dispatchCopy = (opts: { isTrusted: boolean; onCopy?: (event: any) => void; deferFlush?: boolean }) => {
 		const clipboardData = new win.DataTransfer();
 		const event = {
 			type: 'copy',
@@ -127,10 +127,10 @@ function createHarness(selection: string) {
 				if (idx >= 0) list.splice(idx, 1);
 			}
 		}
-		flushTimers();
+		if (!opts.deferFlush) flushTimers();
 	};
 
-	return { win, posted, relayed, dispatchCopy };
+	return { win, posted, relayed, dispatchCopy, flushTimers };
 }
 
 test('canceled trusted copy publishes active clipboardData and ignores unrelated DataTransfer', () => {
@@ -196,4 +196,25 @@ test('untrusted copy with no page handler does not publish the selection', () =>
 	dispatchCopy({ isTrusted: false });
 	expect(relayed).toEqual([]);
 	expect(posted).toEqual([]);
+});
+
+test('two trusted copy events in one frame preserve the first event custom text', () => {
+	const { posted, dispatchCopy, flushTimers } = createHarness('SELECTED');
+	dispatchCopy({
+		isTrusted: true,
+		deferFlush: true,
+		onCopy: (e) => {
+			e.preventDefault();
+			e.clipboardData.setData('text/plain', 'FIRST');
+		},
+	});
+	dispatchCopy({
+		isTrusted: true,
+		deferFlush: true,
+		onCopy: (e) => {
+			e.preventDefault();
+		},
+	});
+	flushTimers();
+	expect(posted).toEqual(['FIRST']);
 });

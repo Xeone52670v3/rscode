@@ -59,15 +59,15 @@ pub(super) const CLIPBOARD_ISOLATED_SCRIPT: &str = r#"(() => {
   };
   const patch = w => {
     if (!w) return;
-    const state = w.__rscodeCbState ??= { copying: false, custom: null };
+    const state = w.__rscodeCbState ??= { current: null };
     const onData = w.__rscodeCbData ??= e => {
-      if (state.copying && typeof e.detail === 'string') {
-        state.custom = e.detail;
+      if (state.current && typeof e.detail === 'string') {
+        state.current.custom = e.detail;
       }
     };
     const onClear = w.__rscodeCbClear ??= () => {
-      if (state.copying) {
-        state.custom = null;
+      if (state.current) {
+        state.current.custom = null;
       }
     };
     const onWrite = w.__rscodeCbWrite ??= e => {
@@ -79,14 +79,12 @@ pub(super) const CLIPBOARD_ISOLATED_SCRIPT: &str = r#"(() => {
     const onCopy = w.__rscodeCbCopy ??= e => {
       if (!e.isTrusted) return;
       const fallback = selectedText(w);
-      state.copying = true;
-      state.custom = null;
+      const entry = { custom: null };
+      state.current = entry;
       w.setTimeout(() => {
-        const custom = state.custom;
-        state.copying = false;
-        state.custom = null;
+        if (state.current === entry) state.current = null;
         if (e.defaultPrevented) {
-          if (custom !== null) send(custom);
+          if (entry.custom !== null) send(entry.custom);
         } else if (fallback.length > 0) {
           send(fallback);
         }
@@ -408,7 +406,7 @@ mod tests {
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("frame.contentDocument"));
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("addEventListener('copy', onCopy, true)"));
         assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("if (e.defaultPrevented)"));
-        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("custom !== null"));
+        assert!(CLIPBOARD_ISOLATED_SCRIPT.contains("entry.custom !== null"));
         assert!(!CLIPBOARD_PAGE_SCRIPT.contains("rscodeClipboard"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("pageState.active = e.clipboardData;"));
         assert!(CLIPBOARD_PAGE_SCRIPT.contains("this === pageState.active && isPlainText(type)"));
