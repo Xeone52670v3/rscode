@@ -19,11 +19,14 @@ use crate::menus::MenuAction;
 
 /// `MarkersViewModel.hoverDelayer`.
 const HOVER_DELAY: Duration = Duration::from_millis(300);
+/// Maximum time a Problems context menu waits for in-flight quick fixes before falling back to Copy actions.
+pub(super) const DEFERRED_MENU_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A Problems context menu deferred until its marker's in-flight quick-fix request completes, so the menu opens once
 /// with the full action list instead of shifting items under an already displayed menu.
 pub(super) struct DeferredProblemsMenu {
     pub(super) token: usize,
+    pub(super) menus_shown: usize,
     pub(super) row: Row,
     pub(super) marker: Arc<Marker>,
     pub(super) copy_markers: Vec<Arc<Marker>>,
@@ -42,6 +45,7 @@ pub(super) struct ProblemsQuickFixes {
     menu: Option<Arc<Marker>>,
     /// A Problems context menu waiting for its marker's quick-fix request to settle before opening.
     pub(super) deferred_menu: Option<DeferredProblemsMenu>,
+    pub(super) deferred_menu_timer: Option<Task<()>>,
     pub(super) deferred_menu_token: usize,
     /// The `problems.quickFix.<index>` commands registered so far.
     commands: usize,
@@ -104,6 +108,7 @@ impl Workbench {
         }
         if fixes.deferred_menu.as_ref().is_some_and(|deferred| resources.contains(&deferred.marker.resource)) {
             fixes.deferred_menu = None;
+            fixes.deferred_menu_timer = None;
         }
         for set in dropped.into_iter().filter_map(|fixes| fixes.set) {
             self.release_code_action_set(set);
@@ -132,6 +137,9 @@ impl Workbench {
                         None => workbench.release_code_action_set(Rc::new(set)),
                     }
                     let deferred = workbench.problems_quick_fixes.deferred_menu.take_if(|deferred| Arc::ptr_eq(&deferred.marker, &marker));
+                    if deferred.is_some() {
+                        workbench.problems_quick_fixes.deferred_menu_timer = None;
+                    }
                     cx.notify();
                     deferred
                 })
@@ -140,7 +148,7 @@ impl Workbench {
             if let Some(deferred) = deferred {
                 let _ = deferred.window.update(cx, |_, window, cx| {
                     let _ = workbench.update(cx, |workbench, cx| {
-                        if workbench.context_menu.is_none() && workbench.problems_quick_fixes.deferred_menu_token == deferred.token {
+                        if workbench.should_open_deferred_problems_menu(&deferred) {
                             workbench.open_problems_context_menu(&deferred.row, Some(&deferred.marker), deferred.copy_markers, None, deferred.position, window, cx);
                         }
                     });
@@ -197,6 +205,11 @@ impl Workbench {
     /// Whether `marker` has an in-flight quick-fix request that has not settled yet.
     pub(super) fn problems_quick_fix_pending(&self, marker: &Arc<Marker>) -> bool {
         self.problems_quick_fixes.markers.iter().any(|fixes| Arc::ptr_eq(&fixes.marker, marker) && fixes.request.is_some() && !fixes.settled)
+    }
+
+    /// Whether a deferred Problems context menu is still valid (no menu is open and no other menu opened since).
+    pub(super) fn should_open_deferred_problems_menu(&self, deferred: &DeferredProblemsMenu) -> bool {
+        self.context_menu.is_none() && self.context_menus_shown == deferred.menus_shown && self.problems_quick_fixes.deferred_menu_token == deferred.token
     }
 
     fn problems_quick_fix_set(&self, marker: &Arc<Marker>) -> Option<Rc<CodeActionSet>> {

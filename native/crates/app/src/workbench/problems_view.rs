@@ -635,18 +635,30 @@ impl Workbench {
             _ => None,
         };
         self.problems_quick_fixes.deferred_menu = None;
+        self.problems_quick_fixes.deferred_menu_timer = None;
         self.problems_quick_fixes.deferred_menu_token += 1;
         if let Some(marker) = marker.clone()
             && self.problems_quick_fix_pending(&marker)
         {
+            let token = self.problems_quick_fixes.deferred_menu_token;
             self.problems_quick_fixes.deferred_menu = Some(super::problems_quick_fix::DeferredProblemsMenu {
-                token: self.problems_quick_fixes.deferred_menu_token,
+                token,
+                menus_shown: self.context_menus_shown,
                 row,
                 marker,
                 copy_markers,
                 position,
                 window: window.window_handle(),
             });
+            self.problems_quick_fixes.deferred_menu_timer = Some(cx.spawn_in(window, async move |workbench, cx| {
+                cx.background_executor().timer(super::problems_quick_fix::DEFERRED_MENU_TIMEOUT).await;
+                let _ = workbench.update_in(cx, |workbench, window, cx| {
+                    let Some(deferred) = workbench.problems_quick_fixes.deferred_menu.take_if(|deferred| deferred.token == token) else { return };
+                    if workbench.should_open_deferred_problems_menu(&deferred) {
+                        workbench.open_problems_context_menu(&deferred.row, Some(&deferred.marker), deferred.copy_markers, None, deferred.position, window, cx);
+                    }
+                });
+            }));
             return;
         }
         self.open_problems_context_menu(&row, marker.as_ref(), copy_markers, related_message, position, window, cx);
@@ -1620,5 +1632,25 @@ mod tests {
         cx.run_until_parked();
         let copied_msg = cx.read_from_clipboard().and_then(|item| item.text()).expect("Copy Message copied the snapshotted marker");
         assert_eq!(copied_msg, "bad 1", "reordering diagnostics while the menu is open must not redirect Copy");
+
+        // Opening and dismissing another context menu invalidates any deferred Problems menu.
+        workbench.update_in(cx, |workbench, window, cx| {
+            let marker = workbench.problems_resources()[0].markers[0].clone();
+            workbench.problems_quick_fixes.deferred_menu_token += 1;
+            let deferred = crate::workbench::problems_quick_fix::DeferredProblemsMenu {
+                token: workbench.problems_quick_fixes.deferred_menu_token,
+                menus_shown: workbench.context_menus_shown,
+                row: Row::Marker(resource.clone(), 0),
+                marker: marker.clone(),
+                copy_markers: vec![marker],
+                position: table_row,
+                window: window.window_handle(),
+            };
+            assert!(workbench.should_open_deferred_problems_menu(&deferred), "valid before any other menu opens");
+            let dummy = vec![crate::menus::MenuAction::Command { id: "noop".into(), title: "Other".into(), enabled: true, checked: false, alt: None }];
+            workbench.show_context_menu_actions(dummy, &Default::default(), gpui::Bounds::new(table_row, Default::default()), Vec::new(), window, cx);
+            workbench.hide_context_menu(window, cx);
+            assert!(!workbench.should_open_deferred_problems_menu(&deferred), "intervening menu open+dismiss must invalidate deferred menu");
+        });
     }
 }
