@@ -1473,13 +1473,20 @@ impl Workbench {
         sender
     }
 
+    pub(super) fn welcome_media_has_keyboard(&self) -> bool {
+        self.welcome.media.as_ref().is_some_and(|media| media.webview.has_keyboard())
+    }
+
     /// The media webview's `onMessage` (the theme picker's `setTheme:` and `command:`) and `onDidClickLink`.
     pub(super) fn handle_welcome_webview_event(&mut self, event: WebviewEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.channel == "did-keydown" {
             if let Some(keystroke) = super::webview_panels::keystroke(&event.data) {
                 let workbench = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
-                    if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).welcome.media.as_ref().is_some_and(|media| media.webview.has_keyboard())) {
+                    if workbench.upgrade().is_some_and(|workbench| {
+                        let wb = workbench.read(cx);
+                        wb.welcome.media.as_ref().map(|media| media.webview.has_keyboard()).unwrap_or_else(|| !wb.any_webview_owns_keyboard())
+                    }) {
                         crate::webview::dispatch_page_keystroke(window, keystroke, cx);
                     }
                 });

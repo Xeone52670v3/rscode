@@ -962,21 +962,31 @@ impl Workbench {
         }
     }
 
-    /// Whether the webview that sent a `did-keydown` event (`id`) still owns the keyboard.
+    /// Whether any mounted native webview in the workbench currently owns the keyboard.
+    pub(super) fn any_webview_owns_keyboard(&self) -> bool {
+        self.webview_panels.panels.iter().any(|panel| panel.webview.as_ref().is_some_and(Webview::has_keyboard))
+            || self.webview_panels.insets.iter().any(|inset| inset.webview.as_ref().is_some_and(Webview::has_keyboard))
+            || self.notebook_views.any_webview_has_keyboard()
+            || self.any_extension_editor_has_keyboard()
+            || self.welcome_media_has_keyboard()
+    }
+
+    /// Whether the webview that sent a `did-keydown` event (`id`) may dispatch it: a mounted native webview must own
+    /// the keyboard at dispatch time, and an unmounted sender (headless tests) is allowed only when no other native
+    /// webview owns the keyboard.
     pub(super) fn webview_owns_keyboard(&self, id: &str) -> bool {
-        if let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == id) {
-            return panel.webview.as_ref().is_some_and(Webview::has_keyboard);
-        }
-        if id.starts_with(super::editor_insets::INSET_ID_PREFIX) {
-            return self.inset_has_keyboard(id);
-        }
-        if let Some(tab) = id.strip_prefix(super::notebook_editor::WEBVIEW_ID_PREFIX).and_then(|tab| tab.parse().ok()) {
-            return self.notebook_views.webview_has_keyboard(tab);
-        }
-        if id.starts_with("extension-editor-") {
-            return self.extension_editor_has_keyboard(id);
-        }
-        false
+        let sender_state = if let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == id) {
+            panel.webview.as_ref().map(Webview::has_keyboard)
+        } else if id.starts_with(super::editor_insets::INSET_ID_PREFIX) {
+            self.inset_keyboard_state(id)
+        } else if let Some(tab) = id.strip_prefix(super::notebook_editor::WEBVIEW_ID_PREFIX).and_then(|tab| tab.parse().ok()) {
+            self.notebook_views.webview_keyboard_state(tab)
+        } else if id.starts_with("extension-editor-") {
+            self.extension_editor_keyboard_state(id)
+        } else {
+            None
+        };
+        sender_state.unwrap_or_else(|| !self.any_webview_owns_keyboard())
     }
 
     /// webview.ts `handleKeyEvent`: defers a host-page `did-keydown` to keybindings only if the sending webview (`id`)

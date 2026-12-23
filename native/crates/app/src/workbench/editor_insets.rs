@@ -188,9 +188,9 @@ impl Workbench {
         elements
     }
 
-    pub(super) fn inset_has_keyboard(&self, id: &str) -> bool {
-        let Some(handle) = id.strip_prefix(INSET_ID_PREFIX).and_then(|handle| handle.parse::<i64>().ok()) else { return false };
-        self.webview_panels.insets.iter().find(|inset| inset.handle == handle).and_then(|inset| inset.webview.as_ref()).is_some_and(Webview::has_keyboard)
+    pub(super) fn inset_keyboard_state(&self, id: &str) -> Option<bool> {
+        let handle = id.strip_prefix(INSET_ID_PREFIX).and_then(|handle| handle.parse::<i64>().ok())?;
+        self.webview_panels.insets.iter().find(|inset| inset.handle == handle)?.webview.as_ref().map(Webview::has_keyboard)
     }
 
     /// webviewElement.ts events of an inset's host page; its messages go to `ExtHostEditorInsets`.

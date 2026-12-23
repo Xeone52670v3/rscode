@@ -234,15 +234,35 @@ impl Workbench {
         }
     }
 
-    pub(super) fn extension_editor_has_keyboard(&self, id: &str) -> bool {
-        self.extension_editors
-            .iter()
-            .any(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id && editor.webview.as_ref().is_some_and(|(_, webview)| webview.has_keyboard()))
+    /// Whether `id` has a live extension-editor webview (`Some(has_keyboard)`), or `None` when none is mounted.
+    pub(super) fn extension_editor_keyboard_state(&self, id: &str) -> Option<bool> {
+        let mut mounted = false;
+        for editor in &self.extension_editors {
+            if format!("extension-editor-{}", editor.id.to_lowercase()) == id
+                && let Some((_, webview)) = &editor.webview
+            {
+                mounted = true;
+                if webview.has_keyboard() {
+                    return Some(true);
+                }
+            }
+        }
+        mounted.then_some(false)
+    }
+
+    pub(super) fn any_extension_editor_has_keyboard(&self) -> bool {
+        self.extension_editors.iter().any(|editor| editor.webview.as_ref().is_some_and(|(_, webview)| webview.has_keyboard()))
     }
 
     /// A webview event of an extension editor.
     pub(super) fn handle_extension_editor_event(&mut self, id: &str, channel: &str, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.extension_editors.iter_mut().find(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id && editor.webview.is_some()) else { return };
+        let index = self
+            .extension_editors
+            .iter()
+            .position(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id && editor.webview.is_some())
+            .or_else(|| self.extension_editors.iter().position(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id));
+        let Some(index) = index else { return };
+        let editor = &mut self.extension_editors[index];
         if channel == "did-click-link" {
             let extension_id = editor.id.clone();
             return self.open_extension_readme_link(&extension_id, data["uri"].as_str().unwrap_or_default(), window, cx);
