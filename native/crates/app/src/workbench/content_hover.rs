@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::Workbench;
 use crate::editor::unicode_highlighter::{CodePointHighlighter, HighlightReason, not_ambiguous_in_locales};
-use crate::editor::{OpenEditor, Position, utf16_column, column_x};
+use crate::editor::{OpenEditor, Position, utf16_column};
 use crate::language_features::Candidate;
 use crate::markers::{ERROR, INFO, Marker, WARNING};
 use crate::workbench::editor_options::MULTI_CURSOR_MODIFIER;
@@ -285,9 +285,10 @@ impl Workbench {
         let show = match settings.enabled.as_str() {
             "on" => true,
             "off" => false,
-            // isTriggerModifierPressed: the modifier `editor.multiCursorModifier` leaves free.
+            // hoverUtils.ts `isTriggerModifierPressed`: the modifier `editor.multiCursorModifier` leaves free, Ctrl or Cmd
+            // on every OS.
             _ => match self.editor_option(editor, &MULTI_CURSOR_MODIFIER) == "alt" {
-                true => mouse.modifiers.platform,
+                true => mouse.modifiers.control || mouse.modifiers.platform,
                 false => mouse.modifiers.alt,
             },
         };
@@ -342,7 +343,8 @@ impl Workbench {
         self.content_hover.reschedule = None;
         self.content_hover.last_move = None;
         let mouse = mouse.map(f32::from);
-        let on_widget = self.content_hover.widget_bounds.get().is_some_and(|bounds| self.content_hover.shown.is_some() && bounds.contains(&mouse));
+        // The measuring canvas fills the padding box; the widget also receives events on its 1px border.
+        let on_widget = self.content_hover.widget_bounds.get().is_some_and(|bounds| self.content_hover.shown.is_some() && bounds.dilate(1.).contains(&mouse));
         if on_widget || self.content_hover.resize.is_some() || self.content_hover_focused(window) {
             return;
         }
@@ -1072,7 +1074,7 @@ pub(super) fn markdown_link_targets(contents: &[Value]) -> Vec<String> {
     let mut targets = Vec::new();
     for content in contents.iter().filter(|content| !crate::markdown::is_empty(content)) {
         let mut blocks = crate::markdown::parse(&crate::markdown::MarkdownString::from_value(content));
-        targets.extend(super::hover::link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.clone()));
+        targets.extend(super::hover::link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.as_deref().map(str::to_owned)));
     }
     targets
 }
@@ -1109,21 +1111,42 @@ fn marker_parts(editor: &OpenEditor, anchor: Anchor) -> Vec<Part> {
 /// contentHoverWidgetWrapper.ts `_findHoverAnchorCandidates` for a mouse target: the char under the mouse, or the
 /// end of the line when the mouse is less than half a char past it (mouseTarget.ts `createMouseTargetFromHitTestPosition`).
 pub(super) fn anchor_at(editor: &OpenEditor, line: usize, visible: f32) -> Option<Anchor> {
+    let empty = |column| Anchor { model_id: editor.model_id, line, start: column, end: column };
+    let cached = editor.cached_text_x(line);
     let document = editor.document();
     let text = document.lines.get(line)?;
-    let tab_size = editor.document().indentation.tab_size;
-    let count = text.chars().count();
-    let width = column_x(text, count, tab_size);
-    let empty = |column| Anchor { model_id: editor.model_id, line, start: column, end: column };
+    let tab_size = document.indentation.tab_size;
+    if cached.is_none() && text.is_ascii() {
+        if text.is_empty() {
+            return (visible < 0.5).then(|| empty(0));
+        }
+        let (mut vis, mut x) = (0, 0.);
+        for (index, byte) in text.bytes().enumerate() {
+            let c = byte as char;
+            x += crate::editor::char_advance(c, vis, tab_size);
+            vis += crate::editor::char_columns(c, vis, tab_size);
+            if visible < x {
+                return Some(Anchor { model_id: editor.model_id, line, start: index, end: index + 1 });
+            }
+        }
+        return (visible - x < 0.5).then(|| empty(text.len()));
+    }
+    drop(document);
+    let layout = editor.model_text_layout(line);
+    let document = editor.document();
+    let chars: Vec<char> = document.lines[line].chars().collect();
+    let count = chars.len();
+    let width = layout.width();
     if visible >= width {
         return (visible - width < 0.5).then(|| empty(count));
     }
-    let mut column_left = 0;
-    for (index, c) in text.chars().enumerate() {
-        column_left += if c == '\t' { tab_size - column_left % tab_size } else { 1 };
-        if visible < column_left as f32 {
-            return Some(Anchor { model_id: editor.model_id, line, start: index, end: index + 1 });
+    let mut offset = 0;
+    while offset < count {
+        let end = offset + crate::editor::graphemes::next_layout_cluster_len(&chars, offset);
+        if visible < layout.text_x_at(end) {
+            return Some(Anchor { model_id: editor.model_id, line, start: offset, end });
         }
+        offset = end;
     }
     Some(empty(count))
 }

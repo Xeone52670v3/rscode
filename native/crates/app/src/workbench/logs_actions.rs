@@ -105,7 +105,7 @@ impl Workbench {
     }
 
     /// The folder of the Window log, environmentService.windowLogsPath.
-    fn window_logs_folder(&self) -> Option<PathBuf> {
+    pub(super) fn window_logs_folder(&self) -> Option<PathBuf> {
         let window = self.output.loggers.iter().find(|logger| logger.id == WINDOW_LOG_ID)?;
         window.file.parent().map(Path::to_path_buf)
     }

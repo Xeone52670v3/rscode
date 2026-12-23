@@ -20,6 +20,8 @@ const MEMENTO_KEY: &str = "memento/workbench.parts.editor";
 const STATE_KEY: &str = "editorpart.state";
 /// editorParts.ts `EDITOR_PARTS_UI_STATE_STORAGE_KEY`.
 const PARTS_STATE_KEY: &str = "editorparts.state";
+/// editorsObserver.ts `EditorsObserver.STORAGE_KEY`.
+const EDITORS_MRU_KEY: &str = "editors.mru";
 const FILE_EDITOR_INPUT: &str = "workbench.editors.files.fileEditorInput";
 /// untitledTextEditorInput.ts `UntitledTextEditorInput.ID`.
 const UNTITLED_EDITOR_INPUT: &str = "workbench.editors.untitledEditorInput";
@@ -31,17 +33,39 @@ impl Workbench {
     pub(in crate::workbench) fn save_editor_part_state(&mut self) {
         let state = self.in_part(MAIN_PART, |workbench| workbench.part_state(MAIN_PART));
         let parts = self.auxiliary_parts_state();
+        let editors_mru = self.in_part(MAIN_PART, |workbench| workbench.serialized_editors_mru(MAIN_PART));
         let mut storage = self.workspace_storage.lock().unwrap();
         let mut memento: Value = storage.get(MEMENTO_KEY).and_then(|stored| serde_json::from_str(stored).ok()).unwrap_or_else(|| json!({}));
-        if memento[STATE_KEY] == state && memento.get(PARTS_STATE_KEY) == parts.as_ref() {
-            return;
+        if memento[STATE_KEY] != state || memento.get(PARTS_STATE_KEY) != parts.as_ref() {
+            memento[STATE_KEY] = state;
+            match parts {
+                Some(parts) => memento[PARTS_STATE_KEY] = parts,
+                None => drop(memento.as_object_mut().and_then(|memento| memento.remove(PARTS_STATE_KEY))),
+            }
+            storage.set(MEMENTO_KEY, memento.to_string());
         }
-        memento[STATE_KEY] = state;
-        match parts {
-            Some(parts) => memento[PARTS_STATE_KEY] = parts,
-            None => drop(memento.as_object_mut().and_then(|memento| memento.remove(PARTS_STATE_KEY))),
+        let stored_mru: Option<Value> = storage.get(EDITORS_MRU_KEY).and_then(|stored| serde_json::from_str(stored).ok());
+        if stored_mru.as_ref() != Some(&editors_mru) {
+            storage.set(EDITORS_MRU_KEY, editors_mru.to_string());
         }
-        storage.set(MEMENTO_KEY, memento.to_string());
+    }
+
+    /// editorsObserver.ts `saveState`: the interleaved cross-group MRU order of serializable editors.
+    fn serialized_editors_mru(&self, part: u32) -> Value {
+        let untitled = self.setting("files.hotExit") != "off";
+        let mut entries: Vec<(u64, u32, usize)> = Vec::new();
+        for group in self.part_groups(part) {
+            let mut serialized_index = 0usize;
+            for editor in self.editors.group_tabs(group).0 {
+                if self.serialized_editor(editor, untitled).is_none() {
+                    continue;
+                }
+                entries.push((editor.last_active, group, serialized_index));
+                serialized_index += 1;
+            }
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        json!({ "entries": entries.into_iter().map(|(_, group, index)| json!({ "groupId": group, "index": index })).collect::<Vec<_>>() })
     }
 
     /// The stored editor windows' state.
@@ -114,8 +138,12 @@ impl Workbench {
         }
     }
 
-    /// The stored grid and its groups' file editors, in place of the one empty group a window starts with.
+    /// The stored grid and its groups' file editors, in place of the one empty group a window starts with. layout.ts
+    /// `shouldRestoreEditors`: never with `workbench.editor.restoreEditors` off (rscode#93).
     pub(in crate::workbench) fn restore_editor_part_state(&mut self) {
+        if self.setting("workbench.editor.restoreEditors") == false {
+            return;
+        }
         let stored = self.workspace_storage.lock().unwrap().get(MEMENTO_KEY).and_then(|stored| serde_json::from_str::<Value>(stored).ok());
         let Some(state) = stored.map(|memento| memento[STATE_KEY].clone()).filter(|state| !state["serializedGrid"].is_null()) else { return };
         if self.editors.has_several_groups() || !self.editors.editors.is_empty() {
@@ -143,19 +171,45 @@ impl Workbench {
             let (width, height) = (grid["width"].as_f64().unwrap_or(0.) as f32, grid["height"].as_f64().unwrap_or(0.) as f32);
             self.in_part(part, |workbench| workbench.editor_groups.grid = Some(EditorGrid::deserialize(root, orientation, width, height)));
         }
+        let mut opened_by_leaf = Vec::with_capacity(leaves.len());
         for (leaf, id) in leaves.iter().zip(&ids) {
             self.activate_group(*id);
-            self.restore_group(leaf);
+            opened_by_leaf.push(self.restore_group(leaf));
         }
+        let editors_mru_entries: Option<Vec<(u64, usize)>> = (part == MAIN_PART)
+            .then(|| {
+                let stored = self.workspace_storage.lock().unwrap().get(EDITORS_MRU_KEY).and_then(|stored| serde_json::from_str::<Value>(stored).ok())?;
+                let entries: Vec<(u64, usize)> = stored["entries"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|entry| Some((entry["groupId"].as_u64()?, entry["index"].as_u64()? as usize)))
+                    .collect();
+                (!entries.is_empty()).then_some(entries)
+            })
+            .flatten();
         let stored_mru: Vec<u32> = state["mostRecentActiveGroups"].as_array().into_iter().flatten().filter_map(|group| group.as_u64()).map(|group| group as u32).collect();
+        // Restore active group order; when `editors.mru` is absent, fall back to editorsObserver.ts `loadState`
+        // by replaying each group's MRU from least recently active group to most recent.
         for stored in stored_mru.iter().rev() {
             if let Some(index) = leaves.iter().position(|leaf| leaf["id"].as_u64() == Some(*stored as u64)) {
                 self.activate_group(ids[index]);
+                if editors_mru_entries.is_none() && stored_mru.len() > 1 {
+                    self.editors.restore_group_recency();
+                }
+            }
+        }
+        if let Some(entries) = editors_mru_entries {
+            for (stored_group, stored_index) in entries.into_iter().rev() {
+                if let Some(leaf_index) = leaves.iter().position(|leaf| leaf["id"].as_u64() == Some(stored_group))
+                    && let Some(live_index) = opened_by_leaf[leaf_index].iter().position(|&opened| opened == stored_index)
+                {
+                    self.editors.mark_editor_recent(ids[leaf_index], live_index);
+                }
             }
         }
     }
 
-    fn restore_group(&mut self, group: &Value) {
+    fn restore_group(&mut self, group: &Value) -> Vec<usize> {
         let mut opened = Vec::new();
         let active = group["mru"][0].as_u64();
         // `deserialize`: the editors up to index `sticky` are sticky.
@@ -204,11 +258,13 @@ impl Workbench {
         for index in mru.into_iter().rev() {
             self.editors.activate(index);
         }
-        // A restored group locks as stored, not by `workbench.editor.autoLockGroups`.
+        // EditorsObserver starts listening for opens after restoration. A restored group locks as stored.
+        self.editors.opened_editor = None;
         self.editors.opened_first_editor = None;
         if group["locked"] == true {
             self.editors.locked.insert(self.editors.id);
         }
+        opened
     }
 }
 

@@ -145,6 +145,36 @@ fn open_plaintext<'a>(cx: &'a mut TestAppContext, test: &str, settings: &str) ->
     (workbench, cx, dir)
 }
 
+/// viewLayout.ts / textEditor.ts: `scrollBeyondLastLine` follows the setting and the language block; the workbench
+/// helper feeds the viewport, overview ruler and minimap.
+#[gpui::test]
+fn scroll_beyond_last_line_takes_the_setting_and_language_block(cx: &mut TestAppContext) {
+    let settings = r#"{ "editor.scrollBeyondLastLine": true, "[plaintext]": { "editor.scrollBeyondLastLine": false } }"#;
+    let (workbench, cx, dir) = open_plaintext(cx, "scroll-beyond", settings);
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.document().language_id, "plaintext");
+        assert!(!workbench.scroll_beyond_last_line(editor, false));
+        assert!(workbench.global_editor_option(&SCROLL_BEYOND_LAST_LINE));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// modelService.ts `getCreationOptions` reads `editor.bracketPairColorization` for the model's language and resource, so
+/// a `[lang]` block turns the colors off for that language only.
+#[gpui::test]
+fn bracket_pair_colorization_takes_the_language_block(cx: &mut TestAppContext) {
+    let settings = r#"{ "editor.bracketPairColorization.independentColorPoolPerBracketType": true, "[plaintext]": { "editor.bracketPairColorization.enabled": false } }"#;
+    let (workbench, cx, dir) = open_plaintext(cx, "bracket-colors", settings);
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        let colorization = crate::syntax::BracketPairColorization { enabled: false, independent_color_pool_per_bracket_type: true };
+        assert_eq!(workbench.bracket_pair_colorization(editor), colorization);
+        assert!(workbench.global_editor_option(&BRACKET_PAIR_COLORIZATION_ENABLED));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// textResourceConfigurationService.ts `getValue(resource, position, section)`: a code editor reads its options with
 /// its language's `[lang]` block; outside one the block does not apply.
 #[gpui::test]
@@ -203,6 +233,29 @@ fn the_mouse_find_scroll_and_minimap_options_take_the_language_block(cx: &mut Te
         ];
         let wrong: Vec<_> = checks.iter().filter(|(_, ok)| !ok).map(|(option, _)| *option).collect();
         assert_eq!(wrong, Vec::<&str>::new());
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #937: viewController.ts `_hasMulticursorModifier`: with `ctrlCmd` a click, in the text or on a line number, adds a
+/// cursor with Cmd on macOS and Ctrl elsewhere, where Super adds none.
+#[gpui::test]
+fn ctrl_cmd_adds_a_cursor_with_the_key_of_the_os(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = open_plaintext(cx, "ctrl-cmd", r#"{ "editor.multiCursorModifier": "ctrlCmd" }"#);
+    let key = crate::keybindings::ctrl_cmd_key();
+    let cursors = |workbench: &Workbench| workbench.editors.active().unwrap().selections.len();
+    workbench.update(cx, |workbench, cx| {
+        workbench.click_text(0, 0., gpui::Modifiers::none(), false, 1, cx);
+        workbench.click_text(1, 0., key, false, 1, cx);
+        assert_eq!(cursors(workbench), 2, "a click in the text");
+        workbench.click_text(0, 0., gpui::Modifiers::none(), false, 1, cx);
+        workbench.gutter_line_select(1, key, false, true, cx);
+        assert_eq!(cursors(workbench), 2, "a click on a line number");
+        if crate::keybindings::OS != crate::keybindings::Os::Macintosh {
+            workbench.click_text(0, 0., gpui::Modifiers::none(), false, 1, cx);
+            workbench.click_text(1, 0., gpui::Modifiers::command(), false, 1, cx);
+            assert_eq!(cursors(workbench), 1, "Super adds no cursor");
+        }
     });
     std::fs::remove_dir_all(dir).unwrap();
 }

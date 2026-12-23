@@ -3,6 +3,8 @@
 //! line end; `rgb()`, `rgba()`, `hsl()`, `hsla()` with comma or CSS Level 4 syntax), and
 //! defaultDocumentColorProvider.ts's presentations of a color.
 
+use std::sync::LazyLock;
+
 use crate::editor::Position;
 
 /// One found color: its range on one line (char columns) and its channels from 0 to 1.
@@ -19,23 +21,29 @@ const RGBA: &str = r"^\(\s*(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])\s*[\
 const HSL: &str = r"^\(\s*((?:360(?:\.0+)?|(?:36[0]|3[0-5][0-9]|[12][0-9][0-9]|[1-9]?[0-9])(?:\.\d+)?))\s*[\s,]\s*(100(?:\.0+)?|\d{1,2}[.]\d*|\d{1,2})%\s*[\s,]\s*(100(?:\.0+)?|\d{1,2}[.]\d*|\d{1,2})%\s*\)$";
 const HSLA: &str = r"^\(\s*((?:360(?:\.0+)?|(?:36[0]|3[0-5][0-9]|[12][0-9][0-9]|[1-9]?[0-9])(?:\.\d+)?))\s*[\s,]\s*(100(?:\.0+)?|\d{1,2}[.]\d*|\d{1,2})%\s*[\s,]\s*(100(?:\.0+)?|\d{1,2}[.]\d*|\d{1,2})%\s*(?:[\s,]|[\s]*\/)\s*(0[.][0-9]+|[.][0-9]+|[01][.]0*|[01])\s*\)$";
 
+/// Each pattern compiled once, not on each detection and for each color found.
+static REGEXES: LazyLock<[onig::Regex; 5]> = LazyLock::new(|| [INITIAL_VALIDATION, RGB, RGBA, HSL, HSLA].map(|pattern| onig::Regex::new(pattern).expect("the upstream regex compiles")));
+
 /// `computeDefaultDocumentColors` over the model's lines joined by `\n` (the regexes run on the whole text).
 pub fn compute_default_document_colors(lines: &[String]) -> Vec<ColorInformation> {
     let text = lines.join("\n");
-    let initial = onig::Regex::new(INITIAL_VALIDATION).expect("the upstream regex compiles");
+    let [initial, rgb_regex, rgba_regex, hsl_regex, hsla_regex] = &*REGEXES;
     let mut result = Vec::new();
+    // The line and the column carry from match to match: counting them from the text's or the line's start for each
+    // match was quadratic.
+    let mut at = LineCursor::default();
     for captures in initial.captures_iter(&text) {
         // `initialMatch.filter(captureGroup => captureGroup !== undefined)`: the match, the scheme, the parameters.
         let groups: Vec<&str> = (0..captures.len()).filter_map(|index| captures.at(index)).collect();
         let (Some(&scheme), Some(&parameters)) = (groups.get(1), groups.get(2)) else { continue };
         let (start_byte, end_byte) = captures.pos(0).expect("group 0 is the match");
-        let start = position_at(&text, start_byte);
+        let start = at.position(&text, start_byte);
         let end = Position::new(start.line, start.column + text[start_byte..end_byte].chars().count());
         let color = match scheme {
-            "rgb" => rgb(parameters, RGB, false),
-            "rgba" => rgb(parameters, RGBA, true),
-            "hsl" => hsl(parameters, HSL, false),
-            "hsla" => hsl(parameters, HSLA, true),
+            "rgb" => rgb(parameters, rgb_regex, false),
+            "rgba" => rgb(parameters, rgba_regex, true),
+            "hsl" => hsl(parameters, hsl_regex, false),
+            "hsla" => hsl(parameters, hsla_regex, true),
             _ => crate::theme::parse_hex(&format!("#{parameters}")).map(|color| [round_byte(color.r) / 255., round_byte(color.g) / 255., round_byte(color.b) / 255., color.a as f64]),
         };
         if let Some(color) = color {
@@ -49,16 +57,32 @@ fn round_byte(channel: f32) -> f64 {
     (channel as f64 * 255.).round()
 }
 
-fn position_at(text: &str, byte: usize) -> Position {
-    let before = &text[..byte];
-    let line = before.matches('\n').count();
-    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
-    Position::new(line, before[line_start..].chars().count())
+/// Where a byte of the joined text is: the bytes before the last one asked for are read once.
+#[derive(Default)]
+struct LineCursor {
+    scanned: usize,
+    line: usize,
+    column: usize,
+}
+
+impl LineCursor {
+    /// The position of `byte`, at or after the last one asked for.
+    fn position(&mut self, text: &str, byte: usize) -> Position {
+        let between = &text[self.scanned..byte];
+        match between.rfind('\n') {
+            Some(index) => {
+                self.line += between.matches('\n').count();
+                self.column = between[index + 1..].chars().count();
+            }
+            None => self.column += between.chars().count(),
+        }
+        self.scanned = byte;
+        Position::new(self.line, self.column)
+    }
 }
 
 /// The numbers among the parameter regex's groups (`_parseCaptureGroups`: the whole match is not a number).
-fn parameter_values(parameters: &str, pattern: &str) -> Option<Vec<f64>> {
-    let regex = onig::Regex::new(pattern).expect("the upstream regex compiles");
+fn parameter_values(parameters: &str, regex: &onig::Regex) -> Option<Vec<f64>> {
     let mut matches = regex.captures_iter(parameters);
     let captures = matches.next()?;
     if matches.next().is_some() {
@@ -67,13 +91,13 @@ fn parameter_values(parameters: &str, pattern: &str) -> Option<Vec<f64>> {
     Some((0..captures.len()).filter_map(|index| captures.at(index)).filter_map(|group| group.trim().parse::<f64>().ok().or_else(|| group.parse::<f64>().ok())).collect())
 }
 
-fn rgb(parameters: &str, pattern: &str, alpha: bool) -> Option<[f64; 4]> {
-    let values = parameter_values(parameters, pattern)?;
+fn rgb(parameters: &str, regex: &onig::Regex, alpha: bool) -> Option<[f64; 4]> {
+    let values = parameter_values(parameters, regex)?;
     Some([values[0] / 255., values[1] / 255., values[2] / 255., if alpha { values[3] } else { 1. }])
 }
 
-fn hsl(parameters: &str, pattern: &str, alpha: bool) -> Option<[f64; 4]> {
-    let values = parameter_values(parameters, pattern)?;
+fn hsl(parameters: &str, regex: &onig::Regex, alpha: bool) -> Option<[f64; 4]> {
+    let values = parameter_values(parameters, regex)?;
     let color = crate::theme::from_hsla(values[0], values[1] / 100., values[2] / 100., if alpha { values[3] } else { 1. });
     Some([round_byte(color.r) / 255., round_byte(color.g) / 255., round_byte(color.b) / 255., color.a as f64])
 }

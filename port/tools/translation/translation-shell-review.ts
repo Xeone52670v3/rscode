@@ -183,7 +183,7 @@ export function shellInvariant(file: string, symbol: string, english: string): s
 		case 'settings_import.rs#sources':
 			return matches(/^(Library\/Application Support|\.config|APPDATA|AppData|Roaming)$/, 'application data location');
 		case 'settings_import.rs#sources_in':
-			return matches(/^(User|Code|Cursor|VSCodium|\.(vscode(-oss)?|cursor)(-shared)?)$/, 'import source product or directory name');
+			return matches(/^(User|Code(?: - Insiders)?|Cursor|VSCodium|\.(vscode(?:-oss|-insiders)?|cursor)(-shared)?)$/, 'import source product or directory name');
 		case 'main.rs#configure_unc_access':
 		case 'user_data_profile.rs#load':
 			return matches(/^User$/, 'user data subdirectory');

@@ -63,7 +63,7 @@ pub struct WorkspaceRecommendations {
 }
 
 pub fn workspace_recommendations(configs: &[ExtensionsConfig]) -> WorkspaceRecommendations {
-    let pattern = regex::Regex::new(r"^([a-z0-9A-Z][a-z0-9-A-Z]*)\.([a-z0-9A-Z][a-z0-9-A-Z]*)$").expect("EXTENSION_IDENTIFIER_PATTERN");
+    let pattern = regex::Regex::new(r"^(?:[a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z0-9][a-zA-Z0-9-]*|(?i:zed)\.[a-zA-Z0-9_-]+)$").expect("EXTENSION_IDENTIFIER_PATTERN with a Zed id's `_`");
     let mut invalid: Vec<&str> = Vec::new();
     for id in configs.iter().flat_map(|config| config.recommendations.iter().flatten()) {
         if !pattern.is_match(id) && !invalid.contains(&id.as_str()) {
@@ -121,6 +121,31 @@ pub fn prompt_message(extensions: &[(String, String)]) -> String {
         }
     };
     crate::nls::localize_args("vs/workbench/contrib/extensions/browser/extensionRecommendationNotificationService#recommended", "Do you want to install the recommended {0} for {1}?", &[&what, &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionRecommendationNotificationService#this repository"), "this repository")])
+}
+
+/// RSCode product tips are scoped to a reviewed endpoint. A user store with the same id
+/// or a different protocol must never inherit them, even when it shadows a store name.
+pub fn product_recommendations(distribution: &Value, sources: &Value, stores: &exthost::stores::Stores) -> Vec<(String, String)> {
+    let mut tips = Vec::new();
+    for source in sources.as_array().into_iter().flatten() {
+        let Some(key) = source["id"].as_str() else { continue };
+        let Some(store) = stores.find(key) else { continue };
+        if !store.enabled || store.id != key || store.origin != exthost::stores::Origin::Product || source["url"] != store.url || source["type"] != store.kind.as_str() || source["publicKey"].as_str() != store.public_key.as_deref() {
+            continue;
+        }
+        for (id, rule) in distribution[key].as_object().into_iter().flatten() {
+            if rule["mode"] == "recommended" {
+                tips.push((key.to_owned(), id.clone()));
+            }
+        }
+    }
+    tips
+}
+
+/// Record the offer once per profile so closing the toast also dismisses it across restarts.
+pub fn pending_product_tip(profile: &storage::Storage, source: &str, id: &str) -> Option<String> {
+    let key = format!("extensionsAssistant/productRecommendations/{source}/{id}");
+    (profile.get(&key).is_none() && !parse_ignored(profile.get(IGNORED_RECOMMENDATIONS_KEY)).iter().any(|ignored| ignored.eq_ignore_ascii_case(id))).then_some(key)
 }
 
 #[cfg(test)]

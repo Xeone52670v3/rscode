@@ -1384,3 +1384,63 @@ fn scm_repositories_pane_virtualizes_offscreen_rows(cx: &mut TestAppContext) {
     assert_eq!(last.bottom(), list.bottom(), "virtualized spacers preserve exact scroll height");
     assert!(cx.debug_bounds("scm-repositories-row-0").is_none(), "offscreen top repository row is virtualized after scrolling");
 }
+
+/// scmViewPane.ts `shouldAlignSCMTreeIconsAndTwisties` and abstractTree.ts `indentSize`:
+/// in tree mode with folder icons, file rows keep their 16px twistie space so sibling folder and file icons align
+/// and child file icons indent by `workbench.tree.indent` past their parent's icon instead of colliding with indent
+/// guides; with a theme without folder icons (Seti), file icons align with folder twisties.
+#[gpui::test]
+fn scm_tree_indentation_aligns_folder_and_file_icons_and_respects_tree_indent(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-tree-indentation", cx);
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let modern = exthost::scan::scan_extension(&app_root.join("extensions/theme-modern-icons"), true).unwrap();
+    let seti = exthost::scan::scan_extension(&app_root.join("extensions/theme-seti"), true).unwrap();
+    let modern_icons = crate::file_icons::FileIconTheme::load(&[modern], "vscode-modern-icons").unwrap();
+    let seti_icons = crate::file_icons::FileIconTheme::load(&[seti], "vs-seti").unwrap();
+
+    let resources = vec![
+        json!([1, { "scheme": "file", "path": "/w/repo/src/nested/child.ts" }, [null, null], "Modified", false, false, "", null, null, null]),
+        json!([2, { "scheme": "file", "path": "/w/repo/src/sibling.ts" }, [null, null], "Modified", false, false, "", null, null, null]),
+    ];
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.file_icons = Some(modern_icons);
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/repo"), window, cx));
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(1, "/w/other"), window, cx));
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(0), json!([[1, "workingTree", "Changes", {}, false]]), json!([[1, [[0, 0, resources]]]])], window, cx));
+        drop(workbench.execute_command("workbench.scm.action.setTreeViewMode", Vec::new(), window, cx));
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+    });
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    };
+    draw(cx);
+
+    let nested_folder_icon = cx.debug_bounds("scm-folder-0-1-src/nested-icon").expect("folder icon drawn");
+    let sibling_file_icon = cx.debug_bounds("scm-resource-icon-0-1-2").expect("sibling file icon drawn");
+    let child_file_icon = cx.debug_bounds("scm-resource-icon-0-1-1").expect("child file icon drawn");
+    assert_eq!(sibling_file_icon.origin.x, nested_folder_icon.origin.x, "sibling file and folder icons align when theme has folder icons");
+    assert_eq!(child_file_icon.origin.x - nested_folder_icon.origin.x, gpui::px(8.), "child file icon indents one tree level past its parent folder icon");
+
+    // Changing `workbench.tree.indent` moves both folder and child file icons by the new step.
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("workbench.tree.indent", Some(&json!(16))).unwrap();
+        cx.notify();
+    });
+    draw(cx);
+    let nested_16 = cx.debug_bounds("scm-folder-0-1-src/nested-icon").unwrap();
+    let child_16 = cx.debug_bounds("scm-resource-icon-0-1-1").unwrap();
+    assert_eq!(child_16.origin.x - nested_16.origin.x, gpui::px(16.), "tree indentation follows workbench.tree.indent");
+
+    // A theme without folder icons (Seti) aligns file icons with folder twisties (`align-icons-and-twisties`).
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("workbench.tree.indent", Some(&json!(8))).unwrap();
+        workbench.file_icons = Some(seti_icons);
+        cx.notify();
+    });
+    draw(cx);
+    let seti_sibling_icon = cx.debug_bounds("scm-resource-icon-0-1-2").unwrap();
+    let seti_child_icon = cx.debug_bounds("scm-resource-icon-0-1-1").unwrap();
+    assert_eq!(seti_child_icon.origin.x - seti_sibling_icon.origin.x, gpui::px(8.));
+    assert!(seti_sibling_icon.origin.x < sibling_file_icon.origin.x, "Seti aligns file icon into the twistie column");
+}

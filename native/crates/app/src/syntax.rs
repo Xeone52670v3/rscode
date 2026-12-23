@@ -16,6 +16,7 @@ use crate::languages::{Languages, TreeSitterGrammar};
 use crate::theme::{Theme, ThemeKind};
 
 mod invalid_lines;
+pub mod outline;
 pub mod tree_sitter;
 use invalid_lines::InvalidLines;
 use tree_sitter::{TreeSitterBackend, TreeSitterJob, TreeSitterResult};
@@ -159,12 +160,32 @@ impl Tokenization {
     }
 
     /// The tokens of `lines` from a tree-sitter grammar, parsed by the background.
-    pub fn tree_sitter(grammar: &'static TreeSitterGrammar, lines: &[String]) -> Self {
+    pub fn tree_sitter(grammar: Arc<TreeSitterGrammar>, lines: &[String]) -> Self {
         Tokenization { backend: Backend::TreeSitter(RefCell::new(TreeSitterBackend::new(grammar, lines))), ..Default::default() }
     }
 
     fn has_grammar(&self) -> bool {
         !matches!(self.backend, Backend::None)
+    }
+
+    pub fn outline_grammar(&self) -> Option<Arc<TreeSitterGrammar>> {
+        let Backend::TreeSitter(backend) = &self.backend else { return None };
+        let backend = backend.borrow();
+        backend.grammar.zed.as_ref()?.outline.as_ref()?;
+        Some(backend.grammar.clone())
+    }
+
+    pub fn tree_text(&self) -> Option<tree_sitter::TreeText> {
+        let Backend::TreeSitter(backend) = &self.backend else { return None };
+        Some(backend.borrow_mut().tree_text())
+    }
+
+    pub fn uses_tree_sitter(&self, grammar: Option<&Arc<TreeSitterGrammar>>) -> bool {
+        match (&self.backend, grammar) {
+            (Backend::TreeSitter(backend), Some(grammar)) => Arc::ptr_eq(&backend.borrow().grammar, grammar),
+            (Backend::TreeSitter(_), None) => false,
+            (_, grammar) => grammar.is_none(),
+        }
     }
 
     pub fn is_tree_sitter(&self) -> bool {
@@ -230,28 +251,45 @@ impl Tokenization {
         *self.brackets.borrow_mut() = None;
     }
 
-    /// The token styles of line `index` over its tab-expanded text, brackets in their pair colors
-    /// (`editor.bracketPairColorization.enabled` defaults on); none without a grammar.
-    pub fn highlights(&self, theme: &Theme, languages: &Languages, lines: &[String], index: usize, tab_size: usize) -> Vec<(Range<usize>, HighlightStyle)> {
+    /// The token styles of line `index` over its tab-expanded text, brackets in their pair colors while
+    /// `colorization` is on; none without a grammar.
+    pub fn highlights(&self, theme: &Theme, languages: &Languages, lines: &[String], index: usize, tab_size: usize, colorization: BracketPairColorization) -> Vec<(Range<usize>, HighlightStyle)> {
         if !self.has_grammar() {
             return Vec::new();
         }
-        let brackets = self.brackets(theme, languages, lines);
+        // colorizedBracketPairsDecorationProvider.ts: with colorization off there are no bracket decorations.
+        if !colorization.enabled {
+            self.tokenize_for_view(lines, index);
+            return token_highlights(&theme.tokens, &lines[index], &self.lines.borrow().tokens[index], tab_size);
+        }
+        let brackets = self.colored_brackets(theme, languages, lines, index, colorization);
         self.tokenize_for_view(lines, index);
         let tokenized = self.lines.borrow();
         let highlights = token_highlights(&theme.tokens, &lines[index], &tokenized.tokens[index], tab_size);
         let expanded_offset = expanded_offsets(&lines[index], tab_size);
+        let colored: Vec<_> = brackets.into_iter().map(|(range, color)| (expanded_offset[range.start]..expanded_offset[range.end], color)).collect();
+        overlay_colors(highlights, &colored)
+    }
+
+    /// The brackets of line `index` that take a pair color, each with its color: none with colorization off.
+    /// `getInlineClassName` takes the nesting level, or the level among the same brackets with one color pool each. A
+    /// bracket whose color is undefined leaves the CSS rule invalid: it keeps its token color and is no span of its own.
+    fn colored_brackets(&self, theme: &Theme, languages: &Languages, lines: &[String], index: usize, colorization: BracketPairColorization) -> Vec<(Range<usize>, Hsla)> {
+        if !colorization.enabled {
+            return Vec::new();
+        }
+        let brackets = self.brackets(theme, languages, lines);
         let colors = bracket_colors(theme);
         let unexpected = theme.color("editorBracketHighlight.unexpectedBracket.foreground").map(Hsla::from);
-        let mut colored = Vec::new();
-        for bracket in brackets.line(index) {
-            // An undefined color leaves the CSS rule invalid, so the token color stays.
-            let color = if bracket.invalid { unexpected } else { colors.get((bracket.level % 30) as usize % colors.len().max(1)).copied() };
-            if let Some(color) = color {
-                colored.push((expanded_offset[bracket.range.start]..expanded_offset[bracket.range.end], color));
-            }
-        }
-        overlay_colors(highlights, &colored)
+        brackets
+            .line(index)
+            .into_iter()
+            .filter_map(|bracket| {
+                let level = if colorization.independent_color_pool_per_bracket_type { bracket.level_of_type } else { bracket.level };
+                let color = if bracket.invalid { unexpected } else { colors.get((level % 30) as usize % colors.len().max(1)).copied() };
+                Some((bracket.range, color?))
+            })
+            .collect()
     }
 
     /// The token styles of line `index` without bracket pair colors, as `tokenizeToString` renders code blocks.
@@ -294,12 +332,13 @@ impl Tokenization {
 
     /// The byte offsets where `renderViewLine` starts a span on line `index`: a token whose style differs from the
     /// one before it (tokens of equal metadata are one), and each colorized bracket's start and end.
-    pub fn span_starts(&self, theme: &Theme, languages: &Languages, lines: &[String], index: usize) -> Vec<usize> {
+    pub fn span_starts(&self, theme: &Theme, languages: &Languages, lines: &[String], index: usize, colorization: BracketPairColorization) -> Vec<usize> {
         let mut starts = vec![0];
         if !self.has_grammar() {
             return starts;
         }
-        let brackets = self.brackets(theme, languages, lines);
+        // A bracket is a span of its own only while it takes its pair color.
+        let brackets = self.colored_brackets(theme, languages, lines, index, colorization);
         self.tokenize_for_view(lines, index);
         let tokenized = self.lines.borrow();
         let mut previous = None;
@@ -312,8 +351,8 @@ impl Tokenization {
             previous = Some(style);
             start = token.end;
         }
-        for bracket in brackets.line(index) {
-            starts.extend([bracket.range.start, bracket.range.end]);
+        for (range, _) in brackets {
+            starts.extend([range.start, range.end]);
         }
         starts.retain(|&start| start < lines[index].len() || start == 0);
         starts.sort_unstable();
@@ -841,6 +880,21 @@ fn guess_start_state(grammar: &Grammar, store: &TokenStore, lines: &[String], li
     state
 }
 
+/// `editor.bracketPairColorization` (`bracketPairColorizationOptions` of the text model): whether brackets take
+/// their pair colors, and whether each kind of bracket counts its own levels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BracketPairColorization {
+    pub enabled: bool,
+    pub independent_color_pool_per_bracket_type: bool,
+}
+
+impl Default for BracketPairColorization {
+    /// textModelDefaults.ts `bracketPairColorizationOptions`.
+    fn default() -> Self {
+        BracketPairColorization { enabled: true, independent_color_pool_per_bracket_type: false }
+    }
+}
+
 /// The non-transparent `editorBracketHighlight.foreground1..6`, the colors levels cycle through.
 fn bracket_colors(theme: &Theme) -> Vec<Hsla> {
     (1..=6).filter_map(|n| theme.color(&format!("editorBracketHighlight.foreground{n}"))).filter(|color| color.a > 0.).map(Into::into).collect()
@@ -1059,7 +1113,7 @@ mod tests {
         tokens.tokenize_viewport(&lines, 20_002, 20_060);
         assert_eq!(tokens.lines.borrow().invalid.min(), Some(0), "the lines above the view are left to the background");
         assert_eq!(scopes(&tokens, 20_002), scopes(&accurate, 20_002), "the guessed state is the class's method body");
-        assert!(tokens.highlights(&load_theme(&extensions, "Dark Modern").unwrap(), &languages, &lines, 100, 4).is_empty(), "the view reads the tokens as they are");
+        assert!(tokens.highlights(&load_theme(&extensions, "Dark Modern").unwrap(), &languages, &lines, 100, 4, BracketPairColorization::default()).is_empty(), "the view reads the tokens as they are");
         while tokens.tokenize_in_background(&lines, std::time::Duration::from_secs(1)) {}
         assert_eq!(tokens.lines.borrow().invalid.min(), None);
         assert_eq!(scopes(&tokens, 20_060), scopes(&accurate, 20_060));
@@ -1090,11 +1144,47 @@ mod tests {
         let theme = load_theme(&extensions, "Dark Modern").unwrap();
         let lines: Vec<String> = (0..BRACKET_TOKENIZE_LINES + 10).map(|_| "f(1);".to_owned()).collect();
         let mut tokens = Tokenization::new(languages.grammars.grammar("typescript"));
-        let colored = tokens.highlights(&theme, &languages, &lines, 0, 4);
+        let colored = tokens.highlights(&theme, &languages, &lines, 0, 4, BracketPairColorization::default());
         let last = lines.len() - 1;
-        tokens.highlights(&theme, &languages, &lines, last, 4);
+        tokens.highlights(&theme, &languages, &lines, last, 4, BracketPairColorization::default());
         assert!(!tokens.tokenize_in_background(&lines, Duration::from_secs(1)), "the view tokenized every line");
-        assert_eq!(tokens.highlights(&theme, &languages, &lines, last, 4), colored);
+        assert_eq!(tokens.highlights(&theme, &languages, &lines, last, 4, BracketPairColorization::default()), colored);
+    }
+
+    /// colorizedBracketPairsDecorationProvider.ts: with `editor.bracketPairColorization.enabled` off the brackets keep
+    /// their token colors; with `independentColorPoolPerBracketType` each kind of bracket counts its own levels.
+    #[test]
+    fn bracket_colors_follow_the_colorization_options() {
+        let extensions = exthost::scan::scan_builtin_extensions(&Path::new(env!("VSCODE_SRC")).join("extensions")).unwrap();
+        let languages = Languages::new(&extensions);
+        let theme = load_theme(&extensions, "Dark Modern").unwrap();
+        let lines = vec!["f([(1)]);".to_owned()];
+        let tokens = Tokenization::new(languages.grammars.grammar("typescript"));
+        // The color of the brackets at bytes 1, 2 and 3: `(`, `[`, `(`.
+        let colors_of = |colorization| {
+            let highlights = tokens.highlights(&theme, &languages, &lines, 0, 4, colorization);
+            [1, 2, 3].map(|byte| highlights.iter().find(|(range, _)| range.contains(&byte)).and_then(|(_, style)| style.color))
+        };
+        let pool = bracket_colors(&theme);
+        let shared = BracketPairColorization::default();
+        assert_eq!(colors_of(shared), [Some(pool[0]), Some(pool[1]), Some(pool[2])], "one pool: the nesting level");
+        let independent = BracketPairColorization { independent_color_pool_per_bracket_type: true, ..shared };
+        assert_eq!(colors_of(independent), [Some(pool[0]), Some(pool[0]), Some(pool[1])], "the level among the same brackets");
+        let off = BracketPairColorization { enabled: false, ..shared };
+        assert_eq!(tokens.highlights(&theme, &languages, &lines, 0, 4, off), tokens.token_styles(&theme, &lines, 0, 4), "the token colors alone");
+        assert!(!colors_of(off).contains(&Some(pool[0])));
+        // Sticky scroll's spans: the brackets are spans of their own only while colored, and off they are not computed.
+        let fresh = Tokenization::new(languages.grammars.grammar("typescript"));
+        let off_starts = fresh.span_starts(&theme, &languages, &lines, 0, off);
+        assert!(fresh.brackets.borrow().is_none(), "no bracket pairs computed with colorization off");
+        let on_starts = fresh.span_starts(&theme, &languages, &lines, 0, shared);
+        assert!(on_starts.contains(&2) && on_starts.contains(&3), "{on_starts:?}");
+        assert!(off_starts.iter().all(|start| on_starts.contains(start)), "{off_starts:?} {on_starts:?}");
+        // A theme whose bracket colors are all transparent colors no bracket: none is a span of its own either.
+        let mut uncolored = theme.clone();
+        let transparent: serde_json::Map<String, serde_json::Value> = (1..=6).map(|n| (format!("editorBracketHighlight.foreground{n}"), serde_json::json!("#00000000"))).collect();
+        uncolored.set_customizations(&serde_json::Value::Object(transparent), &serde_json::Value::Null);
+        assert_eq!(fresh.span_starts(&uncolored, &languages, &lines, 0, shared), off_starts);
     }
 
     #[test]
@@ -1193,7 +1283,7 @@ mod tests {
             let lines = &document.lines;
             document.tokens.tokenize_viewport(lines, line.saturating_sub(30), line + 29);
             for index in line.saturating_sub(30)..(line + 30).min(lines.len()) {
-                document.tokens.highlights(&theme, &languages, lines, index, 4);
+                document.tokens.highlights(&theme, &languages, lines, index, 4, BracketPairColorization::default());
             }
             document.tokens.bracket_match(&theme, &languages, lines, (line, column));
         };
@@ -1351,7 +1441,7 @@ mod tests {
             let lines = &document.lines;
             document.tokens.tokenize_viewport(lines, line.saturating_sub(30), line + 29);
             for index in line.saturating_sub(30)..(line + 30).min(lines.len()) {
-                document.tokens.highlights(&theme, &languages, lines, index, 4);
+                document.tokens.highlights(&theme, &languages, lines, index, 4, BracketPairColorization::default());
             }
             document.tokens.bracket_match(&theme, &languages, lines, (line, column));
         };
@@ -1479,7 +1569,7 @@ mod tests {
         let mut group = crate::editor::EditorGroup::default();
         group.open(document, false);
         let editor = group.active_mut().unwrap();
-        let highlights = |editor: &crate::editor::OpenEditor, index| editor.document().tokens.highlights(&theme, &languages, &editor.document().lines, index, 4);
+        let highlights = |editor: &crate::editor::OpenEditor, index| editor.document().tokens.highlights(&theme, &languages, &editor.document().lines, index, 4, BracketPairColorization::default());
         let before = (highlights(editor, 0), highlights(editor, 1));
         assert!(editor.document().tokens.bracket_match(&theme, &languages, &editor.document().lines, (0, 8)).is_some());
 
@@ -1488,7 +1578,7 @@ mod tests {
         let fresh = Tokenization::new(languages.grammars.grammar("typescript"));
         let lines = editor.document().lines.clone();
         for index in 0..2 {
-            assert_eq!(highlights(editor, index), fresh.highlights(&theme, &languages, &lines, index, 4), "line {index}");
+            assert_eq!(highlights(editor, index), fresh.highlights(&theme, &languages, &lines, index, 4, BracketPairColorization::default()), "line {index}");
         }
         assert_ne!((highlights(editor, 0), highlights(editor, 1)), before);
         assert!(editor.document().tokens.bracket_match(&theme, &languages, &lines, (0, 11)).is_none());

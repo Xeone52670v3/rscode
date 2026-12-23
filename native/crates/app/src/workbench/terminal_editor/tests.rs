@@ -189,6 +189,11 @@ fn the_initial_hint_stays_when_the_terminal_loses_focus(cx: &mut TestAppContext)
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    // The measures below are the 12px terminal font of macOS; elsewhere the default is 14px.
+    workbench.update(cx, |workbench, _| {
+        workbench.pin_editor_font();
+        workbench.update_setting("terminal.integrated.fontSize", serde_json::json!(12));
+    });
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.auxiliary_windows.main_window = Some(window.window_handle());
         workbench.execute_command("workbench.action.createTerminalEditorSameGroup", Vec::new(), window, cx);
@@ -1023,6 +1028,56 @@ fn a_contributed_profile_is_picked_and_created_by_its_provider(cx: &mut TestAppC
     });
 }
 
+/// terminalService.ts `createContributedTerminalProfile` ends with terminalGroupService.ts `setActiveInstanceByIndex`,
+/// which selects the last panel pane only: a terminal the provider opened in the editor area keeps the keyboard.
+#[gpui::test]
+fn a_contributed_editor_keeps_the_keys(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("rscode-contributed-terminal-editor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    let user_settings = serde_json::json!({ "terminal.integrated.defaultLocation": "editor", (crate::terminal::profiles::setting("defaultProfile")): "Ext Shell" });
+    std::fs::write(dir.join("User/settings.json"), user_settings.to_string()).unwrap();
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (sender, messages) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(sender), cx));
+    let create_terminal = |workbench: &mut Workbench, ext_host_id: &str, location: u32, window: &mut gpui::Window, cx: &mut gpui::Context<Workbench>| {
+        let config = serde_json::json!({ "name": "Ext Shell", "isExtensionCustomPtyTerminal": true, "location": location });
+        let request = exthost::session::ForwardedRequest { req: 2, proxy: "MainThreadTerminalService", method: "$createTerminal".into(), args: vec![serde_json::json!(ext_host_id), config] };
+        drop(workbench.handle_terminal_request(request, window, cx));
+    };
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.auxiliary_windows.main_window = Some(window.window_handle());
+        let description = serde_json::json!({ "contributes": { "terminal": { "profiles": [{ "id": "ext.shell", "title": "Ext Shell" }] } } });
+        workbench.extensions.push(exthost::scan::ScannedExtension { id: "Pub.ext".into(), location: app_root.clone(), description: description.into() });
+        let register = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTerminalService", method: "$registerProfileProvider".into(), args: vec![serde_json::json!("ext.shell"), serde_json::json!("Pub.ext")] };
+        drop(workbench.handle_terminal_request(register, window, cx));
+        create_terminal(workbench, "ext-panel", 1, window, cx);
+        assert_eq!(workbench.terminal_view.group_instances().concat().len(), 1, "a terminal in the panel");
+        workbench.execute_command("workbench.action.terminal.new", Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    let activation = messages.try_iter().find(|message| message.method == "$activateByEvent" && message.args[0] == "onTerminalProfile:ext.shell").expect("the extension activates");
+    let _ = activation.reply.expect("a call").send(Ok(serde_json::Value::Null));
+    cx.run_until_parked();
+    let create = messages.try_iter().find(|message| message.method == "$createContributedProfileTerminal").expect("the provider is asked");
+    assert_eq!(create.args[1]["location"], 2);
+
+    // The provider's terminal opens before its call answers.
+    let editor = workbench.update_in(cx, |workbench, window, cx| {
+        create_terminal(workbench, "ext-editor", 2, window, cx);
+        workbench.active_terminal_editor().expect("the terminal opens in the editor area")
+    });
+    let _ = create.reply.expect("a call").send(Ok(serde_json::Value::Null));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, _| {
+        assert_eq!(workbench.terminal_view.active_instance_id(), Some(editor), "keys go to the new terminal");
+        assert!(workbench.terminal_view.focus.is_focused(window), "the new terminal holds the focus");
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A workbench with no terminal, for the requests an extension's `Terminal.show` and commands send.
 fn extension_host_workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut gpui::VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -1386,4 +1441,121 @@ fn the_new_terminal_chevron_opens_the_profiles_dropdown(cx: &mut TestAppContext)
         });
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// terminalConfiguration.ts `defaultTerminalFontSize`: Reset Font Zoom goes back to the platform's default size.
+#[gpui::test]
+fn the_terminal_font_zoom_reset_goes_to_the_platform_default_size(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    workbench.update(cx, |workbench, _| {
+        // `pin_editor_font` gives the test settings a folder of its own to write to.
+        workbench.pin_editor_font();
+        workbench.update_setting("terminal.integrated.fontSize", serde_json::json!(20));
+    });
+    drop(workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.fontZoomReset", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    let expected = if cfg!(target_os = "macos") { 12. } else { 14. };
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.setting("terminal.integrated.fontSize").as_f64()), Some(expected));
+}
+
+/// A workbench in an empty window and `$setEnvironmentVariableCollection` of `A=value` from one extension.
+fn collections_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut gpui::VisualTestContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx))
+}
+
+fn set_collection(workbench: &gpui::Entity<Workbench>, value: &str, cx: &mut gpui::VisualTestContext) {
+    workbench.update_in(cx, |workbench, window, cx| {
+        let collection = serde_json::json!([["A", { "value": value, "type": 1, "variable": "A" }]]);
+        let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTerminalService", method: "$setEnvironmentVariableCollection".into(), args: vec![serde_json::json!("pub.ext"), serde_json::json!(true), collection, serde_json::Value::Null] };
+        drop(workbench.handle_terminal_request(request, window, cx));
+    });
+    cx.run_until_parked();
+}
+
+/// environmentVariableService.ts `@throttle(1000) _persistCollectionsEventually`: the first change is written at once,
+/// the changes within the next second once at its end, and a change still waiting at quit is written then.
+#[gpui::test]
+fn environment_collections_are_written_at_most_once_a_second(app_cx: &mut TestAppContext) {
+    let (workbench, cx) = collections_window(app_cx);
+    let storage = workbench.read_with(cx, |workbench, _| workbench.workspace_storage.clone());
+    // The collections written since the last call, `None` when none was: each call clears the key, so a second write
+    // of the same value is seen too (`Storage::set` skips a value already stored).
+    let written = || {
+        let mut storage = storage.lock().unwrap();
+        let value = storage.get(crate::terminal::environment_collection::STORAGE_KEY).map(str::to_owned);
+        storage.delete(crate::terminal::environment_collection::STORAGE_KEY);
+        value
+    };
+    let has = |written: Option<String>, change: &str| written.is_some_and(|written| written.contains(change));
+    set_collection(&workbench, "first", cx);
+    assert!(has(written(), "first"), "the first change is written at once");
+    cx.executor().advance_clock(std::time::Duration::from_millis(500));
+    set_collection(&workbench, "second", cx);
+    set_collection(&workbench, "third", cx);
+    assert_eq!(written(), None, "the next changes wait for the second to end");
+    cx.executor().advance_clock(std::time::Duration::from_millis(499));
+    cx.run_until_parked();
+    assert_eq!(written(), None);
+    cx.executor().advance_clock(std::time::Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(has(written(), "third"), "one write at the end of the second, of the last change");
+    cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(written(), None, "the end of the second writes once");
+    workbench.update(cx, |workbench, _| workbench.flush_environment_collections());
+    assert_eq!(written(), None, "with no change waiting, a flush writes nothing");
+    set_collection(&workbench, "fourth", cx);
+    assert!(has(written(), "fourth"), "a second after the last write, a change is written at once");
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    set_collection(&workbench, "fifth", cx);
+    assert_eq!(written(), None, "within a second of the last write");
+    // Quit through the owning context. Its cleanup drops the visual context returned by collections_window.
+    app_cx.quit();
+    assert!(has(written(), "fifth"), "the waiting change is written at quit");
+}
+
+/// A window closed with a change still waiting for its write: the change is written as the workbench is released.
+#[gpui::test]
+fn a_waiting_environment_collection_is_written_when_the_window_closes(cx: &mut TestAppContext) {
+    let (workbench, cx) = collections_window(cx);
+    let storage = workbench.read_with(cx, |workbench, _| workbench.workspace_storage.clone());
+    let stored = || storage.lock().unwrap().get(crate::terminal::environment_collection::STORAGE_KEY).map(str::to_owned).unwrap_or_default();
+    set_collection(&workbench, "first", cx);
+    set_collection(&workbench, "second", cx);
+    assert!(stored().contains("first"), "the second change waits");
+    let released = workbench.downgrade();
+    drop(workbench);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(released.upgrade().is_none(), "the workbench is released");
+    assert!(stored().contains("second"), "the waiting change is written as the workbench is released");
+}
+
+/// A slow write holds the storage, not the handover: the main thread hands over the next value at once, and the write
+/// stores the newest value handed over when it gets the storage.
+#[test]
+fn a_slow_environment_collection_write_does_not_hold_the_handover() {
+    use std::sync::{Arc, Mutex};
+    let storage = Arc::new(Mutex::new(storage::Storage::in_memory()));
+    let to_write = Arc::new(Mutex::new(Some("first".to_owned())));
+    // The storage busy, as with a slow commit, while a background write starts.
+    let busy = storage.lock().unwrap();
+    let write = std::thread::spawn({
+        let (storage, to_write) = (storage.clone(), to_write.clone());
+        move || crate::workbench::terminal_host::store_handed_collections(&storage, &to_write)
+    });
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let handed = to_write.try_lock().expect("the handover is free while a write waits for the storage");
+        assert_eq!(handed.as_deref(), Some("first"), "the write takes its value once it has the storage");
+    }
+    *to_write.lock().unwrap() = Some("second".to_owned());
+    drop(busy);
+    write.join().unwrap();
+    assert_eq!(storage.lock().unwrap().get(crate::terminal::environment_collection::STORAGE_KEY), Some("second"), "the newest value handed over is stored");
+    assert_eq!(*to_write.lock().unwrap(), None);
 }

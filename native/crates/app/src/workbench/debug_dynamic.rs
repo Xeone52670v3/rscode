@@ -221,7 +221,7 @@ impl Workbench {
     /// name and dropped from the recent list.
     fn write_dynamic_configuration(&mut self, launch: Launch, debug_type: &str, config: Value, window: &mut Window, cx: &mut Context<Self>) {
         let outcome = match &launch {
-            Launch::Folder(folder) => self.open_folder_launch_json(folder, window, cx),
+            Launch::Folder(folder) => self.open_folder_launch_json(folder, false, window, cx),
             Launch::Workspace(file) => {
                 self.open_file(file.clone(), true, window, cx);
                 crate::commands::Outcome::done()

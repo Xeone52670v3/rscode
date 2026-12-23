@@ -159,6 +159,14 @@ impl Workbench {
             }
             Outcome::done()
         });
+        // searchActionsNav.ts `OpenMatchToSide` (Ctrl+Enter): the focused file or match opens pinned in the group to
+        // the side (`open(element, false, true, true)`), a new one when there is none.
+        self.commands.register("search.action.openResultToSide", |workbench, _, window, cx| {
+            let Some(key) = workbench.search.focused.clone().filter(|key| !matches!(key, RowKey::Folder(_))) else { return Outcome::done() };
+            workbench.activate_column(&json!(super::webview_panels::SIDE_GROUP), None);
+            workbench.open_search_row(&key, false, true, window, cx);
+            Outcome::done()
+        });
         self.commands.register("search.action.remove", |workbench, _, window, cx| {
             if let Some(key) = workbench.search.focused.clone() {
                 workbench.search_row_action(&key, RowAction::Dismiss, window, cx);
@@ -1089,6 +1097,19 @@ impl Workbench {
             RowKey::Match(..) => self.open_search_row(key, false, true, window, cx),
             _ if click_count == 1 => self.toggle_search_row(key, cx),
             _ => {}
+        }
+    }
+
+    /// listService.ts `ResourceNavigator.onPointer` for a middle click (rscode#1208): the row is selected as a click
+    /// selects it, a match opens pinned with the focus kept in the view (searchView.ts opens only matches), and a
+    /// folder or file row toggles as a click toggles it (abstractTree.ts `onViewPointer` takes the middle button too).
+    pub(super) fn search_row_middle_clicked(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search.focus.clone(), cx);
+        self.search.focus_and_select(Some(key.clone()));
+        cx.notify();
+        match key {
+            RowKey::Match(..) => self.open_search_row(key, true, true, window, cx),
+            _ => self.toggle_search_row(key, cx),
         }
     }
 

@@ -3,9 +3,10 @@
 //! workspaceCommands.ts `vscode.openFolder` and `vscode.newWindow` for extensions.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use config::workspace::UNTITLED_WORKSPACE_NAME;
-use gpui::{Context, PromptLevel, Window};
+use gpui::{Context, PromptLevel, Task, Window};
 use serde_json::Value;
 
 use super::Workbench;
@@ -19,6 +20,19 @@ use crate::file_dialog::FileDialog;
 use crate::main_thread_quick_open::Owner;
 use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput, path_label};
 use crate::recently_opened::{self, Kind as RecentKind};
+
+/// `ThrottledDelayer<void>(800)` of `macOSRecentDocumentsUpdater`.
+const DOCK_DOCUMENTS_DELAY: Duration = Duration::from_millis(800);
+
+/// The app's one pending update of the Dock's recent documents, and the documents it last gave AppKit (`None` until
+/// the first update, which always clears what an earlier run left).
+#[derive(Default)]
+struct DockDocuments {
+    update: Option<Task<()>>,
+    sent: Option<Vec<(PathBuf, bool)>>,
+}
+
+impl gpui::Global for DockDocuments {}
 
 /// `IWindowOpenable`: a folder or `.code-workspace` file opens as the window's workspace, anything else as a file.
 #[derive(Clone, Debug, PartialEq)]
@@ -354,6 +368,8 @@ impl Workbench {
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.placeholder = Some(crate::nls::localize_key(Some("vs/workbench/browser/actions/windowActions#openRecentPlaceholderMac"), "Select to open (hold Cmd-key to force new window or Option-key for same window)").into_owned());
         input.match_on_description = true;
+        // windowActions.ts `BaseOpenRecentAction`: `contextKey: inRecentFilesPicker`, whose Ctrl+R moves on.
+        input.context_key = Some("inRecentFilesPicker");
         input.set_items(entries);
         let first_is_current = workspace_picks > 0 && recently_opened::path(&picks[0]) == current;
         if picks.len() > usize::from(first_is_current) {
@@ -411,6 +427,32 @@ impl Workbench {
     pub(super) fn recently_opened_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recently_opened = recently_opened::load(&mut self.shared_storage.lock().unwrap());
         self.update_menubar(window, cx);
+        self.update_dock_documents(cx);
+    }
+
+    /// `macOSRecentDocumentsUpdater`: the Dock's recent documents follow the list 800 ms after its last change, from
+    /// whichever window changed it. The disk is read off the main thread, and AppKit hears only of a changed list.
+    fn update_dock_documents(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let storage = self.shared_storage.clone();
+        let update = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(DOCK_DOCUMENTS_DELAY).await;
+            let documents = cx.background_executor().spawn(async move {
+                let recent = recently_opened::load(&mut storage.lock().unwrap());
+                recently_opened::dock_documents(&recent, |path| std::fs::metadata(path).ok().map(|metadata| metadata.is_dir()))
+            }).await;
+            cx.update(|cx| {
+                let dock = cx.default_global::<DockDocuments>();
+                if dock.sent.as_ref() != Some(&documents) {
+                    recently_opened::set_dock_documents(&documents);
+                    dock.sent = Some(documents);
+                }
+            });
+        });
+        // A new change cancels the waiting update, as `ThrottledDelayer.trigger` does.
+        cx.default_global::<DockDocuments>().update = Some(update);
     }
 
     /// menubarControl.ts `onDidChangeWindowFocus`: other windows (processes) change the list, so it is read again
@@ -462,14 +504,123 @@ fn recent_pick(entry: &Value, handle: i64, current: Option<&Path>) -> Item {
     }
 }
 
-/// labels.ts `splitRecentLabel` of a label without a remote suffix: posix `basename` and `dirname`.
+/// labels.ts `splitRecentLabel`: the name and the parent path of a recent label. A remote suffix
+/// (` [SSH: host]`) stays on the name.
 pub fn split_recent_label(label: &str) -> (String, String) {
-    let trimmed = label.trim_end_matches('/');
-    match trimmed.rsplit_once('/') {
-        Some(("", name)) => (name.to_string(), "/".to_string()),
-        Some((parent, name)) => (name.to_string(), parent.to_string()),
-        None if trimmed.is_empty() => (label.to_string(), String::new()),
-        None => (trimmed.to_string(), ".".to_string()),
+    if let Some(rest) = label.strip_suffix(']')
+        && let Some(index) = rest.rfind(" [")
+    {
+        let (name, parent) = split_name(&label[..index]);
+        return (format!("{name}{}", &label[index..]), parent);
+    }
+    split_name(label)
+}
+
+/// labels.ts `splitName`: posix `basename` and `dirname` when the path has a `/`, else the win32 ones,
+/// so `C:\a\b` is `b` in `C:\a`. A root alone is the name, with no parent.
+fn split_name(full_path: &str) -> (String, String) {
+    let (name, parent) = if full_path.contains('/') {
+        let trimmed = full_path.trim_end_matches('/');
+        match trimmed.rsplit_once('/') {
+            Some(("", name)) => (name, "/"),
+            Some((parent, name)) => (name, parent),
+            None if trimmed.is_empty() => ("", "/"),
+            None => (trimmed, "."),
+        }
+    } else {
+        (win32_basename(full_path), win32_dirname(full_path))
+    };
+    if name.is_empty() { (parent.to_string(), String::new()) } else { (name.to_string(), parent.to_string()) }
+}
+
+fn is_win32_separator(byte: u8) -> bool {
+    byte == b'\\' || byte == b'/'
+}
+
+fn has_drive_letter(path: &[u8]) -> bool {
+    path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':'
+}
+
+/// Node's `path.win32.basename`.
+fn win32_basename(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut start = if has_drive_letter(bytes) { 2 } else { 0 };
+    let mut end = None;
+    for index in (start..bytes.len()).rev() {
+        if is_win32_separator(bytes[index]) {
+            if end.is_some() {
+                start = index + 1;
+                break;
+            }
+        } else if end.is_none() {
+            end = Some(index + 1);
+        }
+    }
+    end.map_or("", |end| &path[start..end])
+}
+
+/// Node's `path.win32.dirname`.
+fn win32_dirname(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return ".";
+    }
+    if len == 1 {
+        return if is_win32_separator(bytes[0]) { path } else { "." };
+    }
+    let mut root_end = None;
+    let mut offset = 0;
+    if is_win32_separator(bytes[0]) {
+        root_end = Some(1);
+        offset = 1;
+        if is_win32_separator(bytes[1]) {
+            // A UNC root: `\\server\share`.
+            let mut j = 2;
+            let mut last = j;
+            while j < len && !is_win32_separator(bytes[j]) {
+                j += 1;
+            }
+            if j < len && j != last {
+                last = j;
+                while j < len && is_win32_separator(bytes[j]) {
+                    j += 1;
+                }
+                if j < len && j != last {
+                    last = j;
+                    while j < len && !is_win32_separator(bytes[j]) {
+                        j += 1;
+                    }
+                    if j == len {
+                        return path;
+                    }
+                    if j != last {
+                        root_end = Some(j + 1);
+                        offset = j + 1;
+                    }
+                }
+            }
+        }
+    } else if has_drive_letter(bytes) {
+        let end = if len > 2 && is_win32_separator(bytes[2]) { 3 } else { 2 };
+        root_end = Some(end);
+        offset = end;
+    }
+    let mut end = None;
+    let mut matched_separator = true;
+    for index in (offset..len).rev() {
+        if is_win32_separator(bytes[index]) {
+            if !matched_separator {
+                end = Some(index);
+                break;
+            }
+        } else {
+            matched_separator = false;
+        }
+    }
+    match end.or(root_end) {
+        Some(end) => &path[..end],
+        None => ".",
     }
 }
 

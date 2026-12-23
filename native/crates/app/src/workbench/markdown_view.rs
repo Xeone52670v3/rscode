@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use gpui::{prelude::FluentBuilder as _, AnyElement, BorderStyle, Context, Div, FontStyle, FontWeight, InteractiveElement, InteractiveText, IntoElement, MouseButton, ParentElement, Rgba, StrikethroughStyle, Styled, StyledText, TextRun, Window, canvas, div, px};
+use gpui::{prelude::FluentBuilder as _, AnyElement, BorderStyle, ClickEvent, Context, Div, FontStyle, FontWeight, InteractiveElement, InteractiveText, IntoElement, MouseButton, ParentElement, Rgba, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextRun, Window, canvas, div, px};
 use serde_json::Value;
 
 use super::Workbench;
@@ -165,20 +165,19 @@ impl Workbench {
     /// ends there).
     fn markdown_flow(&self, mut row: Div, id: &str, inline: &Inline, range: Range<usize>, style: MarkdownStyle, cx: &mut Context<Self>) -> Div {
         let end = inline.text.len();
-        let mut icons = inline.icons.iter().filter(|(at, _)| range.contains(at) || (*at == end && range.end == end)).peekable();
+        let mut icons = inline.icons.iter().enumerate().filter(|(_, (at, _))| range.contains(at) || (*at == end && range.end == end)).peekable();
         let text = |workbench: &Self, range: Range<usize>, cx: &mut Context<Self>| {
             workbench.markdown_text(&format!("{id}-{}", range.start), &inline_slice(inline, range.clone()), style, range.start > 0, cx)
         };
         let mut start = range.start;
         for (index, char) in inline.text[range.clone()].char_indices().map(|(index, char)| (range.start + index, char)) {
-            let icon_here = icons.peek().is_some_and(|(at, _)| *at == index);
+            let icon_here = icons.peek().is_some_and(|(_, (at, _))| *at == index);
             if icon_here && index > start {
                 row = row.child(text(self, start..index, cx));
                 start = index;
             }
-            // shortcut: an icon is not part of its link, so `[$(copy)](command:…)` cannot be clicked; upgrade with ledger.md Later "markdown icon links and images".
-            while let Some((_, icon)) = icons.next_if(|(at, _)| *at == index) {
-                row = row.child(self.icon(icon, 16., 16., style.foreground));
+            while let Some((icon, _)) = icons.next_if(|(_, (at, _))| *at == index) {
+                row = row.child(self.markdown_icon(id, inline, icon, 16., style.foreground, style, cx));
             }
             if char == ' ' {
                 row = row.child(text(self, start..index + 1, cx));
@@ -188,10 +187,41 @@ impl Workbench {
         if range.end > start {
             row = row.child(text(self, start..range.end, cx));
         }
-        for (_, icon) in icons {
-            row = row.child(self.icon(icon, 16., 16., style.foreground));
+        for (icon, _) in icons {
+            row = row.child(self.markdown_icon(id, inline, icon, 16., style.foreground, style, cx));
         }
         row
+    }
+
+    /// The icon `inline.icons[index]` in `foreground`. In a link it is part of the `<a>`: it takes the link's color
+    /// (hoverWidget.css `.codicon { color: inherit }`), opens the link on a click and shows its focus outline.
+    fn markdown_icon(&self, id: &str, inline: &Inline, index: usize, size: f32, foreground: Rgba, style: MarkdownStyle, cx: &mut Context<Self>) -> AnyElement {
+        let name = &inline.icons[index].1;
+        // `icon_links` is in the order of `icons`.
+        let link = inline.icon_links.binary_search_by_key(&index, |(icon, _)| *icon).ok().and_then(|at| {
+            let span = &inline.icon_links[at].1;
+            Some((span.link.clone()?, span.focused))
+        });
+        let Some((target, focused)) = link else { return self.icon(name, size, size, foreground).into_any_element() };
+        let handler = style.action_handler;
+        let open = move |workbench: &mut Workbench, middle: bool, window: &mut Window, cx: &mut Context<Self>| match handler {
+            Some(open) => open(workbench, &target, window, cx),
+            None => workbench.open_markdown_link_with(&target, middle, window, cx),
+        };
+        let open_aux = open.clone();
+        self.icon(name, size, size, style.link_foreground)
+            .id(gpui::SharedString::from(format!("{id}-icon-{index}")))
+            .relative()
+            .cursor_pointer()
+            .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| open(workbench, false, window, cx)))
+            // markdownRenderer.ts `clickCb`: `auxclick` opens it too, for the middle button alone.
+            .on_aux_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
+                if event.is_middle_click() {
+                    open_aux(workbench, true, window, cx);
+                }
+            }))
+            .when(focused, |icon| icon.child(div().absolute().inset_0().border_1().border_color(self.color("focusBorder"))))
+            .into_any_element()
     }
 
     /// A `<span>` with a background (scmHistory.ts' reference labels) as one box, as scm.css makes the labels flex
@@ -218,15 +248,15 @@ impl Workbench {
             .whitespace_nowrap()
             .rounded(px(html.border_radius.unwrap_or(0.)))
             .when_some(resolve(&html.background_color), |label, background| label.bg(background));
-        let icons = inline.icons.iter().filter(|(at, _)| range.contains(at));
+        let icons = inline.icons.iter().enumerate().filter(|(_, (at, _))| range.contains(at));
         let mut start = range.start;
-        for (at, icon) in icons {
+        for (index, (at, icon)) in icons {
             if *at > start {
                 label = label.child(div().flex_none().child(self.markdown_text(&format!("{id}-{start}"), &inline_slice(inline, start..*at), style, start > 0, cx)));
                 start = *at;
             }
             let size = icon_size(icon);
-            label = label.child(self.icon(icon, size, size, foreground));
+            label = label.child(self.markdown_icon(id, inline, index, size, foreground, style, cx));
         }
         if range.end > start {
             let text = self.markdown_text(&format!("{id}-{start}"), &inline_slice(inline, start..range.end), style, start > 0, cx);
@@ -288,7 +318,7 @@ impl Workbench {
             runs.push(run(inline.text.len() - offset, None));
         }
         let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
-        let targets: Vec<String> = links.into_iter().map(|(_, target)| target).collect();
+        let targets: Vec<_> = links.into_iter().map(|(_, target)| target).collect();
         let text = StyledText::new(inline.text.clone()).with_runs(runs);
         let layout = text.layout().clone();
         let selection = style.selectable.then(|| self.selectable_text(MARKDOWN_TEXTS, &layout, inline.text.clone().into(), if joined { "" } else { "\n\n" }));
@@ -405,5 +435,5 @@ fn inline_slice(inline: &Inline, range: Range<usize>) -> Inline {
             spans.push(crate::markdown::Span { range: start - range.start..end - range.start, ..span.clone() });
         }
     }
-    Inline { text: inline.text[range].to_owned(), spans, icons: Vec::new(), labels: inline.labels }
+    Inline { text: inline.text[range].to_owned(), spans, icons: Vec::new(), icon_links: Vec::new(), labels: inline.labels }
 }

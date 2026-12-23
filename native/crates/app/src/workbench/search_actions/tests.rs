@@ -197,6 +197,28 @@ fn opening_a_result_selects_the_match_in_the_editor(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// searchActionsNav.ts `OpenMatchToSide` (Ctrl+Enter on every platform): the focused match opens in a new group to
+/// the side, selected, and that group's editor has the focus.
+#[gpui::test]
+fn ctrl_enter_opens_a_result_to_the_side(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-open-side", cx);
+    run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "beta", "triggerSearch": true })], cx);
+    run(&workbench, "search.action.focusSearchList", Vec::new(), cx);
+    cx.simulate_keystrokes("down ctrl-enter");
+    cx.run_until_parked();
+    let (groups, active, path, selection) = workbench.update_in(cx, |workbench, window, _| {
+        let order = workbench.groups_in_grid_order();
+        let editor = workbench.editors.active().unwrap();
+        let selection = editor.selection();
+        assert!(workbench.editor_focus.is_focused(window), "the opened editor has the focus");
+        (order.len(), order.iter().position(|group| *group == workbench.editors.id).unwrap(), editor.document().path.clone(), (selection.start().line, selection.start().column, selection.end().column))
+    });
+    assert_eq!((groups, active), (2, 1), "a new group to the side, active");
+    assert_eq!(path, dir.join("a.txt"));
+    assert_eq!(selection, (0, 6, 10));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn opening_a_result_with_a_replace_string_shows_the_replace_preview(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = search("search-replace-preview", cx);
@@ -330,6 +352,32 @@ fn menu_titles(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) 
             })
             .collect()
     })
+}
+
+#[gpui::test]
+fn copy_path_preserves_home_components(cx: &mut TestAppContext) {
+    let root = Path::new(if cfg!(windows) { r"C:\fixture" } else { "/fixture" });
+    let home = root.join("home");
+    // Re-run just this test with its own HOME; never change the test runner's shared environment.
+    if std::env::var_os("HOME").as_deref() != Some(home.as_os_str()) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "workbench::search_actions::tests::copy_path_preserves_home_components"])
+            .env("HOME", &home).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let (dir, workbench, cx) = search("search-copy-path", cx);
+    let sibling = root.join("home-other").join("a.txt");
+    let child = home.join("a.txt");
+    let child_label = if cfg!(windows) { child.to_string_lossy() } else { "~/a.txt".into() };
+    for (path, label) in [(&sibling, sibling.to_string_lossy()), (&child, child_label)] {
+        workbench.update_in(cx, |workbench, _, _| workbench.search.focused = Some(RowKey::File(path.clone())));
+        run(&workbench, "search.action.copyPath", Vec::new(), cx);
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(label.as_ref()));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[gpui::test]
@@ -546,4 +594,23 @@ fn the_history_hint_follows_the_history_keybindings(cx: &mut TestAppContext) {
     workbench.update(cx, |workbench, _| workbench.set_user_keybindings(crate::keybindings::user_keybindings(&dir.join("keybindings.json"))));
     assert!(!workbench.read_with(cx, |workbench, _| workbench.show_history_keybinding_hint()));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// listService.ts `ResourceNavigator.onPointer` (rscode#1208): a middle click on a match opens it pinned with the focus
+/// kept in the Search view; on a file row it toggles the row.
+#[gpui::test]
+fn a_middle_click_opens_the_match_pinned_and_keeps_the_focus(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-middle-click", cx);
+    run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "beta", "triggerSearch": true })], cx);
+    let file = RowKey::File(dir.join("a.txt"));
+    workbench.update_in(cx, |workbench, window, cx| workbench.search_row_middle_clicked(&file, window, cx));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.search.collapsed.get(&file).copied()), Some(true), "the file row collapses");
+    workbench.update_in(cx, |workbench, window, cx| workbench.search_row_middle_clicked(&file, window, cx));
+    let found = RowKey::Match(dir.join("a.txt"), [0, 6, 0, 10]);
+    workbench.update_in(cx, |workbench, window, cx| workbench.search_row_middle_clicked(&found, window, cx));
+    cx.run_until_parked();
+    let active = workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| (editor.document().path.clone(), editor.preview)));
+    assert_eq!(active, Some((dir.join("a.txt"), false)), "open and pinned");
+    assert!(workbench.update_in(cx, |workbench, window, _| workbench.search.focus.is_focused(window)), "the Search view keeps the focus");
+    std::fs::remove_dir_all(dir).unwrap();
 }

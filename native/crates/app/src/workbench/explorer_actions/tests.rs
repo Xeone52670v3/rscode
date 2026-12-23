@@ -1476,3 +1476,18 @@ fn the_context_menu_resolves_the_focused_item_s_editors_again(cx: &mut TestAppCo
     assert_eq!(editor_ids(&workbench, 1, cx).0, [json!("default,test.textEditor")]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// listService.ts `ResourceNavigator.onPointer` (rscode#1208): a middle click on a file opens it pinned and keeps the
+/// focus in the Explorer.
+#[gpui::test]
+fn a_middle_click_opens_the_file_pinned_and_keeps_the_focus(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("explorer-middle-click", cx);
+    let file_row = point(px(120.), px(129.));
+    cx.simulate_mouse_down(file_row, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(file_row, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+    let active = workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| (editor.document().path.clone(), editor.preview)));
+    assert_eq!(active, Some((dir.join("a.txt"), false)), "open and pinned");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.folder.as_ref().unwrap().selected.clone()), [dir.join("a.txt")]);
+    assert!(workbench.update_in(cx, |workbench, window, _| workbench.explorer.focus.is_focused(window)), "the Explorer keeps the focus");
+}

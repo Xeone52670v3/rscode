@@ -27,7 +27,7 @@ use super::variable_menu::VariableMenuRow;
 use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
 use crate::debug::session::{State, Variable};
-use crate::editor::{OpenEditor, Position, column_x, utf16_column};
+use crate::editor::{OpenEditor, Position, utf16_column};
 use crate::language_features::Candidate;
 use crate::menus::MenuId;
 
@@ -194,7 +194,8 @@ impl Workbench {
         if matches!(target, MouseTarget::Widget) || in_triangle {
             let sticky = self.editors.active().is_none_or(|editor| self.hover_settings(editor).sticky);
             let complex = self.debug_hover.shown.as_ref().is_some_and(|shown| shown.value.has_children());
-            if sticky || complex || modifiers.platform {
+            // debugEditorContribution.ts `stopKey`.
+            if sticky || complex || crate::keybindings::ctrl_cmd(crate::keybindings::OS, modifiers) {
                 return;
             }
         }
@@ -746,7 +747,7 @@ impl Workbench {
         let shown = self.debug_hover.shown.as_ref()?;
         let found = self.debug_hover_descendant_matches(&shown.session_id, &shown.value, &query, &mut HashSet::new());
         let any_rows = self.debug.children.get(&(shown.session_id.clone(), shown.value.variables_reference)).is_some_and(|children| !children.is_empty());
-        (!found && any_rows).then(|| "No results found.".to_owned())
+        (!found && any_rows).then(|| crate::nls::localize_key(Some("vs/base/browser/ui/tree/abstractTree#not found"), "No results found.").into_owned())
     }
 
     /// A `VariablesRenderer` row; a click toggles an expandable one without focusing the tree (`mouseSupport: false`).
@@ -1124,9 +1125,8 @@ pub(super) fn exact_expression_start_and_end(line: &str, loose_start: usize, loo
 /// mouse, the character's end once the mouse passes its middle, as the empty anchor there; `None` past the line's end.
 fn hover_position(editor: &OpenEditor, line: usize, visible: f32) -> Option<Anchor> {
     let under = anchor_at(editor, line, visible)?;
-    let text = &editor.document().lines[line];
-    let tab_size = editor.document().indentation.tab_size;
-    let (left, right) = (column_x(text, under.start, tab_size), column_x(text, under.end, tab_size));
+    let layout = editor.model_text_layout(line);
+    let (left, right) = (layout.text_x_at(under.start), layout.text_x_at(under.end));
     let column = if visible - left < (right - left) / 2. { under.start } else { under.end };
     Some(Anchor { start: column, end: column, ..under })
 }

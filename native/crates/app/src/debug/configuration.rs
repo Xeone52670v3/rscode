@@ -47,9 +47,10 @@ impl Launch {
         Launch { configurations: list("configurations").into_iter().filter(named).collect(), compounds: list("compounds").into_iter().filter(named).collect(), inputs: list("inputs") }
     }
 
-    /// `getConfiguration(name)`: the first configuration with that name, a copy.
+    /// `getConfiguration(name)`: the first configuration with that name, with platform-specific overrides merged
+    /// (`debugUtils.ts` `getEffectiveConfigForPlatform`).
     pub fn configuration(&self, name: &str) -> Option<Value> {
-        self.configurations.iter().find(|configuration| configuration["name"] == name).cloned()
+        self.configurations.iter().find(|configuration| configuration["name"] == name).map(|configuration| effective_config_for_platform(configuration, current_platform_key()))
     }
 
     pub fn compound(&self, name: &str) -> Option<&Value> {
@@ -59,10 +60,55 @@ impl Launch {
     /// `getConfigurationNames`: configurations not `presentation.hidden`, sorted as debugUtils.ts `getVisibleAndSorted`,
     /// then the compounds.
     pub fn configuration_names(&self) -> Vec<String> {
-        let mut visible: Vec<&Value> = self.configurations.iter().chain(&self.compounds).filter(|config| config["presentation"]["hidden"] != true).collect();
-        visible.sort_by(|first, second| compare_presentation(&first["presentation"], &second["presentation"]));
-        visible.iter().filter_map(|config| config["name"].as_str().map(str::to_owned)).collect()
+        let platform = current_platform_key();
+        let mut visible: Vec<(String, Value)> = self
+            .configurations
+            .iter()
+            .map(|config| effective_config_for_platform(config, platform))
+            .chain(self.compounds.iter().cloned())
+            .filter(|config| config["presentation"]["hidden"] != true)
+            .filter_map(|config| Some((config["name"].as_str()?.to_owned(), config["presentation"].clone())))
+            .collect();
+        visible.sort_by(|(_, first), (_, second)| compare_presentation(first, second));
+        visible.into_iter().map(|(name, _)| name).collect()
     }
+}
+
+/// The platform key in `launch.json` (`debugUtils.ts` `getPlatformSpecificConfig`).
+pub fn current_platform_key() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "osx"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "linux"
+    }
+}
+
+/// debugUtils.ts `getEffectiveConfigForPlatform`: overlays the platform-specific block (`linux`, `osx`, `windows`)
+/// onto the base configuration and shallow-merges `presentation` when the platform block sets one.
+pub fn effective_config_for_platform(config: &Value, platform_key: &str) -> Value {
+    let Some(platform) = config.get(platform_key).and_then(Value::as_object) else {
+        return config.clone();
+    };
+    let mut merged = config.as_object().cloned().unwrap_or_default();
+    let base_presentation = merged.get("presentation").and_then(Value::as_object).cloned();
+    for (key, value) in platform {
+        merged.insert(key.clone(), value.clone());
+    }
+    if let Some(platform_presentation) = platform.get("presentation").and_then(Value::as_object) {
+        let mut presentation = base_presentation.unwrap_or_default();
+        for (key, value) in platform_presentation {
+            presentation.insert(key.clone(), value.clone());
+        }
+        merged.insert("presentation".into(), Value::Object(presentation));
+    }
+    Value::Object(merged)
 }
 
 /// debugUtils.ts `getVisibleAndSorted` comparison: entries with a presentation first, then by group and order.
@@ -241,5 +287,48 @@ mod tests {
         })));
         assert_eq!(launch.configuration_names(), vec!["a", "b", "plain", "both"]);
         assert!(launch.configuration("missing").is_none());
+    }
+
+    #[test]
+    fn effective_config_for_platform_merges_os_overrides_and_presentation() {
+        let base = json!({
+            "name": "Launch",
+            "type": "coreclr",
+            "request": "launch",
+            "program": "default.dll",
+            "presentation": { "group": "build", "order": 2 },
+            "linux": {
+                "preLaunchTask": "build-linux",
+                "program": "linux.dll",
+                "presentation": { "order": 1 }
+            },
+            "windows": {
+                "preLaunchTask": "build-win"
+            }
+        });
+        let linux = effective_config_for_platform(&base, "linux");
+        assert_eq!(linux["preLaunchTask"], "build-linux");
+        assert_eq!(linux["program"], "linux.dll");
+        assert_eq!(linux["presentation"], json!({ "group": "build", "order": 1 }));
+
+        let osx = effective_config_for_platform(&base, "osx");
+        assert_eq!(osx["preLaunchTask"], Value::Null);
+        assert_eq!(osx["program"], "default.dll");
+        assert_eq!(osx["presentation"], json!({ "group": "build", "order": 2 }));
+    }
+
+    #[test]
+    fn launch_configuration_and_names_apply_current_platform_section() {
+        let platform = current_platform_key();
+        let mut visible = json!({ "name": "visible" });
+        visible[platform] = json!({ "preLaunchTask": "build-os", "presentation": { "group": "1", "order": 1 } });
+        let mut hidden = json!({ "name": "hidden-on-os" });
+        hidden[platform] = json!({ "presentation": { "hidden": true } });
+        let launch = Launch::from_section(Some(&json!({
+            "configurations": [visible, hidden, { "name": "other" }]
+        })));
+        let resolved = launch.configuration("visible").unwrap();
+        assert_eq!(resolved["preLaunchTask"], "build-os");
+        assert_eq!(launch.configuration_names(), vec!["visible", "other"]);
     }
 }

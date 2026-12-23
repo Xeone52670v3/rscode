@@ -88,6 +88,27 @@ fn one_definition_moves_the_cursor_and_none_shows_a_message(cx: &mut TestAppCont
     workbench.read_with(cx, |workbench, _| assert!(workbench.editor_message_visible()));
 }
 
+/// rscode#1150: a definition in a content provider's document (`jar:` of the Kotlin server) opens once the host gives
+/// its text, as `ITextModelService.createModelReference` resolves it, at the definition.
+#[gpui::test]
+fn a_definition_in_a_content_provider_document_opens_with_its_text(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _dir) = open(cx, "provider", "foo\nbar foo\n");
+    let uri = json!({ "scheme": "jar", "path": "/libs/stdlib-sources.jar!/kotlin/io/Console.kt" });
+    let target = json!({ "uri": uri, "range": { "startLineNumber": 2, "startColumn": 5, "endLineNumber": 2, "endColumn": 12 } });
+    run(&workbench, cx, "editor.action.revealDefinition");
+    answer(&receiver, "$provideDefinition", json!([target]), cx);
+    let asked = receiver.try_iter().find(|message| message.method == "resolveTextContent").expect("asked the host for the text");
+    assert_eq!(asked.args, [uri]);
+    let _ = asked.reply.expect("a call").send(Ok(json!("package kotlin.io\nfun println() {}\n")));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        assert!(editor.document().is("jar", Path::new("/libs/stdlib-sources.jar!/kotlin/io/Console.kt")));
+        assert_eq!(editor.document().lines[1], "fun println() {}");
+        assert_eq!(editor.selection().head, Position::new(1, 4));
+    });
+}
+
 /// goToCommands.ts `_openReference` with `openToSide`, and referencesController.ts `openReference` from the peek
 /// (Cmd+Enter): both open the result in SIDE_GROUP, a new group beside the active one.
 #[gpui::test]
@@ -140,8 +161,26 @@ fn goto_preference_walks_the_results_with_f12(cx: &mut TestAppContext) {
     });
 }
 
+/// Cmd on macOS, Ctrl elsewhere.
 fn cmd() -> gpui::Modifiers {
-    gpui::Modifiers { platform: true, ..Default::default() }
+    crate::keybindings::ctrl_cmd_key()
+}
+
+/// #937: clickLinkGesture.ts `createOptions` on each OS. Off macOS, GPUI's `platform` is Super, which is no modifier of
+/// the gesture.
+#[test]
+fn the_link_modifiers_follow_the_os() {
+    use crate::keybindings::Os::{Linux, Macintosh, Windows};
+    use crate::workbench::goto_definition_link::link_modifiers_on;
+    let (ctrl, meta, alt) = (gpui::Modifiers::control(), gpui::Modifiers::command(), gpui::Modifiers::alt());
+    let on = |os, multi_cursor_is_ctrl_cmd| [ctrl, meta, alt].map(|modifiers| link_modifiers_on(os, multi_cursor_is_ctrl_cmd, modifiers));
+    let (trigger, side, none) = ((true, false), (false, true), (false, false));
+    assert_eq!(on(Macintosh, false), [none, trigger, side]);
+    assert_eq!(on(Macintosh, true), [none, side, trigger]);
+    for os in [Linux, Windows] {
+        assert_eq!(on(os, false), [trigger, none, side], "{os:?}");
+        assert_eq!(on(os, true), [side, none, trigger], "{os:?}");
+    }
 }
 
 /// goToDefinitionAtPosition.ts: Cmd over a word with one definition links it with a preview of the definition's

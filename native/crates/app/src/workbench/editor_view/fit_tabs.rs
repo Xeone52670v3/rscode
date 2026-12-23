@@ -211,6 +211,49 @@ fn fit_tabs_keep_revealed_shoulders_and_close_between_sticky_tabs_and_add_tab(cx
 }
 
 #[gpui::test]
+fn connected_tab_shoulders_keep_the_neighbor_hover_fill(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("shoulder-hover", &[SHORT, NORMAL], cx);
+    tabs.style("connected");
+    tabs.set(json!({"workbench.editor.tabSizing": "fixed", "workbench.editor.tabSizingFixedMinWidth": 120, "workbench.editor.tabSizingFixedMaxWidth": 120}));
+    let border: gpui::Hsla = rgb(0xefcd85).into();
+    tabs.wb.update(tabs.cx, |wb, cx| {
+        wb.theme.set_customizations(&json!({"tab.hoverBackground": "#85574B", "tab.border": "#EFCD85"}), &Value::Null);
+        cx.notify();
+    });
+    tabs.layout(600.);
+    for (scale, active) in [(1., 1), (1., 0), (1.25, 1), (1.25, 0)] {
+        tabs.cx.simulate_scale_factor_change(scale);
+        tabs.activate(active);
+        let direction = if active == 1 { -1. } else { 1. };
+        let at = |distance: f32| point(px(120. + direction * distance), px(TAB_STRIP_HEIGHT - 5.));
+        let background = |cx: &mut VisualTestContext, distance| {
+            let sample = at(distance).scale(scale);
+            cx.read_rendered_frame(|scene, _| scene.quads.iter()
+                .filter(|quad| quad.background.as_solid().is_some_and(|color| color.a > 0.) && quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample))
+                .max_by_key(|quad| quad.order).and_then(|quad| quad.background.as_solid()))
+        };
+        tabs.cx.simulate_mouse_move(point(px(0.), px(50.)), None, Modifiers::none());
+        tabs.cx.run_until_parked();
+        let rest = background(tabs.cx, 12.);
+        tabs.cx.simulate_mouse_move(at(60.), None, Modifiers::none());
+        tabs.cx.run_until_parked();
+        let hovered = background(tabs.cx, 12.);
+        assert_ne!(hovered, rest, "the neighbor must show its hover fill");
+        assert_eq!(hovered, Some(rgb(0x85574b).into()));
+        assert_eq!(background(tabs.cx, 4.), hovered, "active tab {active} masks the neighboring hover fill at scale {scale}");
+        // At fractional scale the stroke must use the shadow's device-pixel envelope and bend.
+        let bend = |corners: gpui::Corners<gpui::ScaledPixels>| if active == 1 { corners.bottom_right } else { corners.bottom_left };
+        let join = |bounds: Bounds<gpui::ScaledPixels>| if active == 1 { bounds.bottom_right() } else { bounds.bottom_left() };
+        tabs.cx.read_rendered_frame(|scene, _| {
+            let shadow = scene.shadows.iter().find(|shadow| shadow.inset.as_bool() && shadow.bounds.contains(&at(4.).scale(scale))).expect("visible shoulder");
+            let stroke = scene.quads.iter().find(|quad| quad.bounds == shadow.bounds && quad.border_color == border && bend(quad.corner_radii).0 > 0.).expect("matching shoulder stroke");
+            assert_eq!(bend(stroke.corner_radii), bend(shadow.shape_corner_radii));
+            assert_eq!(join(stroke.bounds), join(shadow.shape_bounds));
+        });
+    }
+}
+
+#[gpui::test]
 fn connected_fit_tabs_reveal_clickable_close_without_add_tab(cx: &mut TestAppContext) {
     let mut tabs = Tabs::new("click", &[SHORT, LONG, &format!("second-{LONG}"), &format!("third-{LONG}")], cx);
     for width in [285., 200., 600., 285.5] {

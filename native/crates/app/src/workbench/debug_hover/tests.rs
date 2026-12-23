@@ -398,7 +398,10 @@ fn the_find_widget_filters_the_hover_tree(cx: &mut TestAppContext) {
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.debug_hover_find_message()), None);
     cx.simulate_input("z");
     assert_eq!(rows(cx), []);
-    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.debug_hover_find_message()).as_deref(), Some("No results found."));
+    let message = || workbench.read_with(cx, |workbench, _| workbench.debug_hover_find_message());
+    assert_eq!(message().as_deref(), Some("No results found."));
+    let _pack = crate::nls::test_pack::set(json!({ "vs/base/browser/ui/tree/abstractTree": { "not found": "Keine Treffer." } }));
+    assert_eq!(message().as_deref(), Some("Keine Treffer."));
 
     cx.simulate_keystrokes("escape");
     assert!(shown(&workbench, cx).is_none());

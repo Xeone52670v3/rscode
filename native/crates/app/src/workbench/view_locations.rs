@@ -434,7 +434,7 @@ impl Workbench {
         true
     }
 
-    fn open_view_container_of(&mut self, container: &'static str, view: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_view_container_of(&mut self, container: &'static str, view: &str, cx: &mut Context<Self>) {
         match self.container_location(container) {
             Part::SideBar => {
                 self.side_bar_view = side_bar_view_of(container);

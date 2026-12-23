@@ -76,3 +76,38 @@ fn a_snippet_inside_a_placeholder_joins_the_session() {
         assert_eq!(input.selected_text(), next);
     }
 }
+
+#[test]
+fn undoing_an_edit_of_a_repeated_placeholder_keeps_the_snippet_session() {
+    let mut input = InputBox::default();
+    let snippet = insert(None, &mut input, "${1:name} and ${1:name}, ${2:end}");
+    let snippet = type_text(snippet, &mut input, "ab");
+    assert_eq!(input.value, "ab and ab, end");
+
+    let snippet = snippet.expect("a running session").follow(&mut input, |input| input.undo(false));
+    assert!(snippet.is_some(), "undoing the insert on a repeated placeholder must keep the session");
+    assert_eq!(input.value, "a and a, end");
+
+    let snippet = snippet.expect("a running session").follow(&mut input, |input| input.undo(false));
+    assert!(snippet.is_some(), "undoing the selection replacement on a repeated placeholder must keep the session");
+    assert_eq!(input.value, "name and name, end");
+
+    let snippet = type_text(snippet, &mut input, "xy");
+    assert_eq!(input.value, "xy and xy, end");
+    let snippet = snippet.expect("a running session").step(&mut input, true, INDENTATION);
+    assert_eq!(input.selected_text(), "end");
+    assert!(snippet.is_some());
+
+    // Undo and redo a delete on a repeated placeholder as well.
+    let mut input = InputBox::default();
+    let snippet = insert(None, &mut input, "${1:name} and ${1:name}, ${2:end}");
+    let snippet = type_text(snippet, &mut input, "ab");
+    let snippet = snippet.expect("a running session").follow(&mut input, |input| input.delete(Motion::Left));
+    assert_eq!(input.value, "a and a, end");
+    let snippet = snippet.expect("a running session").follow(&mut input, |input| input.undo(false));
+    assert!(snippet.is_some());
+    assert_eq!(input.value, "ab and ab, end");
+    let snippet = snippet.expect("a running session").follow(&mut input, |input| input.undo(true));
+    assert!(snippet.is_some(), "redoing the repeated placeholder edit must keep the session");
+    assert_eq!(input.value, "a and a, end");
+}

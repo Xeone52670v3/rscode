@@ -35,12 +35,9 @@ impl Case {
         self
     }
 
-    fn breaks(&self, column: isize, text: &str) -> Option<LineBreaks> {
-        if column == -1 {
-            return None;
-        }
-        let options = WrapOptions {
-            column: column as usize,
+    fn options(&self, column: usize) -> WrapOptions {
+        WrapOptions {
+            column,
             viewport_wrapping: false,
             tab_size: self.tab_size,
             indent: self.indent,
@@ -50,7 +47,14 @@ impl Case {
             two_cell_full_width: self.two_cells,
             break_before: self.before.into(),
             break_after: self.after.into(),
-        };
+        }
+    }
+
+    fn breaks(&self, column: isize, text: &str) -> Option<LineBreaks> {
+        if column == -1 {
+            return None;
+        }
+        let options = self.options(column as usize);
         line_breaks(&Classifier::new(self.before, self.after), text, &options, &[])
     }
 
@@ -222,11 +226,14 @@ fn two_cell_width_preserves_natural_control_character_metrics() {
     }
 }
 
+/// Intentional difference (`port/notes.md`): grapheme-protected `line_breaks` keeps a base character and its
+/// combining mark together instead of splitting mid-cluster.
 #[test]
 fn two_cell_width_treats_combining_marks_independently() {
-    for two_cells in [false, true] {
-        assert_eq!(Case::new("(", "\t)").full_width(3., two_cells).annotated(4, "\u{3042}\u{301}aa"), "\u{3042}|\u{301}aa");
-    }
+    assert_eq!(Case::new("(", "\t)").full_width(3., false).annotated(4, "\u{3042}\u{301}aa"), "\u{3042}\u{301}|aa");
+    let two_cells = Case::new("(", "\t)").full_width(3., true);
+    assert_eq!(two_cells.annotated(4, "\u{3042}\u{301}aa"), "\u{3042}\u{301}aa");
+    assert_eq!(two_cells.annotated(3, "\u{3042}\u{301}aa"), "\u{3042}\u{301}|aa");
 }
 
 #[test]
@@ -387,13 +394,13 @@ fn cursor_moves_go_by_view_lines() {
     let mut group = editor("aaaa bbbb cccc\nxy", 6);
     let editor = group.active_mut().unwrap();
     editor.set_selections(vec![Selection::caret(Position::new(0, 2))]);
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(editor.selection().head, Position::new(0, 7));
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(editor.selection().head, Position::new(0, 12));
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(editor.selection().head, Position::new(1, 2));
-    editor.move_vertically(false, false);
+    editor.move_vertically(false, false, 1);
     // The leftover column comes back on the longer view line.
     assert_eq!(editor.selection().head, Position::new(0, 12));
     // End stops at the view line's end, then goes to the model line's.
@@ -409,6 +416,22 @@ fn cursor_moves_go_by_view_lines() {
     editor.move_to_line_edge(false, false);
     assert_eq!(editor.selection().head, Position::new(0, 5));
     editor.move_to_line_edge(false, false);
+    assert_eq!(editor.selection().head, Position::new(0, 0));
+}
+
+#[test]
+fn page_moves_count_view_lines() {
+    let mut group = editor("aaaa bbbb cccc\nxy", 6);
+    let editor = group.active_mut().unwrap();
+    editor.set_selections(vec![Selection::caret(Position::new(0, 2))]);
+    editor.move_vertically(true, false, 2);
+    assert_eq!(editor.selection().head, Position::new(0, 12));
+    editor.move_vertically(true, false, 9);
+    assert_eq!(editor.selection().head, Position::new(1, 2));
+    editor.set_selections(vec![Selection::caret(Position::new(1, 1))]);
+    editor.move_vertically(false, false, 2);
+    assert_eq!(editor.selection().head, Position::new(0, 6));
+    editor.move_vertically(false, false, 5);
     assert_eq!(editor.selection().head, Position::new(0, 0));
 }
 
@@ -454,6 +477,51 @@ fn bracket_pair_guides_skip_the_view_lines_past_a_wrap() {
     );
 }
 
+#[test]
+fn shaped_line_breaks_keep_combining_clusters_intact_and_measure_zero_width_marks() {
+    let classifier = Classifier::new(BREAK_BEFORE, BREAK_AFTER);
+    let options = Case::defaults().options(3);
+    let shaped = [0., 1., 1., 1., 2., 2., 2., 3., 3., 3., 4., 4., 4.];
+    let breaks = line_breaks_shaped(&classifier, "ที่ที่ที่ที่", &options, &[], Some(&shaped)).unwrap();
+    assert_eq!(breaks.offsets, [9, 12]);
+
+    let options_five = Case::defaults().options(5);
+    let fallback = line_breaks_shaped(&classifier, "aaaa\u{0301} bbbb", &options_five, &[], None).unwrap();
+    assert_eq!(fallback.offsets, [6, 10]);
+
+    let emoji = "👨\u{200d}👩\u{200d}👧👍🏽";
+    let emoji_line = format!("{emoji} aa");
+    let emoji_options = Case::defaults().options(4);
+    let emoji_breaks = line_breaks_shaped(&classifier, &emoji_line, &emoji_options, &[], None).unwrap();
+    assert_eq!(emoji_breaks.offsets, [emoji.chars().count(), emoji_line.chars().count()]);
+}
+
+#[test]
+fn rewrapping_a_line_above_the_viewport_keeps_the_scroll_anchor_stationary() {
+    let mut group = editor("ที่นี่มีน้ำใสๆabc\n1\n2\n3\n4\n5\n6\n7\n8\n9", 4);
+    let editor = group.active_mut().unwrap();
+    let viewport = crate::editor::Viewport {
+        width: 120.,
+        height: 3. * crate::editor::LINE_HEIGHT,
+        char_width: 10.,
+        line_height: crate::editor::LINE_HEIGHT,
+        ..Default::default()
+    };
+    assert_eq!(editor.view_line(1), 3);
+    editor.set_scroll(2.5 * crate::editor::LINE_HEIGHT, 0., viewport);
+    let old_offset = editor.line_top(editor.view_line(1), viewport) - editor.scroll.top;
+
+    // Shaping line 0 shrinks it from 3 wrapped view lines to 1 above the anchor model line (line 1).
+    let shaped: std::rc::Rc<[f32]> = std::rc::Rc::from([0., 0.35, 0.35, 0.35, 0.7, 0.7, 0.7, 1.05, 1.05, 1.4, 1.4, 1.4, 1.75, 2.1, 2.45, 2.8, 3.15, 3.5]);
+    editor.set_shaped_context(1, None);
+    editor.store_shaped_line(0, shaped);
+
+    assert!(editor.sync_shaped_wraps_anchored(2..5, viewport));
+    assert_eq!(editor.view_line(1), 1);
+    let new_offset = editor.line_top(editor.view_line(1), viewport) - editor.scroll.top;
+    assert!((new_offset - old_offset).abs() < 1e-4);
+}
+
 /// A tokenizer that stops early on a very long line leaves runs ending before a later wrapped segment: the segment
 /// still needs a color run, or the minimap's `render_line` indexes an empty slice (rscode#1018).
 #[test]
@@ -465,4 +533,60 @@ fn a_wrapped_segment_past_the_last_token_keeps_a_minimap_run() {
     let (shown, runs) = editor.view_line_minimap_data(2, vec![(8, red)]);
     assert_eq!(shown, "x".repeat(10));
     assert_eq!(runs, vec![(10, red)]);
+}
+
+#[test]
+fn shaped_breaks_reuse_equal_counts_and_preserve_minimap_snapshots() {
+    let mut group = editor(&"éééééé\n".repeat(400), 4);
+    let editor = group.active_mut().unwrap();
+    editor.set_shaped_context(1, None);
+    let before = editor.view_starts();
+    assert_eq!(before.count(128), 2);
+    // The first break moves from column four to three, still two rows.
+    editor.store_shaped_line(128, Rc::from([0., 1., 2., 4., 5., 6., 7.]));
+    assert!(editor.sync_shaped_line_wrap(128));
+    assert!(Rc::ptr_eq(&before, &editor.view_starts()));
+    assert_eq!(editor.segment(256).end, 3);
+
+    for line in [128, 0, 399, 127, 256] {
+        editor.store_shaped_line(line, Rc::from([0., 0.5, 1., 1.5, 2., 2.5, 3.]));
+        assert!(editor.sync_shaped_line_wrap(line));
+        assert!(editor.word_wrap.starts.borrow().is_some());
+        assert_eq!(before.count(line), 2);
+        assert_eq!(editor.view_starts().count(line), 1);
+    }
+    assert_eq!(editor.view_line_count(), 796);
+    for line in 0..401 {
+        let start = editor.view_line(line);
+        assert_eq!(editor.model_line(start), line);
+        assert_eq!(editor.model_line(editor.last_view_line(line)), line);
+    }
+    editor.store_shaped_line(128, Rc::from([0., 2., 4., 6., 8., 10., 12.]));
+    assert!(editor.sync_shaped_line_wrap(128));
+    assert_eq!(editor.view_starts().count(128), 3);
+    assert_eq!(editor.view_line_count(), 798);
+}
+
+#[test]
+fn wrapped_mapping_skips_an_entire_hidden_chunk_after_shaping() {
+    use folding::{FoldRange, FoldingRegions};
+
+    let mut group = editor(&"éééééé\n".repeat(300), 4);
+    let editor = group.active_mut().unwrap();
+    // One-based fold header 128 leaves zero-based lines 128..256 hidden.
+    editor.folding.update_post(FoldingRegions::new(vec![FoldRange { collapsed: true, ..FoldRange::new(128, 256) }]));
+    editor.set_shaped_context(1, None);
+    for after_fold in [256, 255] {
+        assert_eq!(editor.view_line(127), 254);
+        assert_eq!(editor.view_line(128), 254);
+        assert_eq!(editor.view_line(255), 254);
+        assert_eq!(editor.view_line(256), after_fold);
+        assert_eq!(editor.model_line(after_fold - 1), 127);
+        assert_eq!(editor.model_line(after_fold), 256);
+        assert_eq!(editor.view_starts().count(128), 0);
+        if after_fold == 256 {
+            editor.store_shaped_line(127, Rc::from([0., 0.5, 1., 1.5, 2., 2.5, 3.]));
+            assert!(editor.sync_shaped_line_wrap(127));
+        }
+    }
 }

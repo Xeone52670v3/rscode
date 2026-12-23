@@ -20,6 +20,8 @@ pub(super) struct CodeEditors {
     owners: HashMap<u32, u32>,
     /// Those of the other code editors, by group and model id.
     parked: HashMap<(u32, u32), Area>,
+    /// The focused editor's viewport while `with_code_editor` has temporarily swapped another editor into `self.editors.viewport`.
+    swapped_viewport: Option<(u32, Viewport)>,
     /// The unfocused code editors the bodies asked for, by group and model id: each frame draws those of the last.
     wanted: RefCell<HashSet<(u32, u32)>>,
     /// The ones drawn for the body that draws now, by model id.
@@ -92,15 +94,18 @@ impl Workbench {
             return run(self);
         }
         let group = self.editors.id;
+        let focused_id = self.editors.active().map(|editor| editor.model_id);
         let area = match self.code_editors.parked.remove(&(group, model_id)) {
             Some(area) => area,
             None => self.first_area(group, model_id),
         };
         let focused = self.swap_area(area);
+        self.code_editors.swapped_viewport = focused_id.map(|id| (id, focused.viewport));
         self.editors.drawn = Some(model_id);
         self.find_editor_changed();
         let result = run(self);
         self.editors.drawn = None;
+        self.code_editors.swapped_viewport = None;
         self.find_editor_changed();
         let area = self.swap_area(focused);
         self.code_editors.parked.insert((group, model_id), area);
@@ -154,8 +159,18 @@ impl Workbench {
         Some((self.editors.id, instance))
     }
 
-    /// The viewport unfocused code editor `model_id` of the group was last laid out in.
+    /// The viewport of code editor `model_id` of the active group, whether it owns `self.editors.viewport`,
+    /// is temporarily swapped out by `with_code_editor`, or is parked.
     pub(super) fn code_editor_viewport(&self, model_id: u32) -> Viewport {
+        let owner = self.editors.drawn.or_else(|| self.code_editors.owners.get(&self.editors.id).copied()).or_else(|| self.editors.active().map(|editor| editor.model_id));
+        if owner == Some(model_id) {
+            return self.editors.viewport;
+        }
+        if let Some((swapped_id, viewport)) = self.code_editors.swapped_viewport
+            && swapped_id == model_id
+        {
+            return viewport;
+        }
         self.code_editors.parked.get(&(self.editors.id, model_id)).map_or(self.first_viewport(), |area| area.viewport)
     }
 

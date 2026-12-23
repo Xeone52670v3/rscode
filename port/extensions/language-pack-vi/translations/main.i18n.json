@@ -7926,6 +7926,9 @@
 			"notebook": "Notebook",
 			"welcome.newFile": "Tệp mới..."
 		},
+		"vs/workbench/contrib/welcomeViews/common/viewsWelcomeContribution": {
+			"ViewsWelcomeExtensionPoint.proposedAPI": "Đóng góp viewsWelcome trong '{0}' yêu cầu 'enabledApiProposals: [\"contribViewsWelcome\"]' để sử dụng thuộc tính đề xuất 'group'."
+		},
 		"vs/workbench/contrib/welcomeWalkthrough/browser/editor/editorWalkThrough": {
 			"editorWalkThrough": "Sân chơi trình soạn thảo tương tác",
 			"editorWalkThrough.title": "Khu vực thử nghiệm trình soạn thảo",

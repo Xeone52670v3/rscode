@@ -43,12 +43,15 @@ fn line_match_remove() {
 #[test]
 fn adding_a_raw_match_adds_a_file_match_with_line_matches() {
     let mut result = SearchResult::default();
-    result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4)), text_search_match("preview 1", one_line(1, 4, 11)), text_search_match("preview 2", one_line(1, 0, 1))]);
+    let mut grouped = text_search_match("preview 1", one_line(1, 1, 4));
+    grouped["rangeLocations"].as_array_mut().unwrap().push(text_search_match("preview 1", one_line(1, 4, 9))["rangeLocations"][0].clone());
+    result.add(0, Path::new("/root/1"), &[grouped, text_search_match("preview 2", one_line(1, 0, 1))]);
     assert_eq!(result.count(), 3);
     assert_eq!(result.files.len(), 1);
     let matches = &result.files[0].matches;
+    assert!(std::ptr::eq(matches[1].text(), matches[2].text()));
     let summary: Vec<(&str, SearchRange)> = matches.iter().map(|found| (found.text(), found.range)).collect();
-    assert_eq!(summary, vec![("preview 2", one_line(1, 0, 1)), ("preview 1", one_line(1, 1, 4)), ("preview 1", one_line(1, 4, 11))]);
+    assert_eq!(summary, vec![("preview 2", one_line(1, 0, 1)), ("preview 1", one_line(1, 1, 4)), ("preview 1", one_line(1, 4, 9))]);
 }
 
 #[test]

@@ -34,6 +34,7 @@ The review bot (the `rokartur-review` GitHub App) labels every new PR within a m
 Set by hand, only when the rule matches:
 
 - `security`: the PR closes a hole an attacker could use.
+- `risk:high`: the PR touches what the signal labels in `docs/agents/triage-labels.md` name.
 - `accessibility`: the PR changes what a screen reader, the keyboard-only path or contrast gives the user.
 - `WIP` or `DO NOT MERGE`: only when the user asks for one.
 

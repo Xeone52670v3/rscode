@@ -29,6 +29,16 @@ pub fn file_folder_to_add(path: PathBuf, name: Option<String>) -> FolderToAdd {
     (WorkspaceFolder::file(without_trailing_separator(path), String::new()), name)
 }
 
+/// The workspace's own folders that `--remove` names by path or `--folder-uri`, matched by the URI's comparison key
+/// as `remove_workspace_folders` matches them, so the confirmation names each as the workspace does
+/// (`confirmRemoveFolders`, a custom name included). A folder the workspace lacks is left out: removing it changes nothing.
+pub fn workspace_folders_to_remove(existing: &[WorkspaceFolder], paths: Vec<PathBuf>, uris: Vec<crate::uri::Uri>) -> Vec<WorkspaceFolder> {
+    let files = paths.into_iter().map(|path| file_folder_to_add(path, None).0);
+    let uris = uris.into_iter().map(|uri| WorkspaceFolder::new(uri, String::new()));
+    let keys: Vec<String> = files.chain(uris).map(|folder| folder_key(&folder)).collect();
+    existing.iter().filter(|have| keys.contains(&folder_key(have))).cloned().collect()
+}
+
 /// A folder of another scheme to add, without a trailing separator (`removeTrailingPathSeparator`, resources.ts
 /// `hasTrailingPathSeparator`): one `/` off a path longer than `/` whose `fsPath` is not a drive root.
 pub fn uri_folder_to_add(uri: crate::uri::Uri, name: Option<String>) -> FolderToAdd {
@@ -160,7 +170,7 @@ impl Workbench {
     }
 
     /// `removeFolders(folders, { force })`: removing a folder window's folder enters an empty untitled workspace.
-    fn remove_workspace_folders(&mut self, to_remove: &[WorkspaceFolder], force: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_workspace_folders(&mut self, to_remove: &[WorkspaceFolder], force: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !force && let Some(confirmed) = self.confirm_remove_folders(to_remove, window, cx) {
             let to_remove = to_remove.to_vec();
             cx.spawn_in(window, async move |workbench, cx| {
@@ -222,7 +232,7 @@ impl Workbench {
     /// window follows (`onWorkspaceConfigurationChanged`).
     fn write_workspace_folders(&mut self, to_add: &[FolderToAdd], to_remove: &[WorkspaceFolder], index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let file = self.workspace().and_then(|workspace| workspace.file.clone()).expect("called in a workspace");
-        let content = std::fs::read_to_string(&file).map_err(|error| error.to_string())?;
+        let content = std::fs::read_to_string(&file).map_err(|error| crate::nls::localize_args("vs/platform/files/common/fileService#err.read", "Unable to read file '{0}' ({1})", &[&file.to_string_lossy(), &error.to_string()]))?;
         let raw = config::json::parse(&content, &mut Vec::new(), config::json::ParseOptions { allow_trailing_comma: true, allow_empty_content: true, ..Default::default() }).unwrap_or_default();
         let configured = raw["folders"].as_array().cloned().unwrap_or_default();
         let Some(folders) = updated_folders(&configured, &file, to_add, to_remove, index) else { return Ok(()) };
@@ -237,6 +247,8 @@ impl Workbench {
     /// extension host's workspace, the file watcher; `WorkspaceChangeExtHostRelauncher` restarts the extension host
     /// when the first folder changed, except while extension tests run.
     pub(super) fn workspace_folders_changed(&mut self, change: &config::model::Change, before: Vec<config::indentation::CreationOptions>, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        // The tabs' medium descriptions are relative to the folders.
+        self.editor_groups.tab_descriptions.borrow_mut().clear();
         let Some(workspace) = self.settings.lock().unwrap().workspace.clone() else { return };
         let Some(tree) = self.folder.as_mut() else { return };
         // relauncher.contribution.ts compares the first folder's URI (`isEqual` of `extUri`: the path's case kept).
@@ -357,7 +369,15 @@ impl Workbench {
         let stopped = self.stop_extension_hosts(&crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#restartExtensionHost.reason"), "Opening a multi-root workspace"), window, cx);
         cx.spawn_in(window, async move |workbench, cx| {
             if stopped.await {
-                let _ = workbench.update_in(cx, |workbench, window, cx| workbench.do_enter_workspace(file, window, cx));
+                let Ok(operations) = workbench.update(cx, |workbench, cx| {
+                    workbench.suspend_backups(true, cx);
+                    workbench.lifecycle.backups.text_operations()
+                }) else { return };
+                futures::future::join_all(operations).await;
+                let _ = workbench.update_in(cx, |workbench, window, cx| {
+                    workbench.do_enter_workspace(file, window, cx);
+                    workbench.suspend_backups(false, cx);
+                });
             }
         })
         .detach();
@@ -612,15 +632,21 @@ fn create_untitled_workspace(user_data: &Path, folders: &[FolderToAdd]) -> std::
     Ok(file)
 }
 
-/// `deleteUntitledWorkspace`: its folder goes and its workspace storage is marked obsolete.
+/// `deleteUntitledWorkspace`: removes `workspace.json` and its parent folder only when empty (never deleting a
+/// `.code-workspace` saved inside that folder, rscode#1373), and marks its workspace storage obsolete.
 fn delete_untitled_workspace(user_data: &Path, file: &Path) {
     if !is_own_untitled_workspace(user_data, file) {
         return;
     }
-    if let Some(folder) = file.parent()
-        && let Err(error) = std::fs::remove_dir_all(folder)
+    if let Err(error) = std::fs::remove_file(file)
+        && error.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("[workspaces] Unable to delete untitled workspace {} ({error}).", file.display());
+    } else if let Some(folder) = file.parent()
+        && let Err(error) = std::fs::remove_dir(folder)
+        && error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        eprintln!("[workspaces] Unable to delete untitled workspace folder {} ({error}).", folder.display());
     }
     let storage = user_data.join("User/workspaceStorage").join(exthost::session::workspace_id(&Workspace { file: Some(file.to_path_buf()), folders: Vec::new(), transient: false }));
     if storage.exists() {

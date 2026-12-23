@@ -324,8 +324,8 @@ fn a_theme_change_recolors_without_parsing_again() {
     run_jobs(&document);
     let dark = load_theme(&extensions, "Dark Modern").unwrap();
     let light = load_theme(&extensions, "Light Modern").unwrap();
-    let dark_runs = document.tokens.highlights(&dark, &languages, &document.lines, 0, 4);
-    let light_runs = document.tokens.highlights(&light, &languages, &document.lines, 0, 4);
+    let dark_runs = document.tokens.highlights(&dark, &languages, &document.lines, 0, 4, crate::syntax::BracketPairColorization::default());
+    let light_runs = document.tokens.highlights(&light, &languages, &document.lines, 0, 4, crate::syntax::BracketPairColorization::default());
     assert_ne!(dark_runs, light_runs);
     assert!(document.tokens.next_tree_sitter_job().is_none());
     let keyword = &scoped_tokens(&document, 0)[0].2;
@@ -371,7 +371,7 @@ fn colorize_tree_sitter_fixtures_match_the_reference() {
         let expected: Vec<Value> = serde_json::from_str(&results).unwrap();
         let content = std::fs::read_to_string(fixture).unwrap();
         let language = languages.language_of(fixture, content.split(['\r', '\n']).next().unwrap());
-        let actual = capture_syntax_tokens(&settings, language, &content, &themes).unwrap();
+        let actual = capture_syntax_tokens(crate::languages::tree_sitter_grammar(language, &settings), &content, &themes).unwrap();
         compared += usize::from(!expected.is_empty());
         for index in 0..expected.len().max(actual.len()) {
             let (Some(want), Some(got)) = (expected.get(index), actual.get(index)) else {
@@ -431,4 +431,24 @@ fn the_tree_a_parse_replaces_is_freed_by_the_next_job() {
     assert!(replaced.upgrade().is_some(), "taking the result freed the tree");
     edit(&mut backend).run();
     assert!(replaced.upgrade().is_none());
+}
+
+#[test]
+fn outline_readers_follow_their_own_version_of_the_mirror() {
+    use futures::FutureExt;
+    let settings = settings("outline-mirror", PREFER_TREE_SITTER);
+    let grammar = crate::languages::tree_sitter_grammar("typescript", &settings).unwrap();
+    let mut backend = TreeSitterBackend::new(grammar, &["a".into()]);
+    let read = |tree: &ParsedTree, mirror: &MirrorText| (tree.version_id(), mirror.text.text().to_owned());
+    assert_eq!(backend.tree_text().read(read).now_or_never(), Some(Some((1, "a".into()))));
+    backend.accept_edit(&["ab".into()], 0, 1, "", "b");
+    let stale = backend.tree_text();
+    backend.accept_edit(&["abc".into()], 0, 2, "", "c");
+    assert_eq!(stale.read(read).now_or_never(), Some(None));
+    let mut waiting = Box::pin(backend.tree_text().read(read));
+    assert!(waiting.as_mut().now_or_never().is_none());
+    while let Some(job) = backend.next_job() {
+        backend.accept(job.run());
+    }
+    assert_eq!(waiting.now_or_never(), Some(Some((3, "abc".into()))));
 }

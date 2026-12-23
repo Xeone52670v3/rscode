@@ -10,7 +10,7 @@
 	"updateUrl": "https://github.com/rokartur/rscode/releases",
 	"downloadUrl": "https://github.com/rokartur/rscode/releases/latest",
 	"releaseNotesUrl": "https://github.com/rokartur/rscode/releases",
-	"release": 4,
+	"release": 5,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"
@@ -422,12 +422,20 @@
 			"contribEditorContentMenu"
 		]
 	},
+	"extensionDistribution": {},
 	"extensionStores": [
 		{
 			"id": "open-vsx",
 			"name": "Open VSX",
 			"type": "vscode",
 			"url": "https://open-vsx.org/vscode/gallery"
+		},
+		{
+			"id": "zed-community",
+			"name": "Zed Community",
+			"type": "zed",
+			"url": "https://github.com/zed-industries/extensions",
+			"verify": "none"
 		}
 	],
 	"portBuiltInExtensions": [

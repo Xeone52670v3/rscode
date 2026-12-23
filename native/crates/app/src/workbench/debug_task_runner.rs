@@ -282,7 +282,8 @@ mod tests {
     use super::*;
     use crate::host_sync::HostMessage;
 
-    /// The error a start reaches past the tasks: no adapter is registered for `mock`.
+    /// The error a start reaches past the tasks, in debugService.ts `showError`'s dialog: no adapter is registered for
+    /// `mock`.
     const PAST_THE_TASKS: &str = "Configured debug type 'mock' is not supported.";
 
     fn start_with_pre_launch_task(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext, Receiver<HostMessage>) {
@@ -295,6 +296,8 @@ mod tests {
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
         workbench.update_in(cx, |workbench, window, cx| {
+            // The test observes the workbench dialog queue, which native message boxes bypass.
+            workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
             workbench.tasks.providers.push((1, "gulp".into()));
             let config = json!({ "type": "mock", "request": "launch", "name": "Mock", "preLaunchTask": "gulp: build" });
@@ -311,8 +314,8 @@ mod tests {
         (workbench, cx, receiver)
     }
 
-    fn notifications(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
-        workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().map(|item| item.message.text()).collect())
+    fn dialogs(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
+        workbench.read_with(cx, |workbench, _| workbench.dialogs.iter().map(|shown| shown.dialog.message.clone()).collect())
     }
 
     fn end_task(workbench: &Entity<Workbench>, cx: &mut VisualTestContext, code: i32) {
@@ -327,9 +330,9 @@ mod tests {
     #[gpui::test]
     fn the_session_starts_after_its_pre_launch_task_ends(cx: &mut TestAppContext) {
         let (workbench, cx, _host) = start_with_pre_launch_task(cx);
-        assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the task");
+        assert!(!dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the task");
         end_task(&workbench, cx, 0);
-        assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        assert!(dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
     }
 
     #[gpui::test]
@@ -337,7 +340,62 @@ mod tests {
         let (workbench, cx, _host) = start_with_pre_launch_task(cx);
         workbench.update(cx, |workbench, _| workbench.update_setting("debug.onTaskErrors", json!("abort")));
         end_task(&workbench, cx, 3);
-        assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        assert!(!dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
         assert!(!workbench.read_with(cx, |workbench, _| workbench.debug.initializing));
+    }
+
+    #[gpui::test]
+    fn a_platform_specific_pre_launch_task_in_code_workspace_launch_json_runs(cx: &mut TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("rscode-{}-{}", crate::test_name(), std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("project");
+        std::fs::create_dir_all(folder.join(".vscode")).unwrap();
+        let platform = crate::debug::configuration::current_platform_key();
+        let mut launch_config = json!({ "type": "mock", "request": "launch", "name": "Launch" });
+        launch_config[platform] = json!({ "preLaunchTask": "gulp: build" });
+        std::fs::write(
+            folder.join(".vscode/launch.json"),
+            json!({ "version": "0.2.0", "configurations": [launch_config] }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join(".vscode/tasks.json"),
+            json!({
+                "version": "2.0.0",
+                "tasks": [{ "label": "marker-task", "type": "shell", "command": "echo TASK_RAN" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let workspace_file = dir.join("project.code-workspace");
+        std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "project" }] }"#).unwrap();
+        let workspace = config::workspace::Workspace::from_file(workspace_file);
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let configured = workbench.configured_tasks();
+            assert!(find_task(&configured, &json!("marker-task")).is_some(), "folder tasks.json is found in a .code-workspace");
+            // The test observes the workbench dialog queue, which native message boxes bypass.
+            workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
+            workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
+            workbench.tasks.providers.push((1, "gulp".into()));
+            drop(workbench.start_debugging(Some(folder.clone()), json!("Launch"), json!({ "startedByUser": true }), DebugTasks::PreLaunch, window, cx));
+        });
+        let dto = json!({ "_id": "gulp-build", "name": "build", "definition": { "type": "gulp", "task": "build" }, "source": { "label": "gulp" }, "execution": { "customExecution": "customExecution" }, "problemMatchers": [] });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            for message in receiver.try_iter().filter(|message| message.method == "$provideTasks") {
+                let _ = message.reply.unwrap().send(Ok(json!({ "tasks": [dto.clone()] })));
+            }
+        }
+        cx.run_until_parked();
+        assert!(!dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the platform preLaunchTask");
+        end_task(&workbench, cx, 0);
+        assert!(dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use search::text_search::SearchRange;
 use serde_json::Value;
@@ -19,7 +20,7 @@ use crate::explorer::compare_file_names;
 pub struct Match {
     /// Where the match is in the file, 0-based lines and UTF-16 columns.
     pub range: SearchRange,
-    preview_lines: Vec<String>,
+    preview_lines: Arc<[String]>,
     preview_range: SearchRange,
 }
 
@@ -56,8 +57,8 @@ const MAX_PREVIEW_CHARS: usize = 250;
 const DEFAULT_MAX_SEARCH_RESULTS: usize = 20000;
 
 impl Match {
-    pub fn new(preview_lines: Vec<String>, preview_range: SearchRange, range: SearchRange) -> Self {
-        Match { range, preview_lines, preview_range }
+    pub fn new(preview_lines: impl Into<Arc<[String]>>, preview_range: SearchRange, range: SearchRange) -> Self {
+        Match { range, preview_lines: preview_lines.into(), preview_range }
     }
 
     /// `_oneLinePreviewText`.
@@ -194,7 +195,7 @@ impl SearchResult {
                 continue;
             }
             let Some(locations) = result["rangeLocations"].as_array() else { continue };
-            let preview_lines: Vec<String> = result["previewText"].as_str().unwrap_or_default().split('\n').map(str::to_string).collect();
+            let preview_lines: Arc<[String]> = result["previewText"].as_str().unwrap_or_default().split('\n').map(str::to_string).collect();
             for location in locations {
                 let (Some(preview), Some(source)) = (search_range(&location["preview"]), search_range(&location["source"])) else { continue };
                 if preview.start_line >= preview_lines.len() || preview.end_line >= preview_lines.len() {

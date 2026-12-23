@@ -625,7 +625,26 @@ impl Workbench {
         }
         let bar = container.key();
         let title = self.side_bar_title_text(crate::nls::localize_in(container.container_id(), title).into_owned()).child(self.container_title_more(container, bar, cx));
-        frame.child(title).child(self.pane_view_element(container, ordered, window, cx))
+        // viewPaneContainer.ts `showContextMenu` leaves a right click that lands inside a pane to that pane.
+        let drawn = ids;
+        frame.child(title).child(self.pane_view_element(container, ordered, window, cx)).on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                // Only the panes of this frame: `bounds` keeps the last rectangle of a pane that has since been hidden
+                // or moved away, and the empty space it left is space outside every pane.
+                if !workbench.panes_laid_out(container) {
+                    return;
+                }
+                let panes = workbench.panes(container).bounds.borrow();
+                let in_pane = drawn.iter().any(|id| panes.get(id).is_some_and(|bounds| bounds.contains(&event.position)));
+                drop(panes);
+                if in_pane {
+                    return;
+                }
+                cx.stop_propagation();
+                workbench.show_view_container_context_menu(container, event.position, window, cx);
+            }),
+        )
     }
 
     /// The container title's "..." as the one item of the title's action bar `bar`.
@@ -918,7 +937,13 @@ impl Workbench {
                         cx.notify();
                     }
                 }))
-                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone())),
+                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                // viewPaneContainer.ts `onDidAddViewDescriptors`: a `contextmenu` on the header stops there and opens
+                // the pane's own menu.
+                .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    workbench.show_view_title_context_menu(container, id, event.position, window, cx);
+                })),
         )
     }
 

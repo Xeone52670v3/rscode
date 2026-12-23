@@ -244,6 +244,28 @@ pub(super) fn on_workbench<R>(this: &WeakEntity<Workbench>, cx: &mut AsyncWindow
 }
 
 impl Workbench {
+    /// debugService.ts `showError`: an error dialog with the error's action, then Open 'launch.json' and Cancel; the
+    /// picked button's command runs. The start does not wait for it, so the members of a compound after this one start
+    /// meanwhile, as upstream starts them together.
+    fn show_debug_error(&mut self, message: String, action: (String, &'static str, Vec<Value>), window: &mut Window, cx: &mut Context<Self>) {
+        let (label, command, args) = action;
+        let configure = crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugCommands#openLaunchJson", "Open '{0}'", &["launch.json"]);
+        let cancel = crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel");
+        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, gpui::PromptLevel::Critical, &message, None, &[&label, &configure, &cancel], None, cx);
+        cx.spawn_in(window, async move |workbench, cx| {
+            let Ok((picked, _)) = answer.await else { return };
+            let run = match picked {
+                0 => Some((command, args)),
+                1 => Some(("workbench.action.debug.configure", Vec::new())),
+                _ => None,
+            };
+            if let Some((command, args)) = run {
+                let _ = workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, args, window, cx)));
+            }
+        })
+        .detach();
+    }
+
     /// MainThreadDebugService's methods.
     pub(crate) fn handle_debug_request(&mut self, request: ForwardedRequest, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let args = request.args;
@@ -1935,17 +1957,19 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     let Some(resolved) = resolve_with_substituted_variables(this, cx, &folder_uri, config).await? else { return Ok(false) };
     config = resolved;
     let request = config["request"].as_str();
-    if request != Some("launch") && request != Some("attach") {
-        return Err(match request {
-            Some(request) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequestNotSupported", "Attribute '{0}' has an unsupported value '{1}' in the chosen debug configuration.", &["request", request]),
-            None => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequesMissing", "Attribute '{0}' is missing from the chosen debug configuration.", &["request"]),
-        });
-    }
-    if !registered {
-        return Err(match config["type"].as_str() {
-            Some(debug_type) if !debug_type.is_empty() => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugTypeNotSupported", "Configured debug type '{0}' is not supported.", &[debug_type]),
+    let supported_request = request == Some("launch") || request == Some("attach");
+    if !supported_request || !registered {
+        let message = match (request, config["type"].as_str()) {
+            (Some(request), _) if !supported_request => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequestNotSupported", "Attribute '{0}' has an unsupported value '{1}' in the chosen debug configuration.", &["request", request]),
+            (None, _) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequesMissing", "Attribute '{0}' is missing from the chosen debug configuration.", &["request"]),
+            (_, Some(debug_type)) if !debug_type.is_empty() => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugTypeNotSupported", "Configured debug type '{0}' is not supported.", &[debug_type]),
             _ => crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugService#debugTypeMissing"), "Missing property 'type' for the chosen launch configuration.").into_owned(),
-        });
+        };
+        // debugService.ts `createSession`: the error offers the extensions that contribute the type (rscode#538).
+        let debug_type = config["type"].as_str().unwrap_or_default().to_owned();
+        let install = crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#installAdditionalDebuggers", "Install {0} Extension", &[&debug_type]);
+        on_workbench(this, cx, |workbench, window, cx| workbench.show_debug_error(message, (install, "debug.installAdditionalDebuggers", vec![json!(debug_type)]), window, cx))?;
+        return Ok(false);
     }
     let session_id = on_workbench(this, cx, |workbench, _, cx| {
         let id = crate::debug::generate_uuid();
@@ -2218,6 +2242,41 @@ mod tests {
             }
         }
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.search.value.clone()), "@category:debuggers 'Plain Text'");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// debugService.ts `createSession` and `showError` (rscode#538): a configuration whose type no extension contributes
+    /// shows an error dialog that offers the extensions for the type, then Open 'launch.json'.
+    #[gpui::test]
+    fn an_unsupported_debug_type_offers_to_install_its_extension(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (sender, host) = std::sync::mpsc::channel();
+        // A native message box does not enter the workbench dialog queue.
+        let dir = std::env::temp_dir().join(format!("rscode-{}-{}", crate::test_name(), std::process::id()));
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+        settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let config = json!({ "type": "mono", "request": "attach", "name": "Attach" });
+            drop(workbench.start_debugging(None, config, json!({}), DebugTasks::PreLaunch, window, cx));
+        });
+        for _ in 0..5 {
+            cx.run_until_parked();
+            for message in host.try_iter() {
+                if let Some(reply) = message.reply {
+                    let _ = reply.send(Ok(Value::Null));
+                }
+            }
+        }
+        let shown = workbench.read_with(cx, |workbench, _| workbench.dialogs.iter().map(|shown| (shown.dialog.icon, shown.dialog.message.clone(), shown.dialog.buttons.iter().map(|button| button.label.clone()).collect::<Vec<_>>())).collect::<Vec<_>>());
+        let buttons = ["Install mono Extension".to_owned(), "Open 'launch.json'".to_owned(), "Cancel".to_owned()];
+        assert_eq!(shown, [("error", "Configured debug type 'mono' is not supported.".to_owned(), buttons.to_vec())]);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.is_empty()), "the dialog stands in for the notification");
+        workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(0, cx));
+        cx.run_until_parked();
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.search.value.clone()), "@category:debuggers mono");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

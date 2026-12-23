@@ -30,7 +30,7 @@ const BLOCKED_MESSAGE: &str = "This extension has been blocked by the Extension 
 const WEB: &str = "web";
 
 /// `FilterType` values of the gallery manifest's filtering capability.
-mod filter {
+pub(super) mod filter {
     pub const TAG: u8 = 1;
     pub const EXTENSION_ID: u8 = 4;
     pub const CATEGORY: u8 = 5;
@@ -742,7 +742,7 @@ fn check_verification(code: Option<VerificationCode>, required: bool) -> anyhow:
 }
 
 /// The `category:`, `tag:` and `featured` words of a query text as filters, and the text left.
-fn take_query_filters(text: &str) -> (String, Vec<(u8, Option<String>)>) {
+pub(super) fn take_query_filters(text: &str) -> (String, Vec<(u8, Option<String>)>) {
     let mut filters = Vec::new();
     let mut rest = Vec::new();
     let mut words = text.split(' ').peekable();
@@ -1013,6 +1013,10 @@ impl Gallery {
             name,
             store: self.store.id.clone(),
             publisher_authority: self.store.publisher_authority(),
+            store_kind: super::StoreKind::VsCode,
+            registry_package: None,
+            authors: Vec::new(),
+            provides: Vec::new(),
         }
     }
 }

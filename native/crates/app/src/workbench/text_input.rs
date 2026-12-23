@@ -259,10 +259,18 @@ impl EntityInputHandler for Workbench {
         self.editor_content_changed(change, Cursor { moved: false, source: "keyboard", reveal: Reveal::All }, cx);
     }
 
+    /// A key that ends a composition goes on once the input method has committed it, as in VS Code 1.151.0 on macOS
+    /// and AppKit's own text views: Return commits `한` and starts a new line in the editor (`한⏎`), and goes to the
+    /// next match in the Find widget (measured with Korean 2-Set, Gureum, Vietnamese Telex and the U.S. dead keys).
+    /// Japanese and Chinese input methods keep the Return that confirms a conversion and never pass it on.
+    fn dispatches_key_ending_composition(&mut self, _: &gpui::Keystroke, _: &mut Window, _: &mut Context<Self>) -> bool {
+        true
+    }
+
     /// `_updateCharacterBounds`: where the chars of `range` draw, so the IME's candidate window opens below them.
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        if self.focused_input(window).is_some() {
-            return None;
+        if let Some(id) = self.focused_input(window) {
+            return self.input_bounds_for_range(id, range);
         }
         let editor = self.editors.active()?;
         let metrics = self.editor_metrics(editor, window);

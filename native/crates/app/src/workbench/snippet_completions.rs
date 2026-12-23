@@ -2,10 +2,16 @@
 //! user's snippets folder and the workspace folders' `.vscode`, read again when they change on disk, and their
 //! snippets offered next to the providers' items.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
+use files::watcher::{Change, Watcher};
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::Context;
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -18,10 +24,32 @@ pub(super) const SNIPPET_PROVIDER: u64 = u64::MAX - 2;
 const IGNORED_KEY: &str = "snippets.ignoredSnippets";
 const USAGE_KEY: &str = "snippets.usageTimestamps";
 
-/// The snippet files by path, with the modification time they were read at.
+/// The snippet files by path, with the modification time they were read at, and what they were read from.
 #[derive(Default)]
 pub(super) struct SnippetFiles {
     files: Vec<(PathBuf, Option<SystemTime>, SnippetFile)>,
+    /// The sources of the last read; `None` until the first one and after a change in a watched snippet folder.
+    read: Option<SnippetSources>,
+    /// `watch` of `_initFolderSnippets`: with a watcher the folders are read again only when they change.
+    watcher: Option<Watcher>,
+    watched: HashMap<PathBuf, u64>,
+    next_watch: u64,
+    watch_failed: Arc<AtomicBool>,
+    retry_after: Option<Instant>,
+}
+
+/// What the snippet files are read from, worked out without the disk: the extensions' files with their default
+/// scopes, and the user's and the workspace folders' snippet folders.
+#[derive(PartialEq)]
+struct SnippetSources {
+    extension_files: Vec<(PathBuf, Option<Vec<String>>)>,
+    folders: Vec<(PathBuf, SnippetSource)>,
+}
+
+// The reads of the snippet folders on this thread, which a test counts per request.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SNIPPET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A snippets file to read: where, its source, its default scopes and its extension's label and folder.
@@ -104,9 +132,10 @@ impl Workbench {
         storage.set(IGNORED_KEY, json!(ignored).to_string());
     }
 
-    /// The files `_initExtensionSnippets`, `_initUserSnippets` and `_initWorkspaceSnippets` track.
-    fn snippet_file_sources(&self) -> Vec<FileSource> {
+    /// The files `_initExtensionSnippets` tracks, and the collector's errors with their extension's id.
+    fn extension_snippet_sources(&self) -> (Vec<FileSource>, Vec<(String, String)>) {
         let mut sources = Vec::new();
+        let mut errors = Vec::new();
         for extension in &self.extensions {
             let contributions = extension.description["contributes"]["snippets"].as_array().map(Vec::as_slice).unwrap_or_default();
             if contributions.is_empty() {
@@ -117,24 +146,47 @@ impl Workbench {
             let name = description["name"].as_str().unwrap_or_default();
             let mut locations = Vec::new();
             for error in add_extension_snippet_files(&mut locations, name, &extension.location, contributions, |language| self.languages.is_registered(language)) {
-                eprintln!("[{}]: {error}", extension.id);
-                crate::perf::extension_point_message(&extension.id, crate::notifications::Severity::Error, error);
+                errors.push((extension.id.clone(), error));
             }
             let bogus_warning = self.extension_development.then(|| format!("[{}]: One or more snippets from the extension '{name}' very likely confuse snippet-variables and snippet-placeholders (see https://code.visualstudio.com/docs/editor/userdefinedsnippets#_snippet-syntax for more details)", extension.id));
             sources.extend(locations.into_iter().map(|file| FileSource { location: file.location, source: SnippetSource::Extension, default_scopes: file.default_scopes, extension: Some((label.clone(), extension.location.clone())), bogus_warning: bogus_warning.clone() }));
         }
-        let user_folder = self.settings.lock().unwrap().user_home().join("snippets");
-        sources.extend(folder_sources(&user_folder, SnippetSource::User));
-        for folder in self.search_folders() {
-            sources.extend(folder_sources(&folder.join(".vscode"), SnippetSource::Workspace));
-        }
-        sources
+        (sources, errors)
     }
 
-    /// The snippet files, read again where their modification time changed (the file watchers of upstream).
+    /// The folders `_initUserSnippets` and `_initWorkspaceSnippets` read: the profile's `snippets` and each workspace
+    /// folder's `.vscode`.
+    fn snippet_folders(&self) -> Vec<(PathBuf, SnippetSource)> {
+        let mut folders = vec![(self.settings.lock().unwrap().user_home().join("snippets"), SnippetSource::User)];
+        folders.extend(self.search_folders().into_iter().map(|folder| (folder.join(".vscode"), SnippetSource::Workspace)));
+        folders
+    }
+
+    /// The snippet files. With the watcher (`start_snippets_watcher`) they are read again only when the extensions,
+    /// the profile or the workspace folders change, or the watcher reports a change in a snippet folder, as upstream's
+    /// `_initFolderSnippets` and `SnippetFile.load` do, so a request touches no disk. Without a working watch every call lists the
+    /// folders and reads the files whose modification time changed.
     pub(super) fn refresh_snippet_files(&mut self) {
+        let (extension_sources, errors) = self.extension_snippet_sources();
+        let folders = self.snippet_folders();
+        let sources = SnippetSources { extension_files: extension_sources.iter().map(|source| (source.location.clone(), source.default_scopes.clone())).collect(), folders };
+        if self.snippet_files.watcher.is_some() && self.snippet_files.read.as_ref() == Some(&sources) && !self.snippet_files.watch_failed.load(Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(test)]
+        SNIPPET_READS.with(|reads| reads.set(reads.get() + 1));
+        for (id, error) in errors {
+            eprintln!("[{id}]: {error}");
+            crate::perf::extension_point_message(&id, crate::notifications::Severity::Error, error);
+        }
+        // Watched before the read, so a change during it reads the folders again.
+        self.sync_snippet_watches(&sources.folders);
+        let mut file_sources = extension_sources;
+        for (folder, source) in &sources.folders {
+            file_sources.extend(folder_sources(folder, *source));
+        }
         let mut files = Vec::new();
-        for source in self.snippet_file_sources() {
+        for source in file_sources {
             let modified = std::fs::metadata(&source.location).and_then(|metadata| metadata.modified()).ok();
             let known = self.snippet_files.files.iter().position(|(path, time, file)| *path == source.location && *time == modified && file.default_scopes == source.default_scopes);
             if let Some(index) = known {
@@ -152,6 +204,98 @@ impl Workbench {
             files.push((source.location, modified, file));
         }
         self.snippet_files.files = files;
+        self.snippet_files.read = Some(sources);
+    }
+
+    /// `_initFolderSnippets`'s `watch`: a change in the user's or a workspace folder's snippet folder reads the files
+    /// again at once, off the requests. Apart from `Workbench::new`: the watcher's thread wakes the window from
+    /// outside the test scheduler.
+    pub fn start_snippets_watcher(&mut self, cx: &mut Context<Self>) {
+        let (sender, mut receiver) = mpsc::unbounded::<Vec<Change>>();
+        let watcher = match Watcher::new(move |changes| drop(sender.unbounded_send(changes))) {
+            Ok(watcher) => watcher,
+            Err(error) => return eprintln!("[Snippets] {error}"),
+        };
+        self.install_snippet_watcher(watcher);
+        cx.spawn(async move |workbench, cx| {
+            while let Some(changes) = receiver.next().await {
+                if workbench.update(cx, |workbench, _| workbench.snippet_folders_changed(&changes)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn install_snippet_watcher(&mut self, watcher: Watcher) {
+        // Watcher::watch can return Ok for a suspended watch. An existing folder that hit
+        // ENOSPC stays suspended until it disappears and returns, so retry it ourselves.
+        let failed = self.snippet_files.watch_failed.clone();
+        let report = self.watch_errors.clone();
+        watcher.on_error(Arc::new(move |error| {
+            failed.store(true, Ordering::Relaxed);
+            report(error);
+        }));
+        self.snippet_files.watcher = Some(watcher);
+        self.snippet_files.watched.clear();
+        self.snippet_files.read = None;
+    }
+
+    /// `start_snippets_watcher` without its events, which come from outside the test scheduler: the test reports them.
+    #[cfg(test)]
+    pub(super) fn watch_snippet_folders_without_events(&mut self) {
+        self.install_snippet_watcher(Watcher::new(|_| {}).unwrap());
+    }
+
+    #[cfg(test)]
+    pub(super) fn report_snippet_watch_limit(&self, folder: &Path) {
+        use files::watcher::{WatchError, WatchErrorKind};
+        let report = self.snippet_files.watcher.as_ref().unwrap().error_handler().unwrap();
+        report(&WatchError::new(WatchErrorKind::MaxFilesWatch).add_path(folder.into()));
+    }
+
+    /// Watches each snippet folder, or the folder above it while it is missing, so its creation is seen.
+    fn sync_snippet_watches(&mut self, folders: &[(PathBuf, SnippetSource)]) {
+        let state = &mut self.snippet_files;
+        let Some(watcher) = state.watcher.as_mut() else { return };
+        if state.retry_after.is_some_and(|deadline| Instant::now() < deadline) {
+            return;
+        }
+        // Backend errors need not name a path. Rebuild the watches before trusting the cache again.
+        if state.watch_failed.swap(false, Ordering::Relaxed) {
+            for (_, id) in state.watched.drain() {
+                watcher.unwatch(id);
+            }
+        }
+        let mut targets: BTreeSet<PathBuf> = folders.iter().map(|(folder, _)| if folder.exists() { folder.clone() } else { folder.parent().unwrap_or(folder).to_path_buf() }).collect();
+        state.watched.retain(|folder, id| {
+            let keep = targets.remove(folder);
+            if !keep {
+                watcher.unwatch(*id);
+            }
+            keep
+        });
+        for folder in targets {
+            state.next_watch += 1;
+            if let Err(error) = watcher.watch(state.next_watch, &folder, false, &[]) {
+                state.watch_failed.store(true, Ordering::Relaxed);
+                eprintln!("[Snippets] {}: {error}", folder.display());
+            }
+            state.watched.insert(folder, state.next_watch);
+        }
+        // Avoid retrying registration and reporting the same error on every keystroke.
+        state.retry_after = state.watch_failed.load(Ordering::Relaxed).then(|| Instant::now() + Duration::from_secs(5));
+    }
+
+    /// `onDidFilesChange` of `_initFolderSnippets`: a snippet folder, or a file directly in it, changed; the files are
+    /// read again.
+    pub(super) fn snippet_folders_changed(&mut self, changes: &[Change]) {
+        let Some(read) = &self.snippet_files.read else { return };
+        let in_folder = |path: &Path| read.folders.iter().any(|(folder, _)| path == folder || path.parent() == Some(folder.as_path()));
+        if changes.iter().any(|change| in_folder(&change.path)) {
+            self.snippet_files.read = None;
+            self.refresh_snippet_files();
+        }
     }
 
     /// `SnippetCompletionProvider.provideCompletionItems` in the model at `head`, each item resolved right away (its

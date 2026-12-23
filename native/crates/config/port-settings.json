@@ -22,15 +22,16 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[a-z0-9-]+$", "description": "The store's identity: lower-case letters, digits and `-`. Installed extensions record it, so it never changes. An entry with the id of a product store changes only the fields it names." },
         "name": { "type": "string", "description": "The name the Extensions view shows for the store." },
-        "type": { "type": "string", "enum": ["vscode"], "enumDescriptions": ["A gallery that speaks the VS Code Marketplace protocol, such as Open VSX."], "description": "The protocol the store speaks." },
+        "type": { "type": "string", "enum": ["vscode", "zed", "static"], "enumDescriptions": ["A gallery that speaks the VS Code Marketplace protocol, such as Open VSX.", "A Zed-compatible registry of built extensions. Requires verify set to none.", "A signed static RSCode index with an independently confirmed public key."], "description": "The protocol the store speaks." },
+        "publicKey": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Required for static stores. Enter the Ed25519 public key in lowercase hexadecimal from an independent source." },
         "url": { "type": "string", "description": "The gallery's service URL: https, or http on localhost." },
         "enabled": { "type": "boolean", "default": true, "description": "Whether the store is searched and asked for installs and updates." },
         "verify": { "type": "string", "enum": ["gallery", "none"], "enumDescriptions": ["Packages must carry the gallery's signature.", "No signature is asked: a package from the store is installed as the store serves it."], "description": "What a package from the store must carry before it installs." }
       },
       "required": ["id"]
     },
-    "default": [{ "id": "open-vsx", "name": "Open VSX", "type": "vscode", "url": "https://open-vsx.org/vscode/gallery" }],
-    "markdownDescription": "RSCode: the extension stores, searched together and asked for an extension in this order. An installed extension updates only from the store it came from. The product's stores are listed by default: an entry with one's `id` changes only the fields it names, and `\"enabled\": false` turns it off. Any other entry adds a store and needs a `type` and a `url`. **Extensions: Manage Stores...** enables, adds and removes stores.",
+    "default": [{ "id": "open-vsx", "name": "Open VSX", "type": "vscode", "url": "https://open-vsx.org/vscode/gallery" }, { "id": "zed-community", "name": "Zed Community", "type": "zed", "url": "https://github.com/zed-industries/extensions", "verify": "none" }],
+    "markdownDescription": "RSCode: the extension stores, searched together and asked for an extension in this order. An installed extension updates only from the store it came from. The product's stores are listed by default: an entry with one's `id` changes only the fields it names, and `\"enabled\": false` turns it off. Any other entry adds a store and needs a `type` and a `url`. Use **Move Up** and **Move Down** in **Extensions: Manage Stores...** to set priority. The first enabled store with the requested extension wins. Product stores omitted from this list come first.",
     "scope": 1,
     "policy": {
       "name": "ExtensionStores",

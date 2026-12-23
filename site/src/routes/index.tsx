@@ -164,12 +164,29 @@ function Page() {
           </p>
           <p>
             Same look, keyboard, mouse, settings and extension API, checked part by part against the
-            upstream source: 414 of 442 covered parts match VS Code 1:1. AI features, Microsoft
+            upstream source: 419 of 442 covered parts match VS Code 1:1. AI features, Microsoft
             services, telemetry and remote are left out on purpose.
           </p>
           <p>
             Not a fork: the repository holds the port only, and VS Code is a plain checkout of its
             release tag that the build reads and never edits.
+          </p>
+        </section>
+        <section
+          id="sponsor"
+          className="mt-[38px] ml-(--indent) max-w-[620px] space-y-2 tracking-[-0.012em]"
+        >
+          <h2 className="font-medium">Sponsor RSCode</h2>
+          <p>
+            Help keep extensions working and releases fast on macOS, Linux and Windows.{" "}
+            <a href="https://github.com/sponsors/rokartur" className="underline underline-offset-3">
+              Sponsor on GitHub
+            </a>{" "}
+            or{" "}
+            <a href="/sponsors/" className="underline underline-offset-3">
+              explore company sponsorships
+            </a>
+            .
           </p>
         </section>
       </main>

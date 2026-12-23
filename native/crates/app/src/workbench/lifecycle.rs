@@ -104,10 +104,8 @@ impl Workbench {
                 let state = workbench.window_state(window, cx);
                 cx.set_global(LastClosedWindow(Some(state)));
 
-                // On Windows and Linux, closing the last window quits the app. Save state now.
-                if !cfg!(target_os = "macos") {
-                    save_windows_state(cx);
-                }
+                // The app can quit from the Dock with no workbench left to save its state.
+                save_windows_state(cx);
             }
             workbench.lifecycle.window_closed = true;
             workbench.delete_wait_markers();
@@ -238,12 +236,27 @@ pub(super) async fn quit_all_windows(cx: &mut AsyncWindowContext) -> bool {
     true
 }
 
+/// AppKit can quit from the Dock without running the workbench's Quit command.
+#[cfg(target_os = "macos")]
+pub(crate) fn watch_macos_quit(cx: &App) {
+    cx.on_app_quit(|cx| {
+        if cx.windows().into_iter().any(|handle| handle.downcast::<Workbench>().is_some()) {
+            save_windows_state(cx);
+        }
+        async {}
+    }).detach();
+}
+
 /// windowsStateHandler.ts `saveWindowsState`: the last window closed, else the active window, else the first; all
 /// windows when there are two or more.
 fn save_windows_state(cx: &mut App) {
+    let Some(app) = cx.try_global::<crate::AppState>() else { return };
+    let user_data = app.user_data.clone();
     let mut last_active = cx.try_global::<LastClosedWindow>().and_then(|closed| closed.0.clone());
     let exact = cx.try_global::<NextExactRestore>().and_then(|next| next.0);
+    let frontmost = cx.window_stack().into_iter().flatten().find_map(|handle| handle.downcast::<Workbench>()).map(|handle| handle.window_id());
     let mut active = None;
+    let mut frontmost_state = None;
     let mut opened = Vec::new();
     for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()) {
         let _ = handle.update(cx, |workbench, window, cx| {
@@ -256,15 +269,16 @@ fn save_windows_state(cx: &mut App) {
             }
             if window.is_window_active() {
                 active = Some(state.clone());
+            } else if Some(handle.window_id()) == frontmost {
+                frontmost_state = Some(state.clone());
             }
             opened.push(state);
         });
     }
-    last_active = last_active.or(active).or_else(|| opened.first().cloned());
+    last_active = last_active.or(active).or(frontmost_state).or_else(|| opened.first().cloned());
     if opened.len() < 2 {
         opened.clear();
     }
-    let user_data = cx.global::<crate::AppState>().user_data.clone();
     windows_state::save(&user_data, last_active.as_ref(), &opened, exact);
 }
 
@@ -276,9 +290,9 @@ async fn before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReas
     if super::workspace_editing::save_untitled_before_shutdown(workbench, reason, cx).await {
         return true;
     }
-    let _ = workbench.update(cx, |workbench, _| workbench.suspend_backups(true));
+    let _ = workbench.update(cx, |workbench, cx| workbench.suspend_backups(true, cx));
     let veto = backup_tracker_before_shutdown(workbench, reason, cx).await;
-    let _ = workbench.update(cx, |workbench, _| workbench.suspend_backups(false));
+    let _ = workbench.update(cx, |workbench, cx| workbench.suspend_backups(false, cx));
     veto
 }
 
@@ -351,8 +365,11 @@ async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reaso
     // An error saving is left to the steps below, as `doSaveAllBeforeShutdown` errors are only logged.
     futures::future::join_all(auto_saves).await;
     // `joinBackups`: a backup still being written lands before this one or the discard below.
-    let Ok(operations) = workbench.update(cx, |workbench, _| workbench.lifecycle.backups.take_operations()) else { return false };
-    futures::future::join_all(operations).await;
+    let Ok((text, documents)) = workbench.update(cx, |workbench, _| {
+        let backups = &mut workbench.lifecycle.backups;
+        (backups.text_operations(), backups.take_operations())
+    }) else { return false };
+    futures::future::join(futures::future::join_all(text), futures::future::join_all(documents)).await;
     let backed_up = workbench.update(cx, |workbench, cx| {
         if workbench.modified_working_copy_names().is_empty() {
             workbench.discard_all_backups();

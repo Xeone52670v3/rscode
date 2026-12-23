@@ -7924,6 +7924,9 @@
 			"notebook": "Notatblokk",
 			"welcome.newFile": "Ny fil..."
 		},
+		"vs/workbench/contrib/welcomeViews/common/viewsWelcomeContribution": {
+			"ViewsWelcomeExtensionPoint.proposedAPI": "viewsWelcome-bidraget i '{0}' krever 'enabledApiProposals: [\"contribViewsWelcome\"]' for å bruke den foreslåtte egenskapen 'group'."
+		},
 		"vs/workbench/contrib/welcomeWalkthrough/browser/editor/editorWalkThrough": {
 			"editorWalkThrough": "Interaktiv editorlekeplass",
 			"editorWalkThrough.title": "Lekeplass for editoren",

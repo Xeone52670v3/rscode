@@ -594,7 +594,7 @@ impl Workbench {
         context.insert("extensionHasProductIconThemes".into(), json!(has_themes(ThemeType::ProductIcon)));
         context.insert("extension".into(), json!(id));
         context.insert("isBuiltinExtension".into(), json!(extension.is_builtin()));
-        context.insert("isGalleryExtension".into(), json!(extension.identifier().uuid.is_some()));
+        context.insert("isGalleryExtension".into(), json!(extension.store().is_some() || extension.identifier().uuid.is_some()));
         // The port has no `extensions.allowed` policy nor a malicious or deprecated list, so every extension is allowed.
         context.insert("isExtensionAllowed".into(), json!(true));
         context.insert("isPreReleaseExtensionAllowed".into(), json!(true));
@@ -663,7 +663,7 @@ impl Workbench {
                 let checked = self.is_auto_update_enabled_for(extension);
                 update.push(MenuAction::Command { id: "workbench.extensions.action.toggleAutoUpdateForExtension".into(), title: localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#enableAutoUpdateLabel"), "Auto Update").into_owned(), enabled: true, checked, alt: None });
             }
-            let another_version = !extension.is_builtin() && identifier.uuid.is_some();
+            let another_version = !extension.is_builtin() && (extension.store().is_some() || identifier.uuid.is_some());
             install.push(action("workbench.extensions.action.install.anotherVersion", &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#install another version"), "Install Specific Version..."), another_version));
             install.push(action("extensions.uninstall", &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#uninstallAction"), "Uninstall"), !extension.is_builtin()));
         } else if extension.state == ExtensionState::Uninstalled && gallery && !extension.gallery.as_ref().is_some_and(|gallery| needs_install_anyway(&self.stores, gallery)) {

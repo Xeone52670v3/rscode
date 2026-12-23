@@ -140,13 +140,15 @@ impl Workbench {
         }
         let (sender, receiver) = oneshot::channel();
         let id = id.to_owned();
+        let start = self.extension_host_starts;
         cx.spawn_in(window, async move |workbench, cx| {
-            // A host that is gone answers nothing; the lookup below then reports the command as missing.
+            // A dropped reply must not send this invocation to a replacement host.
             if let Ok(Err(error)) = activation.await {
                 let _ = sender.send(Err(error));
                 return;
             }
             let outcome = workbench.update_in(cx, |workbench, window, cx| match workbench.commands.get(&id) {
+                _ if !workbench.is_current_host(start) => Outcome::error("Canceled"),
                 Some(handler) => workbench.run_handler(&id, &handler, args, window, cx),
                 None => Outcome::error(format!("command '{id}' not found")),
             });

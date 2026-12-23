@@ -320,7 +320,7 @@ impl Workbench {
         if side_by_side {
             options["position"] = json!(super::webview_panels::SIDE_GROUP);
         }
-        let _ = self.try_show_text_document(&location.resource, &options, window, cx);
+        self.with_host_text(location.resource.clone(), window, cx, move |workbench, window, cx| drop(workbench.try_show_text_document(&location.resource, &options, window, cx)));
     }
 
     /// `_gotoReference`: the editor moves to the reference; in its own file the peek shows again there, in another

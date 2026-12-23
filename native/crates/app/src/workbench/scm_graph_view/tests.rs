@@ -241,3 +241,90 @@ fn a_history_item_hover_shows_the_references_before_the_commands() {
     let single = json!({ "value": "Fix the cursor" });
     assert_eq!(history_item_hover(&HistoryItem { tooltip: Some(single.clone()), ..commit }), HoverContent::Markdown(single));
 }
+
+/// scmHistoryViewPane.ts `HistoryItemLoadMoreRenderer` with `scm.graph.pageOnScroll` on (default) vs off:
+/// scrolling the load-more row into view automatically requests the next page without clicking, stops once an empty
+/// page arrives, and stays manual when `scm.graph.pageOnScroll` is false.
+#[gpui::test]
+fn scm_graph_auto_loads_more_commits_on_scroll_and_respects_page_on_scroll_setting(cx: &mut gpui::TestAppContext) {
+    use std::path::Path;
+
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-scm-graph-scroll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+
+    let page_commits = |start: usize, count: usize| -> Value {
+        Value::Array(
+            (start..start + count)
+                .map(|i| json!({ "id": format!("c{i}"), "parentIds": [format!("c{}", i + 1)], "subject": format!("Commit {i}"), "message": format!("Commit {i}") }))
+                .collect(),
+        )
+    };
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    };
+    let take_history_calls = || -> Vec<crate::host_sync::HostMessage> {
+        receiver.try_iter().filter(|message| message.method == "$provideHistoryItems").collect()
+    };
+
+    workbench.update_in(cx, |workbench, window, cx| {
+        let input = json!({ "scheme": "vscode-scm", "path": "git/scm0/input" });
+        drop(workbench.handle_scm_request("$registerSourceControl", &[json!(0), Value::Null, json!("git"), json!("Git"), json!({ "scheme": "file", "path": "/w/repo" }), Value::Null, input], window, cx));
+        drop(workbench.handle_scm_request("$updateSourceControl", &[json!(0), json!({ "hasHistoryProvider": true })], window, cx));
+        drop(workbench.handle_scm_request("$onDidChangeHistoryProviderCurrentHistoryItemRefs", &[json!(0), json!({ "id": "refs/heads/main", "name": "main", "revision": "c0" }), Value::Null, Value::Null], window, cx));
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+    });
+    draw(cx);
+
+    // Answer the initial page with 60 commits so the load-more row sits below the viewport.
+    let mut initial = take_history_calls();
+    assert_eq!(initial.len(), 1, "initial graph load requests page 1");
+    assert_eq!(initial[0].args[1]["skip"], json!(0));
+    initial.remove(0).reply.unwrap().send(Ok(page_commits(0, 60))).unwrap();
+    draw(cx);
+    assert!(take_history_calls().is_empty(), "offscreen load-more row does not auto-load before scrolling");
+
+    // Scroll to the bottom of the graph list: the load-more row enters view and automatically requests page 2.
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("scm-graph-list"), gpui::point(0., 1e6), cx);
+    });
+    draw(cx);
+    let mut second = take_history_calls();
+    assert_eq!(second.len(), 1, "scrolling to the bottom automatically loads the next page");
+    assert_eq!(second[0].args[1]["skip"], json!(60));
+
+    // Answer with an empty page: graph marks itself exhausted and stops requesting.
+    second.remove(0).reply.unwrap().send(Ok(json!([]))).unwrap();
+    draw(cx);
+    assert!(take_history_calls().is_empty(), "an empty page stops auto-loading");
+    assert!(cx.debug_bounds("scm-graph-load-more").is_none(), "exhausted graph hides load-more row");
+
+    // With `scm.graph.pageOnScroll: false`, scrolling to the bottom does not auto-load; clicking does.
+    workbench.update_in(cx, |workbench, _window, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("scm.graph.pageOnScroll", Some(&json!(false))).unwrap();
+        workbench.refresh_scm_graph(cx);
+    });
+    draw(cx);
+    let mut manual_first = take_history_calls();
+    assert_eq!(manual_first.len(), 1);
+    manual_first.remove(0).reply.unwrap().send(Ok(page_commits(0, 60))).unwrap();
+    draw(cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("scm-graph-list"), gpui::point(0., 1e6), cx);
+    });
+    draw(cx);
+    assert!(take_history_calls().is_empty(), "pageOnScroll=false does not auto-load on scroll");
+    let button = cx.debug_bounds("scm-graph-load-more").expect("manual Load More... row is visible");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    draw(cx);
+    let manual_second = take_history_calls();
+    assert_eq!(manual_second.len(), 1, "clicking Load More... loads the next page when pageOnScroll is false");
+    let _ = std::fs::remove_dir_all(dir);
+}

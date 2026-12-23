@@ -6,10 +6,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_sum_tree::{Bias, ContextLessSummary, Item, SeekTarget, SumTree};
 
 use super::cursor::{self, Position, Selection};
+use super::graphemes::{self, GraphemeBreakType};
 use super::injected_text::{InjectedText, LineLayout, WrapWidth};
-use super::{OpenEditor, folding, minimap::is_full_width_character};
+use super::{OpenEditor, folding, is_basic_ascii_line, minimap::is_full_width_character};
 
 /// The `wordWrapBreakBeforeCharacters` and `wordWrapBreakAfterCharacters` defaults (editorOptions.ts); they have no
 /// settings schema, so no setting changes them.
@@ -189,7 +193,14 @@ fn line_units<'a>(text: &str, injections: &'a [InjectedText]) -> Vec<Unit<'a>> {
 /// its column width times `typicalHalfwidthCharacterWidth`, so this measures in columns. Offsets count chars, where
 /// upstream counts UTF-16 units: a char past U+FFFF is one char here and two units there, and both never split it.
 /// `injections` are the line's injected text, by column.
+#[cfg(test)]
 pub fn line_breaks(classifier: &Classifier, text: &str, options: &WrapOptions, injections: &[InjectedText]) -> Option<LineBreaks> {
+    line_breaks_shaped(classifier, text, options, injections, None)
+}
+
+/// `line_breaks` for editor lines: protects grapheme clusters on non-ASCII text and uses shaped column advances when available.
+pub fn line_breaks_shaped(classifier: &Classifier, text: &str, options: &WrapOptions, injections: &[InjectedText], shaped_text_x: Option<&[f32]>) -> Option<LineBreaks> {
+    let protect_graphemes = !is_basic_ascii_line(text);
     let units = line_units(text, injections);
     if units.len() <= 1 {
         return None;
@@ -216,6 +227,33 @@ pub fn line_breaks(classifier: &Classifier, text: &str, options: &WrapOptions, i
     };
     let chars: Vec<char> = units.iter().map(|unit| unit.c.unwrap_or('\0')).collect();
     let model_chars: Vec<char> = text.chars().collect();
+    let (cluster_starts, cluster_widths) = if protect_graphemes && !model_chars.is_empty() {
+        let mut starts = vec![false; model_chars.len()];
+        let mut widths = vec![0.0f64; model_chars.len()];
+        let use_shaped = shaped_text_x.is_some_and(|xs| xs.len() == model_chars.len() + 1);
+        let mut offset = 0;
+        while offset < model_chars.len() {
+            let len = graphemes::next_char_length(&model_chars, offset);
+            let end = (offset + len).min(model_chars.len());
+            starts[offset] = true;
+            widths[offset] = if use_shaped {
+                let xs = shaped_text_x.expect("checked above");
+                (xs[end] - xs[offset]).max(0.) as f64
+            } else {
+                let mut total = char_width(model_chars[offset], 0.);
+                for &trailing in &model_chars[offset + 1..end] {
+                    if matches!(graphemes::grapheme_break_type(trailing), GraphemeBreakType::SpacingMark) {
+                        total += char_width(trailing, 0.);
+                    }
+                }
+                total
+            };
+            offset = end;
+        }
+        (starts, widths)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let first_break_column = options.column as f64;
     let wrapped_indent = wrapped_indent_length(&model_chars, options.tab_size, options.column, full_width, options.indent);
     let wrapped_line_break_width = first_break_column - wrapped_indent as f64;
@@ -224,6 +262,8 @@ pub fn line_breaks(classifier: &Classifier, text: &str, options: &WrapOptions, i
     let mut visible_columns = Vec::new();
     let mut break_offset = 0;
     let mut break_visible = 0.;
+    let mut last_cluster_unit = 0;
+    let mut last_cluster_visible = 0.;
     let mut breaking_width = first_break_column;
     // The tab stops count the injected chars (`applyInjectedText`), the wrapping their drawn width.
     let mut tab_visible = 0.;
@@ -231,9 +271,18 @@ pub fn line_breaks(classifier: &Classifier, text: &str, options: &WrapOptions, i
     let mut prev_class = CharClass::None;
     for (i, unit) in units.iter().enumerate() {
         let class = class_of(unit.c);
-        let char_columns = match unit.c {
-            Some(c) => char_width(c, tab_visible),
-            None => unit.fixed.chars().fold(0., |columns, c| columns + char_width(c, tab_visible + columns)),
+        let can_split_before = !protect_graphemes || unit.drawn.is_some() || cluster_starts.get(unit.column).copied().unwrap_or(true);
+        let char_columns = if protect_graphemes && unit.drawn.is_none() {
+            if unit.c == Some('\t') {
+                char_width('\t', tab_visible)
+            } else {
+                cluster_widths.get(unit.column).copied().unwrap_or(0.)
+            }
+        } else {
+            match unit.c {
+                Some(c) => char_width(c, tab_visible),
+                None => unit.fixed.chars().fold(0., |columns, c| columns + char_width(c, tab_visible + columns)),
+            }
         };
         tab_visible += char_columns;
         let width = unit.wrap_width.unwrap_or(char_columns);
@@ -241,18 +290,21 @@ pub fn line_breaks(classifier: &Classifier, text: &str, options: &WrapOptions, i
             (visible, prev_class) = (width, class);
             continue;
         }
+        if can_split_before {
+            (last_cluster_unit, last_cluster_visible) = (i, visible);
+        }
         let mut escaped_line_feed = false;
         if options.wrap_on_escaped_line_feeds && is_escaped_line_break_at(&chars, i) {
             (break_offset, break_visible) = (i, visible);
             escaped_line_feed = true;
-        } else if can_break(chars[i], prev_class, class, options.keep_all) {
+        } else if can_split_before && can_break(chars[i], prev_class, class, options.keep_all) {
             (break_offset, break_visible) = (i, visible);
         }
         visible += width;
         if visible > breaking_width || escaped_line_feed {
-            // Cannot break at `break_offset`: break at the current char.
+            // Cannot break at `break_offset`: break at the current char (or cluster start).
             if break_offset == 0 || visible - break_visible > wrapped_line_break_width {
-                (break_offset, break_visible) = (i, visible - width);
+                (break_offset, break_visible) = if can_split_before { (i, visible - width) } else { (last_cluster_unit, last_cluster_visible) };
             }
             if break_offset > breaks.last().copied().unwrap_or(0) {
                 breaks.push(break_offset);
@@ -261,7 +313,9 @@ pub fn line_breaks(classifier: &Classifier, text: &str, options: &WrapOptions, i
                 break_offset = 0;
             }
         }
-        prev_class = class;
+        if can_split_before || class != CharClass::None {
+            prev_class = class;
+        }
     }
     if breaks.is_empty() {
         return None;
@@ -346,6 +400,120 @@ fn is_dominated_by_long_lines(lines: &[String]) -> bool {
     long > short
 }
 
+/// viewModelLines.ts `projectedModelLineLineCounts`. Each chunk stores local prefix sums so
+/// shaping one line only rewrites its chunk and the tree path, even with a minimap snapshot.
+#[derive(Clone, Debug)]
+pub struct ViewStarts(SumTree<WrapChunk>);
+
+#[derive(Clone, Debug)]
+struct WrapChunk(Arc<[usize]>);
+
+#[derive(Clone, Debug, Default)]
+struct LineTotals {
+    model: usize,
+    view: usize,
+}
+
+impl ContextLessSummary for LineTotals {
+    fn zero() -> Self {
+        Self::default()
+    }
+
+    fn add_summary(&mut self, other: &Self) {
+        self.model += other.model;
+        self.view += other.view;
+    }
+}
+
+impl Item for WrapChunk {
+    type Summary = LineTotals;
+
+    fn summary(&self, (): ()) -> LineTotals {
+        LineTotals { model: self.0.len() - 1, view: self.0[self.0.len() - 1] }
+    }
+}
+
+enum LineTarget {
+    Model(usize),
+    View(usize),
+}
+
+impl SeekTarget<'_, LineTotals, LineTotals> for LineTarget {
+    fn cmp(&self, totals: &LineTotals, (): ()) -> std::cmp::Ordering {
+        match self {
+            Self::Model(line) => line.cmp(&totals.model),
+            Self::View(line) => line.cmp(&totals.view),
+        }
+    }
+}
+
+impl ViewStarts {
+    fn new(wrap: &WordWrap, hidden: &[Range<usize>]) -> Self {
+        const CHUNK: usize = 128;
+        let chunks = (0..wrap.breaks.len()).step_by(CHUNK).map(|start| {
+            let end = (start + CHUNK).min(wrap.breaks.len());
+            let mut offsets = Vec::with_capacity(end - start + 1);
+            offsets.push(0);
+            let mut total = 0;
+            for line in start..end {
+                if folding::hidden_range(hidden, line).is_none() {
+                    total += wrap.view_line_count_of(line);
+                }
+                offsets.push(total);
+            }
+            WrapChunk(offsets.into())
+        });
+        Self(SumTree::from_iter(chunks, ()))
+    }
+
+    fn update(&mut self, line: usize, old: usize, new: usize) {
+        let mut cursor = self.0.cursor::<LineTotals>(());
+        let mut tree = cursor.slice(&LineTarget::Model(line), Bias::Right);
+        let index = line - cursor.start().model;
+        let mut offsets = cursor.item().expect("wrapped model line").0.to_vec();
+        for offset in &mut offsets[index + 1..] {
+            *offset = *offset - old + new;
+        }
+        tree.push(WrapChunk(offsets.into()), ());
+        cursor.next();
+        tree.append(cursor.suffix(), ());
+        drop(cursor);
+        self.0 = tree;
+    }
+
+    fn chunk(&self, target: LineTarget) -> (LineTotals, &[usize]) {
+        let (before, _, chunk) = self.0.find::<LineTotals, _>((), &target, Bias::Right);
+        (before, &chunk.expect("line within the wrapped model").0)
+    }
+
+    pub(crate) fn view_line(&self, line: usize) -> usize {
+        let (before, offsets) = self.chunk(LineTarget::Model(line));
+        before.view + offsets[line - before.model]
+    }
+
+    /// Replay model edits in the minimap without a separate tree seek per old line.
+    pub(crate) fn counts(&self) -> Vec<usize> {
+        let mut counts = Vec::with_capacity(self.0.summary().model);
+        for chunk in self.0.iter() {
+            counts.extend(chunk.0.windows(2).map(|pair| pair[1] - pair[0]));
+        }
+        counts
+    }
+
+    pub(crate) fn count(&self, line: usize) -> usize {
+        let (before, offsets) = self.chunk(LineTarget::Model(line));
+        let index = line - before.model;
+        offsets[index + 1] - offsets[index]
+    }
+
+    fn model_line(&self, view_line: usize) -> usize {
+        let view_line = view_line.min(self.0.summary().view.saturating_sub(1));
+        let (before, offsets) = self.chunk(LineTarget::View(view_line));
+        let local = view_line - before.view;
+        before.model + offsets.partition_point(|&offset| offset <= local) - 1
+    }
+}
+
 /// One editor's wrapping: the options of its last layout, the line breaks of every model line, and the first view
 /// line of each model line for the folds it was computed with.
 #[derive(Debug, Default)]
@@ -353,7 +521,7 @@ pub struct WordWrap {
     options: Option<WrapOptions>,
     classifier: Option<Classifier>,
     breaks: Vec<Option<LineBreaks>>,
-    starts: RefCell<Option<(Vec<Range<usize>>, Rc<Vec<usize>>)>>,
+    starts: RefCell<Option<(Vec<Range<usize>>, Rc<ViewStarts>)>>,
     /// Toggle Word Wrap's state for the model (toggleWordWrap.ts `transientWordWrapState`, `wordWrapOverride2`).
     pub toggled: Option<bool>,
     /// The selections a move left with these cursor heads at the end of the view line before their wrap point
@@ -409,7 +577,7 @@ impl WordWrap {
                 Some(classifier) if self.options.as_ref().is_some_and(|old| (&old.break_before, &old.break_after) == (&options.break_before, &options.break_after)) => classifier,
                 _ => Classifier::new(&options.break_before, &options.break_after),
             };
-            self.breaks = lines.iter().enumerate().map(|(index, line)| line_breaks(&classifier, line, options, &line_injections(injected, index))).collect();
+            self.breaks = lines.iter().enumerate().map(|(index, line)| line_breaks_shaped(&classifier, line, options, &line_injections(injected, index), None)).collect();
             self.classifier = Some(classifier);
         }
         self.options = options;
@@ -422,7 +590,11 @@ impl WordWrap {
     /// already in `lines`.
     pub fn lines_replaced(&mut self, lines: &[String], start: usize, end: usize, inserted: usize, injected: &[InjectedText]) {
         let (Some(options), Some(classifier)) = (&self.options, &self.classifier) else { return };
-        let new: Vec<_> = (start..start + inserted).map(|index| line_breaks(classifier, &lines[index], options, &line_injections(injected, index))).collect();
+        if start == end && inserted == 1 {
+            self.line_injections_changed(lines, start, injected);
+            return;
+        }
+        let new: Vec<_> = (start..start + inserted).map(|index| line_breaks_shaped(classifier, &lines[index], options, &line_injections(injected, index), None)).collect();
         self.breaks.splice(start..=end, new);
         self.starts.take();
     }
@@ -436,8 +608,20 @@ impl WordWrap {
     /// `onModelDecorationsChanged` with injected text: line `line` breaks again.
     pub fn line_injections_changed(&mut self, lines: &[String], line: usize, injected: &[InjectedText]) {
         let (Some(options), Some(classifier)) = (&self.options, &self.classifier) else { return };
-        self.breaks[line] = line_breaks(classifier, &lines[line], options, &line_injections(injected, line));
-        self.starts.take();
+        let updated = line_breaks_shaped(classifier, &lines[line], options, line_injections(injected, line), None);
+        self.set_breaks(line, updated);
+    }
+
+    fn set_breaks(&mut self, line: usize, updated: Option<LineBreaks>) {
+        let old = self.view_line_count_of(line);
+        self.breaks[line] = updated;
+        let new = self.view_line_count_of(line);
+        if old != new
+            && let Some((hidden, starts)) = self.starts.get_mut()
+            && folding::hidden_range(hidden, line).is_none()
+        {
+            Rc::make_mut(starts).update(line, old, new);
+        }
     }
 
     fn view_line_count_of(&self, line: usize) -> usize {
@@ -446,48 +630,85 @@ impl WordWrap {
 }
 
 impl OpenEditor {
+    /// Updates word wrapping of `line` with its cached shaped widths when non-ASCII; returns whether its breaks changed.
+    pub fn sync_shaped_line_wrap(&mut self, line: usize) -> bool {
+        let Some(text_x) = self.cached_text_x(line) else { return false };
+        let model = self.model.borrow();
+        let Some(text) = model.document.lines.get(line) else { return false };
+        let injected = line_injections(&self.injected_text, line);
+        let (Some(options), Some(classifier)) = (&self.word_wrap.options, &self.word_wrap.classifier) else { return false };
+        let updated = line_breaks_shaped(classifier, text, options, injected, Some(&text_x));
+        drop(model);
+        if self.word_wrap.breaks.get(line) == Some(&updated) {
+            return false;
+        }
+        self.word_wrap.set_breaks(line, updated);
+        true
+    }
+
+    /// Rewraps visible non-ASCII lines using cached shaped widths and keeps `scroll.top` anchored when a line above
+    /// the first visible line-start changes its wrapped row count while scrolling up.
+    pub fn sync_shaped_wraps_anchored(&mut self, visible_lines: Range<usize>, viewport: super::Viewport) -> bool {
+        if !self.wraps() || visible_lines.is_empty() {
+            return false;
+        }
+        let anchor = (self.scroll.top > 0.).then(|| {
+            let anchor_model = visible_lines
+                .clone()
+                .find(|&vl| self.segment(vl).first && self.line_top(vl, viewport) >= self.scroll.top)
+                .map_or_else(|| self.model_line(visible_lines.start), |vl| self.model_line(vl));
+            (anchor_model, self.line_top(self.view_line(anchor_model), viewport))
+        });
+        let mut model_lines = Vec::new();
+        for view_line in visible_lines {
+            let line = self.model_line(view_line);
+            if model_lines.last() != Some(&line) {
+                model_lines.push(line);
+            }
+        }
+        let mut changed = false;
+        for line in model_lines {
+            changed |= self.sync_shaped_line_wrap(line);
+        }
+        if changed
+            && let Some((anchor_model, old_top)) = anchor
+        {
+            let new_top = self.line_top(self.view_line(anchor_model), viewport);
+            self.scroll.top = (self.scroll.top + new_top - old_top).max(0.);
+        }
+        changed
+    }
+
     /// Whether the view wraps lines (`wrappingInfo.wrappingColumn` is not -1).
     pub fn wraps(&self) -> bool {
         self.word_wrap.options.is_some()
     }
 
     /// The first view line of every model line and the view line count last; a hidden line has none.
-    pub fn view_starts(&self) -> Rc<Vec<usize>> {
+    pub fn view_starts(&self) -> Rc<ViewStarts> {
         let hidden = self.folding.hidden();
         if let Some((cached_hidden, starts)) = &*self.word_wrap.starts.borrow()
             && cached_hidden == hidden
         {
             return starts.clone();
         }
-        let mut starts = Vec::with_capacity(self.document().lines.len() + 1);
-        let mut total = 0;
-        for line in 0..self.document().lines.len() {
-            starts.push(total);
-            if folding::hidden_range(hidden, line).is_none() {
-                total += self.word_wrap.view_line_count_of(line);
-            }
-        }
-        starts.push(total);
-        let starts = Rc::new(starts);
+        let starts = Rc::new(ViewStarts::new(&self.word_wrap, hidden));
         *self.word_wrap.starts.borrow_mut() = Some((hidden.to_vec(), starts.clone()));
         starts
     }
 
     pub(super) fn wrapped_view_line_count(&self) -> usize {
-        *self.view_starts().last().expect("the starts end with the count")
+        self.view_starts().0.summary().view
     }
 
     /// The first view line of model line `line`; a hidden line shows on its fold's line.
     pub(super) fn wrapped_view_line(&self, line: usize) -> usize {
         let shown = self.folding.model_line(self.folding.view_line(line));
-        self.view_starts()[shown]
+        self.view_starts().view_line(shown)
     }
 
     pub(super) fn wrapped_model_line(&self, view_line: usize) -> usize {
-        let starts = self.view_starts();
-        let line_count = self.document().lines.len();
-        let view_line = view_line.min(starts[line_count].saturating_sub(1));
-        starts[..line_count].partition_point(|&start| start <= view_line) - 1
+        self.view_starts().model_line(view_line)
     }
 
     /// The last view line of model line `line`, the first when it does not wrap or is hidden. A line past the end
@@ -620,24 +841,24 @@ impl OpenEditor {
 
     /// `MoveOperations.vertical` over view lines: keeps the visible column of the view line, plus the leftover,
     /// and goes to the document's edge when there is no view line to go to.
-    fn vertical_in_view(&self, position: Position, row_end: bool, leftover: isize, down: bool) -> (Position, isize, bool) {
+    fn vertical_in_view(&self, position: Position, row_end: bool, leftover: isize, down: bool, count: usize) -> (Position, isize, bool) {
         let view_line = self.position_view_line(position, row_end);
         let segment = self.segment(view_line);
         let visible = self.segment_visible_column(segment, position.column).round() as isize + leftover;
         let last = self.last_shown_position();
         let was_at_edge = if down { position == last } else { position == Position::default() };
         let (moved, moved_end) = match (down, view_line) {
-            (true, line) if line + 1 >= self.view_line_count() => (last, false),
-            (false, 0) => (Position::default(), false),
-            _ => self.segment_column(if down { view_line + 1 } else { view_line - 1 }, visible.max(0) as f32),
+            (true, line) if line + count >= self.view_line_count() => (last, false),
+            (false, line) if line < count => (Position::default(), false),
+            _ => self.segment_column(if down { view_line + count } else { view_line - count }, visible.max(0) as f32),
         };
         let moved_view_line = self.position_view_line(moved, moved_end);
         let moved_visible = self.segment_visible_column(self.segment(moved_view_line), moved.column).round() as isize;
         (moved, if was_at_edge { 0 } else { visible - moved_visible }, moved_end)
     }
 
-    /// `cursorUp`/`cursorDown` with wrapped lines.
-    pub(super) fn move_vertically_in_view(&mut self, down: bool, select: bool) {
+    /// `cursorUp`/`cursorDown` and the page moves with wrapped lines: `count` view lines.
+    pub(super) fn move_vertically_in_view(&mut self, down: bool, select: bool, count: usize) {
         let mut selections = Vec::new();
         let mut leftovers = Vec::new();
         let mut row_ends = Vec::new();
@@ -648,7 +869,7 @@ impl OpenEditor {
                 (false, false) => (selection.start(), false),
                 (false, true) => (selection.end(), false),
             };
-            let (head, leftover, row_end) = self.vertical_in_view(from, from_end, head_leftover, down);
+            let (head, leftover, row_end) = self.vertical_in_view(from, from_end, head_leftover, down, count);
             if row_end {
                 row_ends.push(head);
             }

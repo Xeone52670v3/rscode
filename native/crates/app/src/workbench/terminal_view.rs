@@ -168,6 +168,12 @@ pub(super) struct HostTerminals {
     /// `$startSendingCommandEvents`: finished commands go to the host (`onDidExecuteTerminalCommand`).
     pub command_events: bool,
     pub environment_collections: EnvironmentCollections,
+    /// `_persistCollectionsEventually`: the write at the end of the second after the last one, when one waits.
+    pub persist_collections: Option<gpui::Task<()>>,
+    /// When the collections were last handed to a write.
+    pub collections_persisted: Option<std::time::Instant>,
+    /// The serialized collections a background write has yet to store.
+    pub collections_to_write: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub reported: HashMap<u32, super::terminal_host::Reported>,
     /// `$registerProfileProvider`: the extension and profile id of each provider.
     pub profile_providers: Vec<(String, String)>,
@@ -837,11 +843,11 @@ impl Workbench {
     /// and a canceled pick creates no terminal.
     fn create_new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace().filter(|workspace| workspace.folders.len() > 1).cloned() else {
-            return self.create_terminal(None, false, window, cx);
+            return self.create_terminal_at_default_location(None, window, cx);
         };
         let pairs = shrink_workspace_folder_cwd_pairs(workspace.folders.iter().filter_map(|folder| self.workspace_folder_cwd(folder)).collect());
         if let [pair] = pairs.as_slice() {
-            return self.create_terminal_in(pair.cwd.clone(), window, cx);
+            return self.create_terminal_at_default_location(Some(pair.cwd.clone()), window, cx);
         }
         let mut entries = Vec::new();
         for (index, pair) in pairs.iter().enumerate() {
@@ -861,9 +867,22 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             let Ok(Ok(Value::Number(index))) = picked.await else { return };
             let Some(pair) = index.as_u64().and_then(|index| pairs.into_iter().nth(index as usize)) else { return };
-            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.create_terminal_in(pair.cwd, window, cx));
+            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.create_terminal_at_default_location(Some(pair.cwd), window, cx));
         })
         .detach();
+    }
+
+    /// `createTerminal({ location: defaultLocation, cwd })`: terminalConfigurationService.ts `defaultLocation`, an
+    /// editor for `terminal.integrated.defaultLocation: "editor"`, else the panel.
+    fn create_terminal_at_default_location(&mut self, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setting("terminal.integrated.defaultLocation") != "editor" {
+            return self.create_terminal_with_cwd(None, false, cwd, window, cx);
+        }
+        match self.contributed_default_profile() {
+            // TerminalLocation.Editor
+            Some(contributed) => self.create_contributed_terminal(contributed, json!(2), cwd, window, cx),
+            None => self.create_terminal_editor_in(None, cwd, super::terminal_editor::EditorTarget::Active, window, cx),
+        }
     }
 
     /// terminalActions.ts `resolveWorkspaceFolderCwd`: `terminal.integrated.cwd` of the folder's resource, its variables
@@ -1034,6 +1053,8 @@ impl Workbench {
     /// becomes active after.
     pub(super) fn create_contributed_terminal(&mut self, profile: ContributedProfile, location: Value, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let activation = self.host.activate_by_event(&format!("onTerminalProfile:{}", profile.id));
+        // TerminalLocation.Editor, or `{ viewColumn }`
+        let in_editor = location == 2 || !location["viewColumn"].is_null();
         // An undefined option is no key over the RPC.
         let mut options = json!({ "location": location });
         for (key, value) in [("icon", profile.icon.clone()), ("color", profile.color.clone()), ("cwd", cwd.map(|cwd| cwd.to_string_lossy().into_owned()))] {
@@ -1060,7 +1081,13 @@ impl Workbench {
                     return;
                 }
                 if let Some(&last) = workbench.terminal_view.group_instances().concat().last() {
-                    workbench.terminal_view.set_active(last);
+                    // The panel and the editors share a focus handle: `set_active` would send the keys of the terminal
+                    // editor to the panel.
+                    if in_editor {
+                        workbench.terminal_view.select_panel_instance(last);
+                    } else {
+                        workbench.terminal_view.set_active(last);
+                    }
                     cx.notify();
                 }
             });
@@ -1618,8 +1645,16 @@ impl Workbench {
         context.insert("terminalTextSelected".into(), json!(selected));
         context.insert("terminalTextSelectedInFocused".into(), json!(focused && selected));
         context.insert("terminalSplitPaneActive".into(), json!(focused && view.groups.get(view.active_group).is_some_and(|group| group.instances.len() > 1)));
-        let alt_buffer = view.active_instance_id().and_then(|id| view.instance(id)).is_some_and(|instance| instance.term.mode().contains(TermMode::ALT_SCREEN));
+        let active = view.active_instance_id().and_then(|id| view.instance(id));
+        let alt_buffer = active.is_some_and(|instance| instance.term.mode().contains(TermMode::ALT_SCREEN));
         context.insert("terminalAltBufferActive".into(), json!(alt_buffer));
+        // terminalInstance.ts `_setShellIntegrationContextKey`, reset on blur: the focused terminal's shell
+        // integration status is `VSCode`.
+        context.insert("terminalShellIntegrationEnabled".into(), json!(focused && active.is_some_and(|instance| instance.shell_integration.vscode)));
+        // terminalInstance.ts `setShellType`: the detected shell, reset while unknown; the port's is the active terminal's.
+        if let Some(shell_type) = active.and_then(|instance| instance.shell_type) {
+            context.insert("terminalShellType".into(), json!(shell_type));
+        }
         context.insert("terminal.active".into(), json!(true));
         self.terminal_suggest_context(context);
         if self.terminal_view_visible() {
@@ -2181,7 +2216,6 @@ impl Workbench {
             .min_w_0()
             .h_full()
             .relative()
-            .cursor_text()
             .when(border_left, |pane| pane.border_l_1().border_color(border))
             .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| entity.update(cx, |workbench, cx| workbench.paint_terminal_pane(id, bounds, window, cx))).size_full())
             .child(self.terminal_scrollbar(id, cx))

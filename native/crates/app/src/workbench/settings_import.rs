@@ -1,9 +1,9 @@
-//! `workbench.action.importSettings` and its first-run offer (port feature, Artur): pick an installed VS Code,
+//! `workbench.action.importSettings` and its first-run offer (port feature, Artur): pick an installed VS Code (Stable or Insiders),
 //! Cursor or VSCodium, see what will be imported, and write it into the current profile; the extensions are
 //! installed again from Open VSX, and the ones Open VSX cannot give are copied from that editor's extensions folder.
 
 use exthost::extension_management::Job;
-use gpui::{Context, Window};
+use gpui::{AppContext, Context, Window};
 use serde_json::Value;
 
 use super::Workbench;
@@ -34,7 +34,7 @@ impl Workbench {
             return;
         }
         self.application_storage.lock().unwrap().set(OFFERED_KEY, "true".into());
-        let reply = self.prompt_notification(Severity::Info, "Import settings, keyboard shortcuts, snippets and extensions from VS Code, Cursor or VSCodium?", &["Import", "Not Now"]);
+        let reply = self.prompt_notification(Severity::Info, "Import settings, keyboard shortcuts, snippets and extensions from VS Code (Stable or Insiders), Cursor or VSCodium?", &["Import", "Not Now"]);
         cx.spawn_in(window, async move |workbench, cx| {
             let Ok(Ok(Value::Number(choice))) = reply.await else { return };
             if choice.as_u64() == Some(0) {
@@ -47,7 +47,7 @@ impl Workbench {
     fn pick_settings_import_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sources = import_sources();
         if sources.is_empty() {
-            self.notify_error("No VS Code, Cursor or VSCodium user data was found.");
+            self.notify_error("No VS Code (Stable or Insiders), Cursor or VSCodium user data was found.");
             return;
         }
         let mut input = QuickInput::new(0, Kind::QuickPick);
@@ -65,9 +65,25 @@ impl Workbench {
         .detach();
     }
 
-    /// What will be imported, all checked; the unchecked parts are left out.
     fn pick_settings_import_contents(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
-        let import = settings_import::read(&source);
+        let Some(generation) = self.quick_inputs.idle_generation() else { return };
+        let profile = self.user_data_profiles.state.as_ref().map(|state| state.current.id.clone());
+        let read_source = source.clone();
+        cx.spawn_in(window, async move |workbench, cx| {
+            // File reads, including a possibly busy source SQLite database, must not block the workbench.
+            let import = cx.background_spawn(async move { settings_import::read(&read_source) }).await;
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                let current_profile = workbench.user_data_profiles.state.as_ref().map(|state| state.current.id.as_str());
+                if workbench.quick_inputs.idle_generation() == Some(generation) && current_profile == profile.as_deref() {
+                    workbench.show_settings_import_contents(source, import, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What will be imported, all checked; the unchecked parts are left out.
+    fn show_settings_import_contents(&mut self, source: Source, import: Import, window: &mut Window, cx: &mut Context<Self>) {
         let parts = [
             (crate::nls::localize_key(Some("vs/workbench/services/userDataProfile/browser/settingsResource#settings"), "Settings").into_owned(), import.settings.len()),
             (crate::nls::localize_key(Some("vs/workbench/services/userDataProfile/browser/keybindingsResource#keybindings"), "Keyboard Shortcuts").into_owned(), import.keybindings.len()),
@@ -231,7 +247,17 @@ pub(super) mod tests {
             workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), user.join("keybindings.json"));
             workbench
         });
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.pick_settings_import_contents(source.clone(), window, cx);
+            assert!(workbench.quick_inputs.current().is_none(), "the source read must not open the preview synchronously");
+            drop(workbench.choose(QuickInput::new(0, Kind::QuickPick), window, cx));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().is_none()), "a newer picker supersedes the deferred preview");
+
         workbench.update_in(cx, |workbench, window, cx| workbench.pick_settings_import_contents(source, window, cx));
+        cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         let keybindings = workbench.read_with(cx, |workbench, _| workbench.user_data_profiles.state.as_ref().unwrap().current.keybindings_resource.clone());

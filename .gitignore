@@ -4,6 +4,10 @@
 /upstream
 /native/target
 /out-exthost/
+/port/extensions/*/node_modules
 /node_modules
 /port/results/raw
 /result
+
+*.vsix
+/registry/out/

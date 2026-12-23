@@ -31,7 +31,7 @@ use crate::webview::{self, Webview, WebviewEvent};
 /// `Schemas.walkThrough`, the scheme of `GettingStartedInput.RESOURCE` and of the Editor Playground.
 pub const WALKTHROUGH_SCHEME: &str = "walkThrough";
 /// `GettingStartedInput.RESOURCE`'s authority, the document path of the Welcome page.
-const GETTING_STARTED_PATH: &str = "vscode_getting_started_page";
+pub const GETTING_STARTED_PATH: &str = "vscode_getting_started_page";
 const STARTUP_EDITOR_KEY: &str = "workbench.startupEditor";
 /// startupPage.ts `restoreWalkthroughsConfigurationKey`.
 const RESTORE_KEY: &str = "workbench.welcomePage.restorableWalkthroughs";
@@ -242,6 +242,13 @@ impl Workbench {
         self.welcome.pending_events.push(format!("onCommand:{id}"));
     }
 
+    /// After a change of the editors: the titles the host's tab model shows for the Welcome page and the Editor
+    /// Playground, read as `_buildTabObject` reads `getName` (a walkthrough's title fires no `onDidChangeLabel`).
+    pub(super) fn sync_walkthrough_tabs(&mut self) {
+        let tabs = self.editors.all_tabs().filter(|editor| editor.document().scheme == WALKTHROUGH_SCHEME).map(|editor| (editor.document().path.clone(), self.walkthrough_editor_name(&editor.document().path))).collect();
+        self.host.walkthrough_tabs = tabs;
+    }
+
     /// `GettingStartedInput.getName`.
     pub(super) fn walkthrough_editor_name(&self, path: &Path) -> String {
         // editorWalkThrough.ts `inputOptions.name`.
@@ -433,6 +440,10 @@ impl Workbench {
         let mut context = self.key_context(window);
         walkthroughs::platform_context(&mut context);
         context
+    }
+
+    pub(super) fn welcome_page_focused(&self, window: &Window) -> bool {
+        self.welcome.focus.as_ref().is_some_and(|focus| focus.is_focused(window))
     }
 
     fn welcome_page_active(&self) -> bool {
@@ -1377,7 +1388,7 @@ impl Workbench {
         }
         let (html, roots, checked_on) = self.media_html(&media);
         let events = self.welcome_webview_events(window, cx);
-        let pre = self.app_root.join("src/vs/workbench/contrib/webview/browser/pre");
+        let pre = webview::pre_dir(&self.app_root);
         let mut webview = Webview::new(window, WEBVIEW_ID, WEBVIEW_ORIGIN, "", pre, webview::file_roots(&roots), events);
         let label = self.color_themes.iter().find(|entry| entry.settings_id == self.theme.settings_id).map_or(self.theme.settings_id.clone(), |entry| entry.label.clone());
         webview.send("styles", webview::theme_data(&self.theme, &label, &self.setting("editor"), self.setting("accessibility.underlineLinks") == true, self.is_motion_reduced()));
@@ -1840,6 +1851,45 @@ mod tests {
         assert_eq!((cx.debug_bounds(step_word).is_some(), cx.debug_bounds("welcome-left-column").is_some()), (false, true), "categories shown");
     }
 
+    /// gettingStartedInput.ts: the Welcome page is no text editor input. The host gets no document, no text editor and
+    /// no `onLanguage` activation for it, so `window.activeTextEditor` stays undefined in an empty window (an extension
+    /// that roots itself at the active file's folder took `/` there, rscode#535). Its tab is an `UnknownInput` with
+    /// the page's own editor id and name (mainThreadEditorTabs.ts `_buildTabObject`).
+    #[gpui::test]
+    fn the_welcome_page_is_no_text_document_for_extensions(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        workbench.update_in(cx, |workbench, window, cx| workbench.open_welcome_page(false, window, cx));
+        cx.run_until_parked();
+        let messages: Vec<crate::host_sync::HostMessage> = receiver.try_iter().collect();
+        let activations: Vec<&Value> = messages.iter().filter(|message| message.method == "$activateByEvent").map(|message| &message.args[0]).collect();
+        assert!(!activations.iter().any(|event| event.as_str().is_some_and(|event| event.starts_with("onLanguage"))), "{activations:?}");
+        let deltas: Vec<&Value> = messages.iter().filter(|message| message.method == "$acceptDocumentsAndEditorsDelta").map(|message| &message.args[0]).collect();
+        assert!(deltas.iter().all(|delta| delta.get("addedDocuments").is_none() && delta.get("addedEditors").is_none() && delta["newActiveEditor"].is_null()), "{deltas:?}");
+        let tabs: Vec<&Value> = messages
+            .iter()
+            .flat_map(|message| match message.method {
+                "$acceptEditorTabModel" => message.args[0].as_array().into_iter().flatten().flat_map(|group| group["tabs"].as_array().into_iter().flatten()).collect(),
+                "$acceptTabOperation" => vec![&message.args[0]["tabDto"]],
+                _ => Vec::new(),
+            })
+            .collect();
+        let tab = tabs.last().expect("the host has the page's tab");
+        assert_eq!(tab["id"], json!("0~workbench.editors.gettingStartedInput-workbench.editors.gettingStartedInput-walkThrough://vscode_getting_started_page "));
+        assert_eq!((&tab["label"], &tab["input"], &tab["editorId"]), (&json!("Welcome"), &json!({ "kind": 0 }), &json!("workbench.editors.gettingStartedInput")));
+        // ExtHostEditors would throw `unknown text editor` on a property change of an editor it was never given.
+        workbench.update(cx, |workbench, _| {
+            let editor = workbench.editors.active().expect("the page is the active editor");
+            assert!(!workbench.host.send_options(editor, json!({ "tabSize": 2 })));
+            workbench.host.send_selection(editor, "keyboard");
+            workbench.host.send_visible_ranges(&workbench.editors);
+        });
+        let sent: Vec<&str> = receiver.try_iter().map(|message| message.method).collect();
+        assert!(sent.iter().all(|method| !method.starts_with("$acceptEditorPropertiesChanged")), "{sent:?}");
+    }
+
     /// gettingStarted.css `.gettingStartedContainer:focus-visible`: the focused page draws its focus outline.
     #[gpui::test]
     fn getting_started_page_draws_its_focus_outline_while_focused(cx: &mut gpui::TestAppContext) {
@@ -1856,6 +1906,26 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("welcome-focus-outline").is_none());
+    }
+
+    /// gettingStarted.ts `inWelcomeContext`, set in the page's scoped context: `inWelcome` holds while the focus is in
+    /// the page, where Escape runs `welcome.goBack`.
+    #[gpui::test]
+    fn the_focused_getting_started_page_is_in_welcome(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let in_welcome = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, _| workbench.key_context(window).get("inWelcome").cloned());
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_welcome_page(false, window, cx);
+            let focus = workbench.welcome.focus.clone().expect("the page has its focus handle");
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(in_welcome(cx), Some(json!(true)));
+        workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+        cx.run_until_parked();
+        assert_eq!(in_welcome(cx), None);
     }
 
     #[gpui::test]

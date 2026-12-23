@@ -40,6 +40,41 @@ impl MirrorText {
     }
 }
 
+/// The tree of one model version with its text, the backend's mirror, read on the background: the published tree
+/// while the mirror holds its version, a parse of the mirror when it holds the version and no tree is published,
+/// else the tree once the background publishes it. Nothing once the mirror moved on to a newer version.
+pub struct TreeText {
+    grammar: Arc<TreeSitterGrammar>,
+    mirror: Arc<Mutex<MirrorText>>,
+    published: Option<Arc<ParsedTree>>,
+    publication: Option<futures::channel::oneshot::Receiver<Arc<ParsedTree>>>,
+    version: u64,
+}
+
+impl TreeText {
+    pub async fn read<R>(mut self, read: impl Fn(&ParsedTree, &MirrorText) -> R) -> Option<R> {
+        {
+            let mirror = lock(&self.mirror);
+            if mirror.version == self.version {
+                let parsed = match self.published.take() {
+                    Some(parsed) => parsed,
+                    None => {
+                        let tree = TreeSitterTree::new(self.grammar.load().ok()?, self.version).ok()?;
+                        tree.parse(&mirror.text, self.version).ok()??.tree
+                    }
+                };
+                return Some(read(&parsed, &mirror));
+            }
+            if mirror.version > self.version {
+                return None;
+            }
+        }
+        let parsed = self.publication.take()?.await.ok()?;
+        let mirror = lock(&self.mirror);
+        (mirror.version == self.version && parsed.version_id() == self.version).then(|| read(&parsed, &mirror))
+    }
+}
+
 /// The model's lines as the tree reads them, joined by `\n`, each line's start found when a read first reaches it: the
 /// text of a tree of the model's version on the main thread, without the background's mirror.
 pub struct LinesText<'a> {
@@ -188,7 +223,7 @@ struct ScopeSet {
 /// The token ids of one document. Id 0 is the base scope alone, the token of text no capture covers. A theme
 /// change needs nothing here: the style is looked up when a line is drawn.
 struct ScopeSets {
-    base_scope: &'static str,
+    base_scope: std::borrow::Cow<'static, str>,
     language: Rc<str>,
     ids: HashMap<ScopeKey, u32>,
     sets: Vec<ScopeSet>,
@@ -196,7 +231,7 @@ struct ScopeSets {
 
 impl ScopeSets {
     fn new(grammar: &TreeSitterGrammar) -> Self {
-        let mut sets = ScopeSets { base_scope: treesitter::base_scope(grammar.language_id), language: Rc::from(grammar.language_id), ids: HashMap::new(), sets: Vec::new() };
+        let mut sets = ScopeSets { base_scope: grammar.zed.as_ref().map_or_else(|| treesitter::base_scope(&grammar.language_id).into(), |zed| zed.scope.clone().into()), language: Rc::from(grammar.language_id.as_str()), ids: HashMap::new(), sets: Vec::new() };
         sets.intern(&(Vec::new(), false));
         sets
     }
@@ -206,7 +241,7 @@ impl ScopeSets {
             return id;
         }
         let (scopes, bracket) = key;
-        let names: Vec<&str> = if scopes.is_empty() { vec![self.base_scope] } else { scopes.iter().map(|scope| &**scope).collect() };
+        let names: Vec<&str> = if scopes.is_empty() { vec![&self.base_scope] } else { scopes.iter().map(|scope| &**scope).collect() };
         let mut stack: Option<Rc<ScopeStack>> = None;
         for name in names {
             stack = Some(Rc::new(ScopeStack { parent: stack, scope_name: name.to_string(), language: Some(self.language.clone()), token_type: None }));
@@ -274,7 +309,7 @@ pub struct TreeSitterJob {
 
 enum Work {
     /// `TreeSitterTree`'s creation with its grammar, and `_parseAndTokenizeViewPort`'s guess for the lines in view.
-    Start { edits: Vec<ContentChange>, grammar: &'static TreeSitterGrammar },
+    Start { edits: Vec<ContentChange>, grammar: Arc<TreeSitterGrammar> },
     /// `_parseAndTokenizeViewPort` for lines that came into view without tokens before the accurate ones.
     Guess { edits: Vec<ContentChange>, tree: Arc<TreeSitterTree> },
     /// `handleContentChange`'s parse, then `_handleTreeUpdate` of the ranges it changed.
@@ -324,7 +359,7 @@ impl TreeSitterJob {
         let outcome = match work {
             Work::Start { edits, grammar } => {
                 mirror.apply_edits(&edits, version);
-                match start(grammar, &mirror, version, viewport) {
+                match start(&grammar, &mirror, version, viewport) {
                     Ok((tree, guess)) => Outcome::Started(tree, guess),
                     Err(error) => Outcome::Failed(error),
                 }
@@ -395,7 +430,8 @@ fn tokenize_next(parsed: &ParsedTree, mirror: &TextBuffer, mut chunks: Vec<Range
 /// The tree-sitter half of a document's `Tokenization`: the tree, the offset token store and the job loop's state.
 pub struct TreeSitterBackend {
     id: u64,
-    grammar: &'static TreeSitterGrammar,
+    pub(super) grammar: Arc<TreeSitterGrammar>,
+    tree_waiters: Vec<futures::channel::oneshot::Sender<Arc<ParsedTree>>>,
     mirror: Arc<Mutex<MirrorText>>,
     offsets: LineOffsets,
     tokens: TreeSitterTokens,
@@ -437,12 +473,13 @@ pub struct Accepted {
 
 impl TreeSitterBackend {
     /// The one copy of the document's text the backend makes, into its mirror.
-    pub fn new(grammar: &'static TreeSitterGrammar, lines: &[String]) -> Self {
+    pub fn new(grammar: Arc<TreeSitterGrammar>, lines: &[String]) -> Self {
         let mirror = MirrorText::new(lines);
         let text_length = mirror.text.len();
         TreeSitterBackend {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            scope_sets: ScopeSets::new(grammar),
+            tree_waiters: Vec::new(),
+            scope_sets: ScopeSets::new(&grammar),
             grammar,
             mirror: Arc::new(Mutex::new(mirror)),
             offsets: LineOffsets::new(lines),
@@ -468,7 +505,7 @@ impl TreeSitterBackend {
 
     /// A backend of the same grammar over `lines` from scratch: `resetTokenization`.
     pub fn restart(&mut self, lines: &[String]) {
-        *self = TreeSitterBackend::new(self.grammar, lines);
+        *self = TreeSitterBackend::new(self.grammar.clone(), lines);
     }
 
     /// Whether the document has the line count the backend's edits gave it. Every edit reaches the backend, so a
@@ -495,6 +532,17 @@ impl TreeSitterBackend {
         self.tree.as_ref()?.parsed().filter(|parsed| parsed.version_id() == self.version)
     }
 
+    /// The tree of the model's version with its text, for a reader on the background.
+    pub fn tree_text(&mut self) -> TreeText {
+        let published = self.published_tree();
+        let publication = (published.is_none() && self.error.is_none()).then(|| {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            self.tree_waiters.push(sender);
+            receiver
+        });
+        TreeText { grammar: self.grammar.clone(), mirror: self.mirror.clone(), published, publication, version: self.version }
+    }
+
     /// `handleContentChanged` of the token store and `handleContentChange` of the tree for one edit at byte
     /// `start_byte` of line `start_line` that replaced `removed` by `inserted` (both joined by `\n`); `lines` are the
     /// lines after it.
@@ -502,6 +550,7 @@ impl TreeSitterBackend {
         let range_offset = self.offsets.start(start_line) + start_byte;
         let start = Point::new(start_line, start_byte);
         let change = ContentChange { range: TextRange::new(start, point_after(start, removed)), range_offset, range_length: removed.len(), text: inserted.to_string() };
+        self.tree_waiters.clear();
         self.version += 1;
         self.text_length = self.text_length + inserted.len() - removed.len();
         self.tokens.handle_content_changed(std::slice::from_ref(&change), self.version, self.text_length);
@@ -595,7 +644,7 @@ impl TreeSitterBackend {
                 return None;
             }
             self.started = true;
-            return Some(Work::Start { edits: edits(&mut self.pending), grammar: self.grammar });
+            return Some(Work::Start { edits: edits(&mut self.pending), grammar: self.grammar.clone() });
         };
         if std::mem::take(&mut self.guess_wanted) {
             return Some(Work::Guess { edits: edits(&mut self.pending), tree });
@@ -631,6 +680,7 @@ impl TreeSitterBackend {
         match result.outcome {
             Outcome::Failed(error) => {
                 eprintln!("[tree-sitter] {}: {error}", self.grammar.language_id);
+                self.tree_waiters.clear();
                 self.error = Some(error);
                 self.pending.clear();
                 self.shifts.clear();
@@ -656,6 +706,9 @@ impl TreeSitterBackend {
                     self.tokens.mark_for_refresh(start, end);
                 }
                 if current {
+                    for waiter in self.tree_waiters.drain(..) {
+                        let _ = waiter.send(update.tree.clone());
+                    }
                     self.retired = self.parsed.replace((update.version_id, update.tree)).map(|(_, tree)| tree);
                     accepted.rows.extend(chunk.map(|chunk| self.apply_chunk(chunk, result.version)));
                     self.chunks = rest;
@@ -727,8 +780,8 @@ fn capture_leaves(parsed: &ParsedTree, text: &TextBuffer) -> Vec<(String, String
 /// themes.test.contribution.ts `captureTreeSitterSyntaxTokens`: the leaves of `content` parsed by the tree-sitter
 /// grammar `tree_sitter_grammar` gives `language`, each as `{ c, t, r }` with `r` the color of its captures in each of
 /// `themes` explained by the rule that gives it; empty without a tree-sitter grammar.
-pub fn capture_syntax_tokens(settings: &config::service::Settings, language: &str, content: &str, themes: &[(String, crate::theme::Theme)]) -> Result<Vec<serde_json::Value>, String> {
-    let Some(grammar) = crate::languages::tree_sitter_grammar(language, settings) else { return Ok(Vec::new()) };
+pub fn capture_syntax_tokens(grammar: Option<Arc<TreeSitterGrammar>>, content: &str, themes: &[(String, crate::theme::Theme)]) -> Result<Vec<serde_json::Value>, String> {
+    let Some(grammar) = grammar else { return Ok(Vec::new()) };
     let text = TextBuffer::new(content);
     let tree = TreeSitterTree::new(grammar.load()?, 1).map_err(|error| error.to_string())?;
     let parsed = tree.parse(&text, 1).map_err(|error| error.to_string())?.expect("no newer version").tree;

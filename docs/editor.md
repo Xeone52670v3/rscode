@@ -47,6 +47,7 @@ Undo is one service for the window (`app/src/undo_redo.rs`). A model pushes its 
 `app/src/workbench/editor_view.rs` draws the editor part: tabs, breadcrumbs and the code editor's view parts in upstream's order (margin, current line, selections, indent guides, text, cursors, overview ruler). `app/src/editor/view.rs` computes the viewport: which lines are in view, the scroll size, reveal. The minimap is `app/src/editor/minimap.rs`.
 
 - The view shapes and draws only the lines in view (`app/src/workbench/editor_view.rs::editor_lines`).
+- Non-ASCII lines cache shaped glyph cluster positions (`app/src/editor/injected_text.rs::ShapedLineCache`) measured with GPUI (`app/src/workbench/editor_view/injected_text_view.rs::measure_line_text_x`) so cursor placement, selections, word wrapping and hit-testing follow shaped clusters while basic ASCII lines keep monospace column math.
 - Injected text (inlay hints, ghost text, color boxes) moves every later x of its line. Every column-to-x conversion goes through the line layout of `app/src/editor/injected_text.rs`.
 - Text input from the OS (IME, dead keys) arrives through GPUI's input handler in `app/src/workbench/text_input.rs`, after keybindings.
 - A scroll of the editor notifies only the editor part view ([workbench.md](workbench.md), "Layout").

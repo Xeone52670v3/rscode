@@ -402,14 +402,19 @@ pub trait Visitor {
 
 /// `visit(text, visitor, options)`. Returns false when the text holds no value.
 pub fn visit(text: &str, visitor: &mut dyn Visitor, options: ParseOptions) -> bool {
-    let mut parser = Parser { scanner: Scanner::new(text, false), visitor, options };
+    let mut parser = Parser { scanner: Scanner::new(text, false), visitor, options, depth: 0 };
     parser.run()
 }
+
+/// Caps JSONC nesting so a deeply nested file cannot overflow the Rust stack and abort the process on open.
+/// See port/notes.md "JSONC nesting depth cap" for the bound and what happens to the partial value (#819).
+const MAX_DEPTH: usize = 128;
 
 struct Parser<'a, 'v> {
     scanner: Scanner<'a>,
     visitor: &'v mut dyn Visitor,
     options: ParseOptions,
+    depth: usize,
 }
 
 impl Parser<'_, '_> {
@@ -590,8 +595,35 @@ impl Parser<'_, '_> {
         true
     }
 
+    // json.ts recovers at the next comma or close token. At the cap those can
+    // belong to the rejected value, so consume it before resuming the parent.
+    fn skip_overdeep_value(&mut self) -> bool {
+        use SyntaxKind::*;
+        let mut open = match self.token() {
+            OpenBracketToken | OpenBraceToken => 1usize,
+            StringLiteral | NumericLiteral | TrueKeyword | FalseKeyword | NullKeyword => 0,
+            _ => return false,
+        };
+        self.error(ParseErrorCode::ValueExpected, &[], &[]);
+        self.scan_next();
+        while open > 0 {
+            match self.token() {
+                OpenBracketToken | OpenBraceToken => open += 1,
+                CloseBracketToken | CloseBraceToken => open -= 1,
+                Eof => break,
+                _ => {}
+            }
+            self.scan_next();
+        }
+        true
+    }
+
     fn parse_value(&mut self) -> bool {
-        match self.token() {
+        if self.depth == MAX_DEPTH {
+            return self.skip_overdeep_value();
+        }
+        self.depth += 1;
+        let parsed = match self.token() {
             SyntaxKind::OpenBracketToken => self.parse_array(),
             SyntaxKind::OpenBraceToken => self.parse_object(),
             SyntaxKind::StringLiteral => {
@@ -599,7 +631,9 @@ impl Parser<'_, '_> {
                 true
             }
             _ => self.parse_literal(),
-        }
+        };
+        self.depth -= 1;
+        parsed
     }
 
     fn run(&mut self) -> bool {
@@ -799,6 +833,8 @@ impl Visitor for TreeBuilder<'_> {
         self.add(NodeType::String, offset, length, Value::String(name.to_owned()));
     }
     fn on_object_end(&mut self, offset: usize, length: usize) {
+        // A skipped final value leaves its property open without a comma.
+        self.ensure_property_complete(offset);
         self.end_container(offset, length);
     }
     fn on_array_begin(&mut self, offset: usize, _: usize) {
@@ -1020,6 +1056,51 @@ mod tests {
         assert_valid("[ [],  [ [] ]]", json!([[], [[]]]), default);
         assert_valid("[ 1, 2, 3 ]", json!([1, 2, 3]), default);
         assert_valid(r#"[ { "a": null } ]"#, json!([{ "a": null }]), default);
+    }
+
+    #[test]
+    fn nesting_accepts_128_arrays_and_truncates_the_129th() {
+        let expected = (1..128).fold(json!([]), |inner, _| Value::Array(vec![inner]));
+        for depth in [128, 129] {
+            let text = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            let mut errors = Vec::new();
+            let value = parse(&text, &mut errors, ParseOptions::default()).unwrap();
+            if depth == 128 {
+                assert!(errors.is_empty());
+            } else {
+                assert_eq!(errors, [ParseError { error: ParseErrorCode::ValueExpected, offset: 128, length: 1 }]);
+            }
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn nesting_skips_the_whole_object_and_preserves_siblings() {
+        let prefix = format!(r#"{{"before":1,"nested":{}{{"skip":"#, "[".repeat(126));
+        let skipped = r#"{"a":[{"text":"} ]"}], /* } */ "leak":2}"#;
+        let text = format!(r#"{prefix}{skipped}}}{},"after":3}}"#, "]".repeat(126));
+        let mut errors = Vec::new();
+        let value = parse(&text, &mut errors, ParseOptions::default()).unwrap();
+        let nested = (0..126).fold(json!({}), |inner, _| Value::Array(vec![inner]));
+        assert_eq!(value, json!({"before": 1, "nested": nested, "after": 3}));
+        assert_eq!(errors, [ParseError { error: ParseErrorCode::ValueExpected, offset: prefix.len(), length: 1 }]);
+
+        let mut tree_errors = Vec::new();
+        let tree = parse_tree(&text, &mut tree_errors, ParseOptions::default());
+        assert_eq!(tree_errors, errors);
+        let after = tree.find(tree.root, &[Segment::Key("after".into())]).unwrap();
+        assert_eq!(tree.node(after).value, json!(3));
+    }
+
+    #[test]
+    fn nesting_past_the_cap_is_a_recoverable_error_not_a_stack_overflow() {
+        // A malicious settings or workspace file nested far past any real config must become a parse error, not an
+        // uncatchable stack overflow that crashes the editor on open (#819).
+        let depth = super::MAX_DEPTH + 50;
+        let text = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let mut errors = Vec::new();
+        let _ = parse(&text, &mut errors, ParseOptions::default());
+        assert!(!errors.is_empty(), "over-deep nesting should record a parse error");
     }
 
     #[test]

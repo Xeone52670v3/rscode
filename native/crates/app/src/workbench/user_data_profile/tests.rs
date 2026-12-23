@@ -93,3 +93,22 @@ fn every_window_sees_a_profile_another_window_creates_and_removes(cx: &mut TestA
     cx.run_until_parked();
     assert_eq!(profile_names(second, cx), ["Default"]);
 }
+
+/// The palette and menus `set_running_extensions` rebuilds on an extension install, uninstall, enable,
+/// disable or host restart keep the items `profiles_changed` adds: the settings import item, each
+/// profile's open item and the Profiles menus (issue 1343).
+#[gpui::test]
+fn rebuilding_the_palette_keeps_the_profile_and_import_items(cx: &mut TestAppContext) {
+    profiles_service("palette-rebuild", cx);
+    let handle = cx.update(|cx| open_window(WindowRequest::default(), cx));
+    let palette_ids = |handle: WindowHandle<Workbench>, cx: &mut TestAppContext| {
+        handle.read_with(cx, |workbench, _| workbench.quick_access.menu.iter().map(|item| item.id.clone()).collect::<Vec<_>>()).unwrap()
+    };
+    assert!(palette_ids(handle, cx).iter().any(|id| id == "workbench.action.importSettings"), "the import item is in the palette at startup");
+    handle.update(cx, |workbench, _, cx| workbench.set_running_extensions(Vec::new(), cx)).unwrap();
+    let ids = palette_ids(handle, cx);
+    assert!(ids.iter().any(|id| id == "workbench.action.importSettings"), "the import item survives the rebuild: {ids:?}");
+    assert!(ids.iter().any(|id| id == "workbench.action.openProfile.Default"), "the profile item survives the rebuild: {ids:?}");
+    let has_profiles_menu = handle.read_with(cx, |workbench, _| workbench.menus.iter().any(|item| item.menu == crate::menus::MenuId::ProfilesMenu)).unwrap();
+    assert!(has_profiles_menu, "the Profiles menu survives the rebuild");
+}

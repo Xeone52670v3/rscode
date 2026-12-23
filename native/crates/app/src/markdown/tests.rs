@@ -30,6 +30,31 @@ fn tight_list_items_keep_one_paragraph() {
     assert_eq!(paragraph(&items[0][0]).text, "one two");
 }
 
+/// Every part of a link holds the one copy of its target, as each icon is a part.
+#[test]
+fn the_parts_of_a_link_share_its_target() {
+    let parsed = parse(&MarkdownString { value: "[$(a) one **two** $(b)$(c)](https://example.com)", is_trusted: &Value::Null, support_theme_icons: true, support_html: false });
+    let inline = paragraph(&parsed[0]);
+    assert_eq!((inline.spans.len(), inline.icon_links.len()), (3, 3), "{inline:?}");
+    let parts = inline.spans.iter().chain(inline.icon_links.iter().map(|(_, span)| span));
+    let targets: std::collections::HashSet<_> = parts.map(|span| span.link.as_deref().unwrap().as_ptr()).collect();
+    assert_eq!(targets.len(), 1);
+}
+
+/// An icon keeps its link alone: a copy of the style around it would repeat the color, of any length, per icon.
+#[test]
+fn a_links_icon_does_not_copy_the_style_around_it() {
+    let value = "<span style=\"color:#ff0000;background-color:#00ff00;\">[$(a) **one** $(b)](https://example.com)</span>";
+    let parsed = parse(&MarkdownString { value, is_trusted: &Value::Null, support_theme_icons: true, support_html: true });
+    let inline = paragraph(&parsed[0]);
+    assert!(inline.spans.iter().all(|span| span.html.color.as_deref() == Some("#ff0000")), "{inline:?}");
+    assert_eq!(inline.icon_links.len(), 2);
+    for (_, span) in &inline.icon_links {
+        assert_eq!((span.link.as_deref(), span.link_index), (Some("https://example.com"), 1));
+        assert_eq!(span.html, HtmlStyle::default());
+    }
+}
+
 #[test]
 fn drops_untrusted_command_links_and_html() {
     let parsed = blocks("[run](command:foo.bar) [web](https://example.com) <b>x</b>");

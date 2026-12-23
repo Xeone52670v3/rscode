@@ -7,7 +7,7 @@ use super::Workbench;
 use super::quick_access::Accept;
 use crate::commands::Outcome;
 use crate::fuzzy_scorer::{self, FuzzyScorerCache, ScorerItem};
-use crate::quick_input::{Button, Entry, Item};
+use crate::quick_input::{Button, Entry, Item, ItemActivation};
 
 /// `AllEditorsByAppearanceQuickAccess.PREFIX`.
 pub const ALL_PREFIX: &str = "edt ";
@@ -36,6 +36,21 @@ impl Workbench {
             self.commands.register(id, move |workbench, _, window, cx| {
                 workbench.leave_panel_group();
                 workbench.show_quick_access(prefix, false, false, window, cx);
+                Outcome::done()
+            });
+        }
+        // editorActions.ts `AbstractQuickAccessEditorAction`: the picker in quick navigation (Ctrl+Tab held, Tab
+        // again to move, Ctrl released to open), on the second item (the previous editor) unless it says otherwise.
+        let quick_navigations = [
+            ("workbench.action.quickOpenPreviousRecentlyUsedEditor", MRU_PREFIX, ItemActivation::Second),
+            ("workbench.action.quickOpenLeastRecentlyUsedEditor", MRU_PREFIX, ItemActivation::Second),
+            ("workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup", ACTIVE_GROUP_PREFIX, ItemActivation::Second),
+            ("workbench.action.quickOpenLeastRecentlyUsedEditorInGroup", ACTIVE_GROUP_PREFIX, ItemActivation::Last),
+        ];
+        for (id, prefix, activation) in quick_navigations {
+            self.commands.register(id, move |workbench, _, window, cx| {
+                workbench.leave_panel_group();
+                workbench.show_quick_access_navigating(prefix, id, activation, window, cx);
                 Outcome::done()
             });
         }

@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use super::Workbench;
 use crate::editor::{OpenEditor, Position};
 
+#[cfg(test)]
+mod tests;
+
 pub struct ExceptionWidget {
     pub model_uri: String,
     pub zone_id: u32,
@@ -108,26 +111,5 @@ fn exception_label(info: &Value) -> String {
     match info["id"].as_str().filter(|id| !id.is_empty()) {
         Some(id) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/exceptionWidget#exceptionThrownWithId", "Exception has occurred: {0}", &[id]),
         None => crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/exceptionWidget#exceptionThrown"), "Exception has occurred.").into_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::exception_label;
-
-    /// exceptionWidget.ts `exceptionThrownWithId` and `exceptionThrown`.
-    #[test]
-    fn exception_labels_follow_the_display_language_pack() {
-        let _pack = crate::nls::test_pack::set(json!({
-            "vs/workbench/contrib/debug/browser/exceptionWidget": {
-                "exceptionThrownWithId": "Ausnahme aufgetreten: {0}",
-                "exceptionThrown": "Ausnahme aufgetreten.",
-            },
-        }));
-        assert_eq!(exception_label(&json!({ "id": "ValueError" })), "Ausnahme aufgetreten: ValueError");
-        assert_eq!(exception_label(&json!({ "id": "" })), "Ausnahme aufgetreten.");
-        assert_eq!(exception_label(&json!({ "description": "boom" })), "Ausnahme aufgetreten.");
     }
 }

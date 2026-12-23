@@ -11,7 +11,11 @@
   &nbsp;·&nbsp;
   <a href="#translation">Translation</a>
   &nbsp;·&nbsp;
+  <a href="#cost"><b>Cost</b></a>
+  &nbsp;·&nbsp;
   <a href="#build">Build</a>
+  &nbsp;·&nbsp;
+  <a href="#sponsor-rscode"><b>Sponsor RSCode</b></a>
 </p>
 
 <p align="center">
@@ -24,23 +28,42 @@
 
 ![RSCode editing its own Rust source in the Dark Modern theme](port/assets/readme-editor.png)
 
+## Sponsor RSCode
+
+Does your team use RSCode or build extensions for VS Code? [Sponsor RSCode on GitHub](https://github.com/sponsors/rokartur) to help test extensions, catch performance regressions and ship releases for macOS, Linux and Windows.
+
+GitHub recorded over 27,000 downloads of [RSCode 1.151.0.4 packages](https://github.com/rokartur/rscode/releases/tag/v1.151.0.4), including updates. You can follow the work in the [compatibility ledger](port/ledger.md) and [release notes](https://github.com/rokartur/rscode/releases/latest).
+
+[Compare monthly sponsorships](https://rscode.app/sponsors/) · [Individual ($10)](https://github.com/sponsors/rokartur/sponsorships?tier_id=186546) supports testing and packaging. [Team ($100)](https://github.com/sponsors/rokartur/sponsorships?tier_id=700038) includes a linked team name here. [Company ($500)](https://github.com/sponsors/rokartur/sponsorships?tier_id=700039) includes a linked logo here.
+
+[Contact me on LinkedIn](https://linkedin.com/in/rokartur/en) to discuss a sponsorship or share your company URL and logo.
+
+### CodeRabbit Review Sponsor
+
+<a href="https://www.coderabbit.ai/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="port/assets/coderabbit-reverse-white.svg">
+    <img src="port/assets/coderabbit-primary-black.svg" alt="CodeRabbit" width="220">
+  </picture>
+</a>
+
 ## Coverage
 
 <!-- coverage:start -->
-![655 of 682 items done. 416 of the 442 parts of VS Code 1.151.0 the port covers match upstream 1:1.](port/assets/coverage.svg)
+![659 of 683 items done. 419 of the 442 parts of VS Code 1.151.0 the port covers match upstream 1:1.](port/assets/coverage.svg)
 
-The [ledger](port/ledger.md) tracks 442 parts and 240 milestone tasks. 1 work item is still open: 1 for Windows. A part matches VS Code 1:1 when upstream tests or a named check against VS Code pass. The count excludes 156 parts left out by design.
+The [ledger](port/ledger.md) tracks 442 parts and 241 milestone tasks. 1 work item is still open: 1 for Windows. A part matches VS Code 1:1 when upstream tests or a named check against VS Code pass. The count excludes 156 parts left out by design.
 
-<details><summary>26 parts with open gaps · Area and milestone details</summary>
+<details><summary>23 parts with open gaps · Area and milestone details</summary>
 
 Each part counts once, even when several issues describe its gaps.
 
-- `workbench/contrib/webview` · 8 gaps · [#595](https://github.com/rokartur/rscode/issues/595), [#444](https://github.com/rokartur/rscode/issues/444), [#414](https://github.com/rokartur/rscode/issues/414), [#402](https://github.com/rokartur/rscode/issues/402), [#864](https://github.com/rokartur/rscode/issues/864), [#366](https://github.com/rokartur/rscode/issues/366)
+- `workbench/contrib/webview` · 9 gaps · [#595](https://github.com/rokartur/rscode/issues/595), [#444](https://github.com/rokartur/rscode/issues/444), [#414](https://github.com/rokartur/rscode/issues/414), [#402](https://github.com/rokartur/rscode/issues/402), [#864](https://github.com/rokartur/rscode/issues/864), [#366](https://github.com/rokartur/rscode/issues/366)
 - `editor/browser` · 5 gaps · [#526](https://github.com/rokartur/rscode/issues/526), [#477](https://github.com/rokartur/rscode/issues/477), [#455](https://github.com/rokartur/rscode/issues/455), [#421](https://github.com/rokartur/rscode/issues/421), [#420](https://github.com/rokartur/rscode/issues/420)
-- `platform/globalKeybindings` · 2 gaps
 - `workbench/contrib/codeEditor` · 2 gaps · [#370](https://github.com/rokartur/rscode/issues/370), [#326](https://github.com/rokartur/rscode/issues/326)
 - `workbench/contrib/scm` · 2 gaps
-- `workbench/parts/editor` · 2 gaps · [#601](https://github.com/rokartur/rscode/issues/601), [#341](https://github.com/rokartur/rscode/issues/341)
+- `workbench/contrib/terminal` · 2 gaps · [#897](https://github.com/rokartur/rscode/issues/897)
+- `workbench/parts/editor` · 2 gaps · [#601](https://github.com/rokartur/rscode/issues/601)
 - `workbench/parts/titlebar` · 2 gaps · [#282](https://github.com/rokartur/rscode/issues/282), [#564](https://github.com/rokartur/rscode/issues/564)
 - `workbench/services/views` · 2 gaps · [#464](https://github.com/rokartur/rscode/issues/464), [#634](https://github.com/rokartur/rscode/issues/634)
 - `extension/typescript-language-features` · 1 gap · [#422](https://github.com/rokartur/rscode/issues/422)
@@ -49,12 +72,9 @@ Each part counts once, even when several issues describe its gaps.
 - `platform/dialogs` · 1 gap · [#394](https://github.com/rokartur/rscode/issues/394)
 - `platform/environment` · 1 gap · [#352](https://github.com/rokartur/rscode/issues/352)
 - `platform/files` · 1 gap · [#301](https://github.com/rokartur/rscode/issues/301)
-- `platform/launch` · 1 gap · [#161](https://github.com/rokartur/rscode/issues/161)
 - `platform/window` · 1 gap · [#393](https://github.com/rokartur/rscode/issues/393)
-- `platform/workspaces` · 1 gap · [#368](https://github.com/rokartur/rscode/issues/368)
 - `seam/bun-runtime` · 1 gap · [#226](https://github.com/rokartur/rscode/issues/226)
 - `workbench/contrib/markers` · 1 gap · [#451](https://github.com/rokartur/rscode/issues/451)
-- `workbench/contrib/terminal` · 1 gap · [#897](https://github.com/rokartur/rscode/issues/897)
 - `workbench/contrib/testing` · 1 gap · [#466](https://github.com/rokartur/rscode/issues/466)
 - `workbench/parts/views` · 1 gap · [#452](https://github.com/rokartur/rscode/issues/452)
 - `workbench/services/contextmenu` · 1 gap · [#716](https://github.com/rokartur/rscode/issues/716)
@@ -66,7 +86,7 @@ Each part counts once, even when several issues describe its gaps.
 
 - Built-in extensions: languages, themes, Git, Markdown, npm · 89 verified, 1 with gaps, 6 left out
 - Workbench features: debug, Git, terminal, search, settings, extensions view · 67 verified, 6 with gaps, 34 left out
-- Platform services: files, configuration, keybindings, windows, updates · 62 verified, 7 with gaps, 43 left out
+- Platform services: files, configuration, keybindings, windows, updates · 65 verified, 4 with gaps, 43 left out
 - Workbench services: editors, views, layout, themes, storage · 62 verified, 5 with gaps, 30 left out
 - Extension API: the calls extensions make into the editor · 57 verified, 2 with gaps, 31 left out
 - Editor features: find, folding, suggest, hover, multi-cursor · 57 verified, 0 with gaps, 3 left out
@@ -80,7 +100,7 @@ Each part counts once, even when several issues describe its gaps.
 **Milestone tasks**
 
 - M24 Windows · 36 of 37 done
-- M23 Linux · 38 of 38 done
+- M23 Linux · 39 of 39 done
 - M21 uplift · 54 of 54 done
 - M29 uplift · 72 of 72 done
 - M33 uplift · 39 of 39 done
@@ -93,39 +113,39 @@ Left out on purpose: AI features, Microsoft services, telemetry, remote and tunn
 ## Translation
 
 <!-- translation:start -->
-![RSCode checks the language pack at 7233 of 7739 detected UI sites.](port/assets/translation.svg)
+![RSCode checks the language pack at 7236 of 7741 detected UI sites.](port/assets/translation.svg)
 
-A command in the palette and the same command in a menu count separately. Of 5623 distinct English messages, 5439 have at least one lookup. A pack entry can keep the English wording.
+A command in the palette and the same command in a menu count separately. Of 5624 distinct English messages, 5441 have at least one lookup. A pack entry can keep the English wording.
 
 <details><summary>Language packs and counting method</summary>
 
-The [offline inventory](port/tools/translation/readme-translation.ts) compares the core UI with VS Code 1.151.0. It skips extension text and parts marked removed or inapplicable. It flags 506 possible missing lookups and excludes 2158 unmatched strings pending review. Run `bun port/tools/translation/readme-translation.ts --inventory` to see each use.
+The [offline inventory](port/tools/translation/readme-translation.ts) compares the core UI with VS Code 1.151.0. It skips extension text and parts marked removed or inapplicable. It flags 505 possible missing lookups and excludes 2167 unmatched strings pending review. Run `bun port/tools/translation/readme-translation.ts --inventory` to see each use.
 
-- 中文(繁體) (`zh-tw`, v1.148.0) · 7141 of 7233 sites
-- 中文(简体) (`zh-cn`, v1.148.0) · 7141 of 7233 sites
-- 日本語 (`ja`, v1.148.0) · 7141 of 7233 sites
-- 한국어 (`ko`, v1.148.0) · 7141 of 7233 sites
-- Deutsch (`de`, v1.148.0) · 7141 of 7233 sites
-- français (`fr`, v1.148.0) · 7141 of 7233 sites
-- español (`es`, v1.148.0) · 7141 of 7233 sites
-- русский (`ru`, v1.148.0) · 7141 of 7233 sites
-- italiano (`it`, v1.148.0) · 7141 of 7233 sites
-- português (Brasil) (`pt-br`, v1.148.0) · 7141 of 7233 sites
-- Türkçe (`tr`, v1.148.0) · 7141 of 7233 sites
-- čeština (`cs`, v1.148.0) · 7141 of 7233 sites
-- polski (`pl`, v1.148.0) · 7141 of 7233 sites
-- Bahasa Indonesia (`id`, v1.0.0) · 7233 of 7233 sites
-- norsk bokmål (`nb`, v1.0.0) · 7233 of 7233 sites
-- Tiếng Việt (`vi`, v1.0.0) · 7233 of 7233 sites
+- 中文(繁體) (`zh-tw`, v1.148.0) · 7144 of 7236 sites
+- 中文(简体) (`zh-cn`, v1.148.0) · 7144 of 7236 sites
+- 日本語 (`ja`, v1.148.0) · 7144 of 7236 sites
+- 한국어 (`ko`, v1.148.0) · 7144 of 7236 sites
+- Deutsch (`de`, v1.148.0) · 7144 of 7236 sites
+- français (`fr`, v1.148.0) · 7144 of 7236 sites
+- español (`es`, v1.148.0) · 7144 of 7236 sites
+- русский (`ru`, v1.148.0) · 7144 of 7236 sites
+- italiano (`it`, v1.148.0) · 7144 of 7236 sites
+- português (Brasil) (`pt-br`, v1.148.0) · 7144 of 7236 sites
+- Türkçe (`tr`, v1.148.0) · 7144 of 7236 sites
+- čeština (`cs`, v1.148.0) · 7144 of 7236 sites
+- polski (`pl`, v1.148.0) · 7144 of 7236 sites
+- Bahasa Indonesia (`id`, v1.0.0) · 7235 of 7236 sites
+- norsk bokmål (`nb`, v1.0.0) · 7236 of 7236 sites
+- Tiếng Việt (`vi`, v1.0.0) · 7236 of 7236 sites
 
 </details>
 <!-- translation:end -->
 
 ## Cost
 
-Available logs for Claude Code, Codex and Antigravity cover 159,058 model calls across 2,349 sessions from November 23 to December 20, 2026. The [estimated cost by tool and model](port/results/project/cost.md) totals **$11,251** at OpenRouter list prices.
+The estimate uses [OpenRouter token prices](https://openrouter.ai/api/v1/models) for calls logged by Claude Code, Codex and Antigravity. It excludes subscriptions. Some days have incomplete logs, and early figures are rounded.
 
-![Reading 19.0 billion cached tokens cost $3,973. At the full input price the same tokens would cost $80,427.](port/assets/cost.svg)
+![Estimated cost of $11,251 across 159,058 calls in 2,349 sessions. Claude Opus 5.5 accounted for about 90%. Cache reads cost $3,973 versus $80,427 at full input prices.](port/assets/cost.svg)
 
 ## Download
 

@@ -97,6 +97,27 @@ fn open_document(workbench: &gpui::Entity<Workbench>, receiver: &Receiver<HostMe
 }
 
 #[gpui::test]
+fn the_editor_limit_keeps_a_dirty_custom_document_with_short_auto_save(cx: &mut TestAppContext) {
+    let dir = scratch();
+    std::fs::write(dir.join("user/User/settings.json"), r#"{ "workbench.editor.limit.enabled": true, "workbench.editor.limit.value": 1, "files.autoSave": "afterDelay" }"#).unwrap();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onDidEdit", vec![resource(&dir), json!(VIEW_TYPE), json!(1), json!("Edit")], cx);
+    assert!(active_dirty(&workbench, cx));
+    let path = dir.join("folder/b.txt");
+    std::fs::write(&path, "text").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.open_file(path, true, window, cx);
+        assert_eq!(workbench.editors.editors.len(), 2);
+        assert!(workbench.editors.editors[0].is_dirty());
+        assert_eq!(workbench.editors.active().unwrap().document().name(), "b.txt");
+    });
+    assert!(!receiver.try_iter().any(|message| message.method == "$disposeCustomDocument"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn edits_undo_redo_save_and_revert_through_the_host(cx: &mut TestAppContext) {
     let dir = scratch();
     let (workbench, receiver, cx) = open(cx, &dir);

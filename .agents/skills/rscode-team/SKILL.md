@@ -1,6 +1,6 @@
 ---
 name: rscode-team
-description: Coordinate an RSCode team for a batch of GitHub issues, a multi-unit change, independent reviews by multiple models, or resuming team work. Use for a GitHub search, a list of issue numbers, or an explicit team request.
+description: Coordinate an RSCode team for a batch of GitHub issues, a multi-unit change, independent reviews by multiple models, a security-sensitive change, named roles, or resuming team work. Use for a GitHub search, a list of issue numbers, or an explicit team request.
 ---
 
 # RSCode Team

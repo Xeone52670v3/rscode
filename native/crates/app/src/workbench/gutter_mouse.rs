@@ -39,7 +39,7 @@ impl Workbench {
     /// `dispatchMouse` with `startedOnLineNumbers`, `in_selection_mode` being Shift on the press or a drag.
     pub(super) fn gutter_line_select(&mut self, line: usize, modifiers: gpui::Modifiers, in_selection_mode: bool, reveal: bool, cx: &mut Context<Self>) {
         let multi_cursor = match self.multi_cursor_modifier_is_cmd() {
-            true => modifiers.platform,
+            true => crate::keybindings::ctrl_cmd(crate::keybindings::OS, modifiers),
             false => modifiers.alt,
         };
         let editor = self.editors.active_mut().expect("the gutter is clickable only with an editor open");

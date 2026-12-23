@@ -37,6 +37,13 @@ struct BracketToken {
     colorized_openings: BracketIds,
 }
 
+impl BracketToken {
+    /// The bracket's text, without its language (`BracketAstNode.text`).
+    fn text(&self) -> &str {
+        self.id.split_once(":::").map_or(&self.id, |(_, text)| text)
+    }
+}
+
 impl LanguageBrackets {
     /// From a language configuration: `brackets`, and `colorizedBracketPairs`, which defaults to the
     /// brackets except `<>`. Every colorized pair is a bracket pair too.
@@ -158,11 +165,14 @@ impl Span<'_> {
     }
 }
 
-/// A bracket to color: `level` indexes the bracket colors, `invalid` takes the unexpected bracket color.
+/// A bracket to color: `level` indexes the bracket colors, `level_of_type` indexes them with
+/// `editor.bracketPairColorization.independentColorPoolPerBracketType` (`nestingLevelOfEqualBracketType`: the
+/// colorized pairs around it opened by the same bracket), `invalid` takes the unexpected bracket color.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bracket {
     pub range: Range<usize>,
     pub level: isize,
+    pub level_of_type: isize,
     pub invalid: bool,
 }
 
@@ -170,13 +180,14 @@ pub struct Bracket {
 pub type BracketRange = (usize, Range<usize>);
 
 /// A pair of brackets; `close` is `None` for an opening bracket nothing closes. `end` (line, byte) is where its
-/// range ends: after `close`, else where its parse ended. `level` counts the pairs around it, colorized or not
-/// (`collectBracketPairs`).
+/// range ends: after `close`, else where its parse ended. `level` counts the pairs around it, colorized or not, and
+/// `level_of_type` those opened by the same bracket (`collectBracketPairs`).
 pub struct Pair {
     pub open: BracketRange,
     pub close: Option<BracketRange>,
     pub end: (usize, usize),
     pub level: usize,
+    pub level_of_type: usize,
 }
 
 /// A bracket of a pair (`IFoundBracket`): `key` is the `languageId:::text` of the bracket, or of the first
@@ -207,14 +218,14 @@ impl DocumentBrackets {
     /// The colorized brackets of line `line`.
     pub fn line(&self, line: usize) -> Vec<Bracket> {
         let mut found = Vec::new();
-        collect_brackets(&self.root, Length::ZERO, (Length::new(line, 0), Length::new(line, usize::MAX)), 0, false, &mut found);
+        collect_brackets(&self.root, Length::ZERO, (Length::new(line, 0), Length::new(line, usize::MAX)), (0, 0), &mut HashMap::new(), false, &mut found);
         found.into_iter().filter(|(start, _)| start.lines == line).map(|(_, bracket)| bracket).collect()
     }
 
     /// The pairs whose range touches the one from (line, byte) `from` to `to`.
     pub fn pairs_in(&self, from: (usize, usize), to: (usize, usize)) -> Vec<Pair> {
         let mut pairs = Vec::new();
-        collect_pairs(&self.root, Length::ZERO, (Length::new(from.0, from.1), Length::new(to.0, to.1)), 0, &mut pairs);
+        collect_pairs(&self.root, Length::ZERO, (Length::new(from.0, from.1), Length::new(to.0, to.1)), 0, &mut HashMap::new(), &mut pairs);
         pairs
     }
 
@@ -378,20 +389,20 @@ fn bracket_range(start: Length, node: &Node) -> BracketRange {
 
 /// `collectBrackets` with `onlyColorizedBrackets`, of the nodes that touch `range`, each with its start: a pair that is
 /// not colorized (`<>` by default) adds no level and shows no brackets; an unclosed pair's opening bracket is invalid.
-fn collect_brackets(node: &Node, start: Length, range: (Length, Length), level: isize, incomplete_parent: bool, found: &mut Vec<(Length, Bracket)>) {
+fn collect_brackets<'a>(node: &'a Node, start: Length, range: (Length, Length), (level, level_of_type): (isize, isize), levels_by_type: &mut HashMap<&'a str, isize>, incomplete_parent: bool, found: &mut Vec<(Length, Bracket)>) {
     if level > 200 {
         return;
     }
     match node {
         Node::Text(_) => {}
-        Node::Bracket { .. } => found.push((start, Bracket { range: bracket_range(start, node).1, level: level - 1, invalid: incomplete_parent })),
-        Node::Unexpected { .. } => found.push((start, Bracket { range: bracket_range(start, node).1, level: level - 1, invalid: true })),
+        Node::Bracket { .. } => found.push((start, Bracket { range: bracket_range(start, node).1, level: level - 1, level_of_type: level_of_type - 1, invalid: incomplete_parent })),
+        Node::Unexpected { .. } => found.push((start, Bracket { range: bracket_range(start, node).1, level: level - 1, level_of_type: 0, invalid: true })),
         Node::List { children, .. } => {
             let mut child_start = start;
             for child in children {
                 let child_end = child_start + child.length();
                 if child_start <= range.1 && child_end >= range.0 {
-                    collect_brackets(child, child_start, range, level, false, found);
+                    collect_brackets(child, child_start, range, (level, 0), levels_by_type, false, found);
                 }
                 child_start = child_end;
             }
@@ -401,22 +412,32 @@ fn collect_brackets(node: &Node, start: Length, range: (Length, Length), level: 
                 Some(Node::Bracket { token: close, .. }) => matches!(&**open, Node::Bracket { token: open, .. } if close.colorized_openings.has(open.key)),
                 _ => true,
             };
-            let child_level = if colorize { level + 1 } else { level };
+            // `levelPerBracketType`: the colorized pairs open around this one, by opening bracket.
+            let text = match &**open {
+                Node::Bracket { token, .. } => token.text(),
+                _ => "",
+            };
+            let outer_of_type = levels_by_type.get(text).copied().unwrap_or(0);
+            if colorize {
+                levels_by_type.insert(text, outer_of_type + 1);
+            }
+            let child_levels = if colorize { (level + 1, outer_of_type + 1) } else { (level, outer_of_type) };
             let mut child_start = start;
             for child in node.children() {
                 let child_end = child_start + child.length();
                 let is_bracket = matches!(**child, Node::Bracket { .. });
                 if child_start <= range.1 && child_end >= range.0 && (colorize || !is_bracket || close.is_none()) {
-                    collect_brackets(child, child_start, range, child_level, close.is_none(), found);
+                    collect_brackets(child, child_start, range, child_levels, levels_by_type, close.is_none(), found);
                 }
                 child_start = child_end;
             }
+            levels_by_type.insert(text, outer_of_type);
         }
     }
 }
 
 /// `collectBracketPairs`: the pairs that touch `range`, colorized or not, each before the pairs inside it.
-fn collect_pairs(node: &Node, start: Length, range: (Length, Length), level: usize, pairs: &mut Vec<Pair>) {
+fn collect_pairs<'a>(node: &'a Node, start: Length, range: (Length, Length), level: usize, levels_by_type: &mut HashMap<&'a str, usize>, pairs: &mut Vec<Pair>) {
     if level > 200 {
         return;
     }
@@ -424,12 +445,19 @@ fn collect_pairs(node: &Node, start: Length, range: (Length, Length), level: usi
         let end = start + *length;
         let child_start = start + open.length();
         let close_start = child.as_ref().map_or(child_start, |child| child_start + child.length());
-        pairs.push(Pair { open: bracket_range(start, open), close: close.as_ref().map(|close| bracket_range(close_start, close)), end: (end.lines, end.columns), level });
+        let text = match &**open {
+            Node::Bracket { token, .. } => token.text(),
+            _ => "",
+        };
+        let level_of_type = levels_by_type.get(text).copied().unwrap_or(0);
+        pairs.push(Pair { open: bracket_range(start, open), close: close.as_ref().map(|close| bracket_range(close_start, close)), end: (end.lines, end.columns), level, level_of_type });
         if let Some(child) = child
             && child_start <= range.1
             && close_start >= range.0
         {
-            collect_pairs(child, child_start, range, level + 1, pairs);
+            levels_by_type.insert(text, level_of_type + 1);
+            collect_pairs(child, child_start, range, level + 1, levels_by_type, pairs);
+            levels_by_type.insert(text, level_of_type);
         }
         return;
     }
@@ -437,7 +465,7 @@ fn collect_pairs(node: &Node, start: Length, range: (Length, Length), level: usi
     for child in node.children() {
         let child_end = child_start + child.length();
         if child_start <= range.1 && range.0 <= child_end {
-            collect_pairs(child, child_start, range, level, pairs);
+            collect_pairs(child, child_start, range, level, levels_by_type, pairs);
         }
         child_start = child_end;
     }
@@ -499,6 +527,7 @@ pub struct BracketGuide {
     pub visible_column: Option<usize>,
     pub column: usize,
     pub level: usize,
+    pub level_of_type: usize,
     pub active: bool,
     pub horizontal: Option<(bool, usize)>,
     pub wrapped_after: Option<usize>,
@@ -530,6 +559,7 @@ pub fn bracket_guides(pairs: &[Pair], lines: &[String], tab_size: usize, range: 
             visible_column,
             column,
             level: pair.level,
+            level_of_type: pair.level_of_type,
             active: options.highlight_active && is_active,
             horizontal,
             wrapped_after: None,
@@ -627,6 +657,11 @@ mod tests {
     fn levels_follow_the_nesting() {
         let levels: Vec<isize> = brackets_of(" { [ ( [ [ (  ) ] ] ) ] } { } ", colorized_config()).into_iter().map(|(level, ..)| level).collect();
         assert_eq!(levels, [0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0, 0, 0]);
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &colorized_config()))]);
+        let text = " { [ ( [ [ (  ) ] ] ) ] } { } ";
+        let span = Span { end: text.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style: Style { font_style: 0, foreground: 1, background: 2 } };
+        let levels_of_type: Vec<isize> = DocumentBrackets::new(&[(text, vec![span])], &languages).line(0).into_iter().map(|bracket| bracket.level_of_type).collect();
+        assert_eq!(levels_of_type, [0, 0, 0, 1, 2, 1, 1, 2, 1, 0, 0, 0, 0, 0], "levelEqualBracketType");
     }
 
     /// "Test Error Brackets".
@@ -716,6 +751,15 @@ mod tests {
     /// Each pair as (level, open, close) byte ranges on line 0.
     fn pairs_between(text: &str, from: usize, to: usize) -> Vec<(usize, Range<usize>, Option<Range<usize>>)> {
         colorized_document(text).pairs_in((0, from), (0, to)).into_iter().map(|pair| (pair.level, pair.open.1, pair.close.map(|close| close.1))).collect()
+    }
+
+    /// `collectBracketPairs`: a pair's `nestingLevelOfEqualBracketType` counts the pairs around it opened by the same
+    /// bracket, which the bracket pair guides take with an independent color pool.
+    #[test]
+    fn pairs_count_the_pairs_of_their_bracket_around_them() {
+        let pairs = colorized_document(" { [ ( [ [ (  ) ] ] ) ] } { } ").pairs_in((0, 0), (0, usize::MAX));
+        let levels: Vec<_> = pairs.iter().map(|pair| (pair.level, pair.level_of_type)).collect();
+        assert_eq!(levels, [(0, 0), (1, 0), (2, 0), (3, 1), (4, 2), (5, 1), (0, 0)]);
     }
 
     /// getBracketPairsInRange.test.ts "Basic 1", "Basic 2", "Basic Empty" and "Basic All", the markers at byte offsets.

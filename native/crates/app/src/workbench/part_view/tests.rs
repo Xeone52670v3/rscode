@@ -238,6 +238,70 @@ fn a_cursor_blink_draws_the_editor_part_alone(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// viewCursors.ts `editor.cursorSmoothCaretAnimation`: "explicit" glides a cursor a cursor command moved, not one typing
+/// moved; "on" glides both, for viewCursors.css's 80ms.
+#[gpui::test]
+fn a_cursor_glides_after_the_moves_its_smooth_caret_animation_names(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("glide", cx);
+    // A test window starts inactive, and an inactive window's editor draws no cursor.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "text\nmore\n").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file, true, window, cx));
+    // "auto" follows the OS, and a machine that reduces motion (GitHub's macOS runners) would glide nothing.
+    workbench.update(cx, |workbench, _| workbench.update_setting("workbench.reduceMotion", serde_json::json!("off")));
+    workbench.update(cx, |workbench, _| workbench.update_setting("editor.cursorSmoothCaretAnimation", serde_json::json!("explicit")));
+    cx.run_until_parked();
+    draw(cx);
+    let gliding = |cx: &mut VisualTestContext| {
+        let now = cx.executor().now();
+        workbench.read_with(cx, |workbench, _| workbench.cursor_glide.borrow().gliding(now))
+    };
+    let run = |command: &str, args: Vec<serde_json::Value>, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, args, window, cx)));
+        cx.run_until_parked();
+        draw(cx);
+    };
+    let placed = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.cursor_glide.borrow().placed_origin(0).expect("drawn"));
+    let first_line = placed(cx);
+    run("cursorDown", Vec::new(), cx);
+    assert!(gliding(cx), "a cursor command glides");
+    cx.executor().advance_clock(crate::workbench::editor_view::cursor_glide::DURATION);
+    draw(cx);
+    assert!(!gliding(cx), "for 80ms");
+    let second_line = placed(cx);
+    assert!(second_line.y > first_line.y && second_line.x == first_line.x, "{first_line:?} {second_line:?}");
+    run("scrollLineDown", Vec::new(), cx);
+    assert_eq!(placed(cx), second_line, "a scroll moves no cursor in content coordinates");
+    assert!(!gliding(cx), "so it does not glide");
+    run("type", vec![serde_json::json!({ "text": "x" })], cx);
+    assert!(!gliding(cx), "typing does not in explicit");
+    workbench.update(cx, |workbench, _| workbench.update_setting("editor.cursorSmoothCaretAnimation", serde_json::json!("on")));
+    cx.run_until_parked();
+    draw(cx);
+    run("type", vec![serde_json::json!({ "text": "y" })], cx);
+    assert!(gliding(cx), "on: typing glides too");
+    // viewCursor.ts: a block cursor carries the char under it on its way.
+    cx.executor().advance_clock(crate::workbench::editor_view::cursor_glide::DURATION);
+    workbench.update(cx, |workbench, _| workbench.update_setting("editor.cursorStyle", serde_json::json!("block")));
+    cx.run_until_parked();
+    draw(cx);
+    run("cursorHome", Vec::new(), cx);
+    let now = cx.executor().now();
+    let carried = workbench.read_with(cx, |workbench, _| workbench.cursor_glide.borrow().shown_text(0, now));
+    assert_eq!(carried.as_deref(), Some("x"), "the char under the block at the line's start");
+    // accessibility.md: animations check `is_motion_reduced`.
+    cx.executor().advance_clock(crate::workbench::editor_view::cursor_glide::DURATION);
+    workbench.update(cx, |workbench, _| workbench.update_setting("workbench.reduceMotion", serde_json::json!("on")));
+    cx.run_until_parked();
+    draw(cx);
+    run("cursorEnd", Vec::new(), cx);
+    assert!(!gliding(cx), "reduced motion moves the cursor at once");
+    // Windows cannot remove a folder while the live workbench holds a file in it.
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// viewCursors.ts `onFocusChanged`: another app's window taking the focus blurs the editor's textarea, so the cursors
 /// hide and the blink stops drawing the window; the focus coming back shows them again and restarts the blink
 /// (rscode#362).

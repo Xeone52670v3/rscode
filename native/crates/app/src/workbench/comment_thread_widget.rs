@@ -15,7 +15,7 @@ use super::comment_thread_floating::{Floating, FloatingHost};
 use super::comments::{INPUT_SCHEME, Thread};
 use super::hover::{HoverContent, HoverOptions};
 use super::peek_view::UI_FONT;
-use crate::editor::{OpenEditor, Position, Selection, column_x};
+use crate::editor::{OpenEditor, Position, Selection};
 use crate::menus::{MenuAction, MenuId, menu_actions};
 
 #[cfg(test)]
@@ -515,10 +515,10 @@ impl Workbench {
         let state_color = self.comment_thread_state_color(thread);
         let state_styled = thread.state_styled_in.contains(&editor.model_id);
         let anchor = zone.anchor?;
-        let line = &editor.document().lines[anchor.line];
+        let line_len = editor.document().lines[anchor.line].chars().count();
         // zoneWidget.ts `show`: the arrow is not pretty at column 1 and moves to column 2.
-        let arrow_column = anchor.column.max(1).min(line.chars().count().max(1));
-        let arrow_x = content_left + column_x(line, arrow_column, editor.document().indentation.tab_size) * char_width - editor.scroll.left;
+        let arrow_column = anchor.column.max(1).min(line_len.max(1));
+        let arrow_x = content_left + editor.column_x_of(anchor.line, arrow_column) * char_width - editor.scroll.left;
         let arrow = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {

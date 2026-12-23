@@ -14,7 +14,7 @@ use super::Workbench;
 use super::editor_message::horizontal_in_page;
 use super::markdown_view::MarkdownStyle;
 use crate::commands::Outcome;
-use crate::editor::{OpenEditor, utf16_column, column_x};
+use crate::editor::{OpenEditor, utf16_column};
 use crate::language_features::Candidate;
 use crate::markdown::{MarkdownString, parse};
 
@@ -319,8 +319,7 @@ impl Workbench {
         // parameterHintsWidget.ts `updateFont`: the editor's font size and line height, its family in the signature.
         let font = self.editor_font_info(editor);
         let head = editor.selection().head;
-        let text = &editor.document().lines[head.line];
-        let left = column_x(text, head.column, editor.document().indentation.tab_size) * char_width - editor.scroll.left + content_left;
+        let left = editor.column_x_of(head.line, head.column) * char_width - editor.scroll.left + content_left;
         let anchor_top = editor.line_top(editor.view_line(head.line), self.editors.viewport) - editor.scroll.top;
         let editor_bounds = self.text_area_bounds.get();
         let window_size = window.viewport_size().map(f32::from);

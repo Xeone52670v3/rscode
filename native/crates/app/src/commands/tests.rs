@@ -255,3 +255,18 @@ fn run_commands_argument_errors_follow_the_display_language_pack(cx: &mut TestAp
     let messages = messages(json!({ "commands": [] }), cx);
     assert!(messages.contains(&"'runCommands' hat keine auszuführenden Befehle erhalten. Haben Sie Befehle im Argument 'runCommands' übergeben?".to_owned()), "{messages:?}");
 }
+
+#[gpui::test]
+fn a_pending_command_cannot_run_on_a_replacement_host(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let result = run(&workbench, "replacement.command", cx);
+    let pending = activations(&host);
+    assert_eq!(pending.len(), 1);
+    workbench.update(cx, |workbench, _| {
+        workbench.extension_host_starts += 1;
+        workbench.commands.register("replacement.command", |_, _, _, _| panic!("invoked the replacement host"));
+    });
+    drop(pending);
+    cx.run_until_parked();
+    assert_eq!(result.borrow().as_ref().unwrap().as_ref().unwrap_err()["message"], "Canceled");
+}

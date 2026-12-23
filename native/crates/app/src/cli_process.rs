@@ -23,7 +23,7 @@ pub fn handles(args: &ParsedArgs) -> bool {
 
 /// `system` is what `getInstalled` adds to the user extensions: the built-ins.
 pub fn run(args: &ParsedArgs, user_data: &Path, working_dir: &Path, system: &[ScannedExtension], out: &mut dyn Write) -> anyhow::Result<()> {
-    let extensions_folder = args.string("extensions-dir").map_or_else(|| crate::portable::extensions_folder(user_data), PathBuf::from);
+    let extensions_folder = args.non_empty_string("extensions-dir").map_or_else(|| crate::portable::extensions_folder(user_data), PathBuf::from);
     let profiles = UserDataProfilesService::load(user_data, &extensions_folder).profiles;
     let profile = match args.string("profile") {
         Some(name) => match profiles.profiles().into_iter().find(|profile| profile.name == name) {
@@ -32,7 +32,7 @@ pub fn run(args: &ParsedArgs, user_data: &Path, working_dir: &Path, system: &[Sc
         },
         None => profiles.default_profile().clone(),
     };
-    let user = UserExtensions { extensions_file: profile.extensions_resource, profiles_home: Some(profiles.profiles_home.clone()), ..UserExtensions::new(extensions_folder, &crate::VERSION) };
+    let user = UserExtensions { global_storage: Some(user_data.join("User/globalStorage")), extensions_file: profile.extensions_resource, profiles_home: Some(profiles.profiles_home.clone()), ..UserExtensions::new(extensions_folder, &crate::VERSION) };
     let list = |id: &str| match args.values.get(id) {
         Some(Value::List(values)) => values.clone(),
         _ => Vec::new(),
@@ -206,9 +206,9 @@ impl Installer<'_> {
             Some(version) => writeln!(out, "Installing extension '{id}' v{version}...")?,
             None => writeln!(out, "Installing extension '{id}'...")?,
         }
-        self.install_dependencies_and_packs(Some(&extension.store), &extension.id, &extension.dependencies, &extension.extension_pack, pre_release)?;
         let operation = if existing.is_some() { Operation::Update } else { Operation::Install };
         let vsix = self.stores.download(&extension, operation, &self.downloads, self.verify_signature)?;
+        self.install_dependencies_and_packs(Some(&extension.store), &extension.id, &extension.dependencies, &extension.extension_pack, pre_release)?;
         let local = self.user.install_gallery(&vsix, &extension).map_err(|error| anyhow::anyhow!("Error while installing extension {id}: {error:#}"))?;
         writeln!(out, "Extension '{id}' v{} was successfully installed.", version(&local))?;
         Ok(())
@@ -217,8 +217,12 @@ impl Installer<'_> {
     /// `installExtensions` with `getAllDepsAndPackExtensions`: what `id` brings along installs before it.
     fn install_dependencies_and_packs(&self, store: Option<&str>, id: &str, dependencies: &[String], pack: &[String], pre_release: bool) -> anyhow::Result<()> {
         let installed: Vec<ScannedExtension> = self.system.iter().cloned().chain(self.user.scan()?).collect();
+        let mut verified = Vec::new();
         for extension in self.stores.dependencies_and_packs(store, id, dependencies, pack, &installed, pre_release)? {
             let vsix = self.stores.download(&extension, Operation::Install, &self.downloads, self.verify_signature)?;
+            verified.push((extension, vsix));
+        }
+        for (extension, vsix) in verified {
             self.user.install_gallery(&vsix, &extension).map_err(|error| anyhow::anyhow!("Error while installing extension {}: {error:#}", extension.id))?;
         }
         Ok(())
@@ -227,7 +231,7 @@ impl Installer<'_> {
     /// `updateExtensions`: the store extensions with a newer compatible version in their store; a failed update is
     /// logged.
     fn update_extensions(&self, out: &mut dyn Write) -> anyhow::Result<()> {
-        let installed: Vec<ScannedExtension> = self.user.scan()?.into_iter().filter(|extension| extension.description["uuid"].is_string()).collect();
+        let installed: Vec<ScannedExtension> = self.user.scan()?.into_iter().filter(|extension| extension.description["uuid"].is_string() || extension.description[exthost::stores::STORE_KEY].is_string()).collect();
         let queries: Vec<_> = installed.iter().map(exthost::stores::update_query).collect();
         let mut updates = Vec::new();
         for latest in self.stores.updates(&queries)? {
@@ -242,7 +246,10 @@ impl Installer<'_> {
         }
         writeln!(out, "Updating extensions: {}", updates.iter().map(|update| update.id.as_str()).collect::<Vec<_>>().join(", "))?;
         for update in updates {
-            let updated = self.stores.download(&update, Operation::Update, &self.downloads, self.verify_signature).and_then(|vsix| self.user.install_gallery(&vsix, &update));
+            let updated = self.stores.download(&update, Operation::Update, &self.downloads, self.verify_signature).and_then(|vsix| {
+                self.install_dependencies_and_packs(Some(&update.store), &update.id, &update.dependencies, &update.extension_pack, false)?;
+                self.user.install_gallery(&vsix, &update)
+            });
             match updated {
                 Ok(local) => writeln!(out, "Extension '{}' v{} was successfully updated.", update.id, version(&local))?,
                 Err(error) => eprintln!("Error while updating extension {}: {error:#}", update.id),

@@ -17,7 +17,7 @@ use crate::commands::Outcome;
 use crate::editor::auto_closing::{self, AutoClose};
 use crate::editor::auto_indent::{AutoIndent, Strategy};
 use crate::editor::word_operations::{self, AutoClosing, WordClassifier, WordDelete};
-use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Selection, clipboard, commands, smart_select};
+use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Position, Selection, VerticalReveal, clipboard, commands, smart_select};
 
 type EditorCommand = fn(&mut OpenEditor) -> Option<ContentChanged>;
 
@@ -27,10 +27,10 @@ const EDITOR_COMMANDS: [(&str, EditorCommand); 33] = [
     ("cursorLeftSelect", |editor| { editor.move_horizontally(false, true); None }),
     ("cursorRight", |editor| { editor.move_horizontally(true, false); None }),
     ("cursorRightSelect", |editor| { editor.move_horizontally(true, true); None }),
-    ("cursorUp", |editor| { editor.move_vertically(false, false); None }),
-    ("cursorUpSelect", |editor| { editor.move_vertically(false, true); None }),
-    ("cursorDown", |editor| { editor.move_vertically(true, false); None }),
-    ("cursorDownSelect", |editor| { editor.move_vertically(true, true); None }),
+    ("cursorUp", |editor| { editor.move_vertically(false, false, 1); None }),
+    ("cursorUpSelect", |editor| { editor.move_vertically(false, true, 1); None }),
+    ("cursorDown", |editor| { editor.move_vertically(true, false, 1); None }),
+    ("cursorDownSelect", |editor| { editor.move_vertically(true, true, 1); None }),
     ("cursorHome", |editor| { editor.move_to_line_edge(false, false); None }),
     ("cursorHomeSelect", |editor| { editor.move_to_line_edge(false, true); None }),
     ("cursorEnd", |editor| { editor.move_to_line_edge(true, false); None }),
@@ -102,6 +102,64 @@ impl Workbench {
             workbench.run_with_auto_closing(OpenEditor::delete_left, cx)
         });
         self.register_word_commands();
+        // coreCommands.ts `CursorLineStart`/`CursorLineEnd` (macOS Ctrl+A/Ctrl+E) and their `Select` forms.
+        let line_edges = [("cursorLineStart", false, false), ("cursorLineStartSelect", false, true), ("cursorLineEnd", true, false), ("cursorLineEndSelect", true, true)];
+        for (id, end, select) in line_edges {
+            self.commands.register(id, move |workbench, _, _, cx| workbench.run_on_active_editor(|editor| { editor.move_to_model_line_edge(end, select); None }, cx));
+        }
+        // coreCommands.ts `ScrollLineUp`/`ScrollLineDown` (Ctrl+Up/Down) and `ScrollPageUp`/`ScrollPageDown`
+        // (Alt+PageUp/PageDown): `EditorScroll` by wrapped lines or pages, the cursors where they are (`revealCursor`
+        // false), smoothly with `editor.smoothScrolling`.
+        let scrolls = [("scrollLineUp", -1., false), ("scrollLineDown", 1., false), ("scrollPageUp", -1., true), ("scrollPageDown", 1., true)];
+        for (id, sign, page) in scrolls {
+            self.commands.register(id, move |workbench, _, _, cx| {
+                if workbench.editors.active().is_none() {
+                    return Outcome::done();
+                }
+                let viewport = workbench.editors.viewport;
+                let lines = if page { viewport.page_size() as f32 } else { 1. };
+                let delta = sign * lines * viewport.line_height;
+                if workbench.scroll_smoothly(cx, |editor, viewport| {
+                    editor.set_scroll(editor.scroll.top + delta, editor.scroll.left, viewport);
+                }) {
+                    workbench.editor_scrolled(cx);
+                }
+                cx.notify();
+                Outcome::done()
+            });
+        }
+        // coreCommands.ts `RevealLine`: scrolls the active editor to a 0-based `lineNumber` (number or numeric string)
+        // at `"top"`, `"center"`, `"bottom"`, or minimally (`Simple`), leaving cursors untouched (rscode#1227).
+        self.commands.register_with_constraints("revealLine", &[reveal_line_arguments], |workbench, args, _, cx| {
+            let Some(arg) = args.first() else {
+                return Outcome::error("revealLine requires an argument");
+            };
+            let Some(editor) = workbench.editors.active() else {
+                return Outcome::done();
+            };
+            let line = match arg.get("lineNumber") {
+                Some(Value::Number(number)) => number.as_f64().map_or(0, |n| n as i64),
+                Some(Value::String(text)) => parse_int_prefix(text),
+                _ => 0,
+            };
+            let last_line = editor.document().lines.len().saturating_sub(1);
+            let line = line.clamp(0, last_line as i64) as usize;
+            let last_col = crate::editor::cursor::line_len(&editor.document().lines, line);
+            let reveal = match arg.get("at").and_then(Value::as_str) {
+                Some("top") => VerticalReveal::Top,
+                Some("center") => VerticalReveal::Center,
+                Some("bottom") => VerticalReveal::Bottom,
+                _ => VerticalReveal::Simple,
+            };
+            if workbench.scroll_smoothly(cx, |editor, viewport| {
+                let left = editor.scroll.left;
+                editor.reveal_range(Position::new(line, 0), Position::new(line, last_col), reveal, viewport);
+                editor.scroll.left = left;
+            }) {
+                workbench.editor_scrolled(cx);
+            }
+            Outcome::done()
+        });
         for (id, command) in INDENTING_EDITOR_COMMANDS {
             self.commands.register(id, move |workbench, _, _, cx| {
                 if workbench.edit_blocked(false, cx) {
@@ -382,7 +440,7 @@ impl Workbench {
             let language = workbench.languages.language_of(&path, content.split(['\r', '\n']).next().unwrap_or_default()).to_string();
             let themes = crate::theme::default_themes(&workbench.extensions);
             let settings = workbench.settings.lock().unwrap();
-            match crate::syntax::tree_sitter::capture_syntax_tokens(&settings, &language, &content, &themes) {
+            match crate::syntax::tree_sitter::capture_syntax_tokens(workbench.languages.tree_sitter_grammar(&language, &settings), &content, &themes) {
                 Ok(tokens) => Outcome::Ready(Ok(Value::Array(tokens))),
                 Err(error) => Outcome::error(error),
             }
@@ -743,6 +801,32 @@ fn folding_arguments(args: &Value) -> bool {
     let Some(args) = args.as_object() else { return false };
     let wrong = |key: &str, right: fn(&Value) -> bool| args.get(key).is_some_and(|value| !right(value));
     !wrong("levels", Value::is_number) && !wrong("direction", Value::is_string) && !wrong("selectionLines", |lines| lines.as_array().is_some_and(|lines| lines.iter().all(Value::is_number)))
+}
+
+/// coreCommands.ts `isRevealLineArgs`: an object with a number or string `lineNumber`, and an optional string `at`.
+fn reveal_line_arguments(args: &Value) -> bool {
+    let Some(args) = args.as_object() else { return false };
+    args.get("lineNumber").is_some_and(|line| line.is_number() || line.is_string()) && args.get("at").is_none_or(Value::is_string)
+}
+
+/// Leading integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine` (base 16
+/// after `0x`/`0X`, else base 10) with saturating overflow so large positive prefixes still clamp to the last line.
+fn parse_int_prefix(text: &str) -> i64 {
+    let trimmed = text.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}');
+    let negative = trimmed.starts_with('-');
+    let sign = (negative || trimmed.starts_with('+')) as usize;
+    let body = &trimmed[sign..];
+    let (radix, rest) = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) if hex.starts_with(|c: char| c.is_ascii_hexdigit()) => (16, hex),
+        _ => (10, body),
+    };
+    let digits = rest.find(|c: char| !c.is_digit(radix)).unwrap_or(rest.len());
+    if digits == 0 {
+        return 0;
+    }
+    let prefix = &rest[..digits];
+    let parsed = if negative { format!("-{prefix}") } else { prefix.to_owned() };
+    i64::from_str_radix(&parsed, radix).unwrap_or(if negative { i64::MIN } else { i64::MAX })
 }
 
 #[cfg(test)]

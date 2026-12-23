@@ -12,7 +12,7 @@ use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::commands::Outcome;
 use crate::editor::minimap::{MinimapSide, MinimapSize};
-use crate::editor::{Position, column_at_visible};
+use crate::editor::Position;
 use crate::menus::{MenuAction, MenuId};
 use crate::workbench::editor_options::CONTEXTMENU;
 
@@ -157,7 +157,7 @@ impl Workbench {
         if line >= editor.document().lines.len() {
             return;
         }
-        let position = Position::new(line, column_at_visible(&editor.document().lines[line], visible, editor.document().indentation.tab_size));
+        let position = Position::new(line, editor.column_at_x(line, visible));
         if !editor.selections.iter().any(|selection| selection.start() <= position && position <= selection.end()) {
             editor.move_to(position, false);
             self.model_content_changed(None, Cursor { moved: true, source: "mouse", reveal: Reveal::All }, cx);

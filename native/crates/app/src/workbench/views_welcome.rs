@@ -91,7 +91,11 @@ pub fn view_contents(view: &str, extensions: &[ScannedExtension]) -> Vec<ViewCon
         let grouping = proposals.is_some_and(|proposals| proposals.iter().any(|proposal| proposal.as_str().is_some_and(|name| name.split('@').next() == Some("contribViewsWelcome"))));
         for welcome in extension.description["contributes"]["viewsWelcome"].as_array().into_iter().flatten() {
             if crate::contextkey::truthy(welcome.get("group")) && !grouping {
-                let message = format!("The viewsWelcome contribution in '{}' requires 'enabledApiProposals: [\"contribViewsWelcome\"]' in order to use the 'group' proposed property.", extension.id);
+                let message = crate::nls::localize_args(
+                    "vs/workbench/contrib/welcomeViews/common/viewsWelcomeContribution#ViewsWelcomeExtensionPoint.proposedAPI",
+                    "The viewsWelcome contribution in '{0}' requires 'enabledApiProposals: [\"contribViewsWelcome\"]' in order to use the 'group' proposed property.",
+                    &[&extension.id],
+                );
                 crate::perf::extension_point_message(&extension.id, crate::notifications::Severity::Warning, message);
             }
             let (Some(target), Some(content)) = (welcome["view"].as_str(), welcome["contents"].as_str()) else { continue };
@@ -250,6 +254,14 @@ mod tests {
         assert_eq!((contents[0].group.clone(), contents[0].order), (None, None));
         let warning = "The viewsWelcome contribution in 'vscode.git' requires 'enabledApiProposals: [\"contribViewsWelcome\"]' in order to use the 'group' proposed property.";
         assert!(crate::perf::messages("vscode.git").contains(&(crate::notifications::Severity::Warning, warning.to_owned())));
+        let _pack = crate::nls::test_pack::set(json!({
+            "vs/workbench/contrib/welcomeViews/common/viewsWelcomeContribution": {
+                "ViewsWelcomeExtensionPoint.proposedAPI": "Der viewsWelcome-Beitrag in '{0}' erfordert 'enabledApiProposals: [\"contribViewsWelcome\"]', um die vorgeschlagene Eigenschaft 'group' zu verwenden.",
+            },
+        }));
+        let _ = view_contents("custom", &[extension(json!([]), json!([{ "view": "custom", "contents": "a", "group": "1_first@2" }]))]);
+        let warning = "Der viewsWelcome-Beitrag in 'vscode.git' erfordert 'enabledApiProposals: [\"contribViewsWelcome\"]', um die vorgeschlagene Eigenschaft 'group' zu verwenden.";
+        assert!(crate::perf::messages("vscode.git").contains(&(crate::notifications::Severity::Warning, warning.to_owned())), "{:?}", crate::perf::messages("vscode.git"));
     }
 
     #[test]

@@ -159,6 +159,11 @@ impl Registry {
         }
         if !cfg!(target_os = "macos") {
             settings.extend(windows_and_linux_settings());
+            apply_platform_font_defaults(&mut settings);
+            // desktop.contribution.ts: `isMacintosh ? 'off' : 'on'`, and the macOS dump holds the 'off'.
+            if let Some(schema) = settings.get_mut("window.openWithoutArgumentsInNewWindow") {
+                schema["default"] = json!("on");
+            }
         }
         // externalTerminal.contribution.ts: the external terminal settings default to the platform's terminal.
         for (key, default) in [
@@ -251,6 +256,7 @@ impl Registry {
         registry.debuggers = crate::debuggers::debuggers(extensions);
         registry.list_folding_range_providers(extensions);
         registry.list_default_formatters(extensions, &[]);
+        registry.list_color_themes(extensions);
         registry.finish();
         if extensions.is_empty() {
             let model = registry.default_model();
@@ -344,6 +350,40 @@ impl Registry {
         schema["enum"] = Value::Array(ids);
         schema["enumItemLabels"] = Value::Array(labels);
         schema["markdownEnumDescriptions"] = Value::Array(descriptions);
+    }
+
+    /// workbench/services/themes/common/themeConfiguration.ts `updateColorThemeConfigurationSchemas`: the five color
+    /// theme settings list the `contributes.themes` of the enabled extensions, sorted by label
+    /// (`ColorThemeData.fromExtensionTheme`).
+    fn list_color_themes(&mut self, extensions: &[(&str, &Value)]) {
+        let mut themes = Vec::new();
+        for (_, description) in extensions {
+            for theme in description["contributes"]["themes"].as_array().into_iter().flatten() {
+                let Some(path) = theme["path"].as_str().filter(|path| !path.is_empty()) else { continue };
+                let label = theme["label"].as_str().filter(|label| !label.is_empty()).map(str::to_owned).unwrap_or_else(|| theme_path_basename(path));
+                let settings_id = theme["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned).unwrap_or_else(|| label.clone());
+                let theme_description = theme["description"].as_str().unwrap_or_default().to_owned();
+                themes.push((settings_id, label, theme_description));
+            }
+        }
+        themes.sort_by(|(_, a, _), (_, b, _)| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        let ids = Value::Array(themes.iter().map(|(id, _, _)| Value::String(id.clone())).collect());
+        let labels = Value::Array(themes.iter().map(|(_, label, _)| Value::String(label.clone())).collect());
+        let descriptions = Value::Array(themes.iter().map(|(_, _, description)| Value::String(description.clone())).collect());
+        let properties = Arc::make_mut(&mut self.properties);
+        for key in [
+            "workbench.colorTheme",
+            "workbench.preferredDarkColorTheme",
+            "workbench.preferredLightColorTheme",
+            "workbench.preferredHighContrastColorTheme",
+            "workbench.preferredHighContrastLightColorTheme",
+        ] {
+            let Some(property) = properties.get_mut(key) else { continue };
+            let schema = Arc::make_mut(&mut property.schema);
+            schema["enum"] = ids.clone();
+            schema["enumItemLabels"] = labels.clone();
+            schema["enumDescriptions"] = descriptions.clone();
+        }
     }
 
     /// The `configuration` contribution of one extension's package.json (`configurationExtPoint` handler).
@@ -642,6 +682,38 @@ fn windows_and_linux_settings() -> Map<String, Value> {
     settings
 }
 
+/// The font defaults of the platform: fontInfo.ts `EDITOR_FONT_DEFAULTS` (`DEFAULT_WINDOWS_FONT_FAMILY`,
+/// `DEFAULT_LINUX_FONT_FAMILY`, size 14 off macOS) and terminalConfiguration.ts `defaultTerminalFontSize`. The macOS
+/// dump in core-settings.json has Menlo and 12.
+fn platform_font_defaults() -> [(&'static str, Value); 3] {
+    let family = if cfg!(windows) { "Consolas, 'Courier New', monospace" } else { "'Droid Sans Mono', monospace" };
+    [("editor.fontFamily", json!(family)), ("editor.fontSize", json!(14)), ("terminal.integrated.fontSize", json!(14))]
+}
+
+/// Replaces the macOS font defaults of the dump, in each setting and in the copy `notebook.editorOptionsCustomizations`
+/// holds of the editor ones.
+fn apply_platform_font_defaults(settings: &mut Map<String, Value>) {
+    fn set(schema: &mut Value, default: &Value) {
+        schema["default"] = default.clone();
+        if schema.get("defaultDefaultValue").is_some() {
+            schema["defaultDefaultValue"] = default.clone();
+        }
+    }
+    for (key, default) in platform_font_defaults() {
+        if let Some(schema) = settings.get_mut(key) {
+            set(schema, &default);
+        }
+        if let Some(schema) = settings.get_mut("notebook.editorOptionsCustomizations").and_then(|schema| schema.pointer_mut("/allOf/0/properties")).and_then(|properties| properties.get_mut(key)) {
+            set(schema, &default);
+        }
+    }
+}
+
+fn theme_path_basename(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_owned()
+}
+
 /// `getDefaultValue(type)`.
 fn js_truthy(value: &Value) -> bool {
     match value {
@@ -673,12 +745,38 @@ fn default_for_type(type_: &Value) -> Value {
 mod tests {
     use super::*;
 
+    // fontInfo.ts `EDITOR_FONT_DEFAULTS` and terminalConfiguration.ts `defaultTerminalFontSize`: Menlo 12 on macOS only.
+    #[test]
+    fn the_font_defaults_follow_the_platform() {
+        let registry = Registry::with_extensions(&[]);
+        let default = |key: &str| registry.properties[key].default_default.clone().unwrap();
+        let (family, size) = if cfg!(target_os = "macos") {
+            ("Menlo, Monaco, 'Courier New', monospace", 12)
+        } else if cfg!(windows) {
+            ("Consolas, 'Courier New', monospace", 14)
+        } else {
+            ("'Droid Sans Mono', monospace", 14)
+        };
+        assert_eq!((default("editor.fontFamily"), default("editor.fontSize"), default("terminal.integrated.fontSize")), (json!(family), json!(size), json!(size)));
+        let notebook = &registry.properties["notebook.editorOptionsCustomizations"].schema["allOf"][0]["properties"];
+        assert_eq!((&notebook["editor.fontFamily"]["default"], &notebook["editor.fontSize"]["default"]), (&json!(family), &json!(size)));
+    }
+
     #[test]
     fn the_unc_settings_are_registered_only_on_windows_and_restrict_by_default() {
         let registry = Registry::with_extensions(&[]);
         assert_eq!(registry.properties.contains_key("security.allowedUNCHosts"), cfg!(windows));
         assert_eq!(windows_settings()["security.restrictUNCAccess"]["default"], json!(true));
         assert_eq!(windows_settings()["security.allowedUNCHosts"]["default"], json!([]));
+    }
+
+    /// desktop.contribution.ts: `window.openWithoutArgumentsInNewWindow` defaults to `isMacintosh ? 'off' : 'on'`; on
+    /// Linux a second launch without arguments (the dock's New Window) must open a window, not focus the last one.
+    #[test]
+    fn a_second_launch_without_arguments_opens_a_window_except_on_macos() {
+        let registry = Registry::with_extensions(&[]);
+        let expected = if cfg!(target_os = "macos") { "off" } else { "on" };
+        assert_eq!(registry.properties["window.openWithoutArgumentsInNewWindow"].default, json!(expected));
     }
 
     #[test]
@@ -706,6 +804,50 @@ mod tests {
         let schema = &registry.properties["editor.defaultFormatter"].schema;
         assert_eq!(schema["enum"], json!([null, "vscode.typescript-language-features", "vscode.css-language-features", "esbenp.prettier", "vscode.git"]));
         assert_eq!(schema["enumItemLabels"], json!(["None", "TS", "CSS", "Prettier", "Git"]));
+    }
+
+    #[test]
+    fn color_theme_settings_list_only_themes_from_enabled_extensions() {
+        let color_theme_keys = [
+            "workbench.colorTheme",
+            "workbench.preferredDarkColorTheme",
+            "workbench.preferredLightColorTheme",
+            "workbench.preferredHighContrastColorTheme",
+            "workbench.preferredHighContrastLightColorTheme",
+        ];
+        let defaults = json!({
+            "contributes": {
+                "themes": [
+                    { "id": "Visual Studio Dark", "label": "Dark (Visual Studio)", "uiTheme": "vs-dark", "path": "./themes/dark_vs.json" },
+                    { "label": "Dark Modern", "uiTheme": "vs-dark", "path": "./themes/dark_modern.json" },
+                    { "label": "Missing Path", "uiTheme": "vs-dark" },
+                ]
+            }
+        });
+        let custom = json!({
+            "contributes": {
+                "themes": [
+                    { "id": "custom.dawn", "label": "Amber Dawn", "description": "Warm light theme", "uiTheme": "vs", "path": "./themes/dawn.json" },
+                    { "uiTheme": "hc-black", "path": "./themes/untitled.json" },
+                ]
+            }
+        });
+
+        let registry = Registry::with_extensions(&[("vscode.theme-defaults", &defaults), ("example.custom", &custom)]);
+        for key in color_theme_keys {
+            let schema = &registry.properties[key].schema;
+            assert_eq!(schema["enum"], json!(["custom.dawn", "Visual Studio Dark", "Dark Modern", "untitled.json"]), "{key} enum");
+            assert_eq!(schema["enumItemLabels"], json!(["Amber Dawn", "Dark (Visual Studio)", "Dark Modern", "untitled.json"]), "{key} enumItemLabels");
+            assert_eq!(schema["enumDescriptions"], json!(["Warm light theme", "", "", ""]), "{key} enumDescriptions");
+        }
+
+        let empty = Registry::with_extensions(&[]);
+        for key in color_theme_keys {
+            let schema = &empty.properties[key].schema;
+            assert_eq!(schema["enum"], json!([]), "{key} empty enum");
+            assert_eq!(schema["enumItemLabels"], json!([]), "{key} empty enumItemLabels");
+            assert_eq!(schema["enumDescriptions"], json!([]), "{key} empty enumDescriptions");
+        }
     }
 
     #[test]

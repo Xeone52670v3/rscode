@@ -18,7 +18,7 @@ use super::list_scroll::ListId;
 use super::comment_thread_widget::{BODY_LINE, COMMENT_CHROME, EDIT_FORM, Place, REPLY_EDITOR_FORM, ThreadWidget, additional_actions, comment_thread_label, floating_additional_actions_height};
 use super::peek_view::UI_FONT;
 use crate::editor::injected_text::InjectionOwner;
-use crate::editor::{OpenEditor, Position, Scroll, Viewport, column_x};
+use crate::editor::{OpenEditor, Position, Scroll, Viewport};
 use crate::menus::{MenuAction, MenuId, menu_actions};
 
 #[cfg(test)]
@@ -461,10 +461,9 @@ impl CodeGeometry<'_> {
     /// `visibleColumnFromColumn` of the view line's content, which holds injected text as chars: a color box's
     /// injection is one no-break space (colorDetector.ts); the others are taken as wide as they draw.
     fn estimated_columns(&self, line: usize) -> f32 {
-        let document = self.editor.document();
-        let text = &document.lines[line];
+        let count = self.editor.document().lines[line].chars().count();
         let injected: f32 = self.editor.injected_text_on(line).iter().map(|injection| if injection.owner == InjectionOwner::Color { 1. } else { injection.columns }).sum();
-        column_x(text, text.chars().count(), document.indentation.tab_size) + injected
+        self.editor.column_x_of(line, count) + injected
     }
 }
 
@@ -831,8 +830,9 @@ impl Workbench {
     /// `_render` and the pending `_show` placements of the floating widgets of the active editor, of a diff's side
     /// without the focus, and of a multi diff editor's file sides.
     pub(super) fn lay_out_floating_comment_widgets(&mut self, window: &Window) {
-        // A focused reply's editor is the active one; the widgets stay with the pane's editor.
-        let active = self.editors.pane_editor().map(|active| FloatingHost::of(active, self.pane_editor_viewport()));
+        // A focused reply's editor is the active one; the widgets stay with the pane's editor. A multi diff file side
+        // is as tall as its content: its widgets are laid out in the list (`lay_out_multi_diff_floating_widgets`).
+        let active = self.editors.pane_editor().filter(|active| self.editors.multi_diff_side(active.model_id).is_none()).map(|active| FloatingHost::of(active, self.pane_editor_viewport()));
         let unfocused = self.diff_unfocused_floating_host();
         for host in [active, unfocused].into_iter().flatten() {
             self.lay_out_floating_widgets_in(&host, window);
@@ -1134,7 +1134,7 @@ impl Workbench {
 
     /// Where the widgets of editor `model_id` show: the active editor, a diff's original side or a multi diff file side.
     fn floating_host(&self, model_id: u32, window: &Window) -> Option<FloatingHost> {
-        if let Some(active) = self.editors.pane_editor().filter(|active| active.model_id == model_id) {
+        if let Some(active) = self.editors.pane_editor().filter(|active| active.model_id == model_id && self.editors.multi_diff_side(model_id).is_none()) {
             return Some(FloatingHost::of(active, self.pane_editor_viewport()));
         }
         if let Some(unfocused) = self.diff_unfocused_floating_host().filter(|host| host.model_id == model_id) {

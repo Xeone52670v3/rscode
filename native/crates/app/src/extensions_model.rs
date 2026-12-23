@@ -45,7 +45,7 @@ impl Extension {
 
     pub fn identifier(&self) -> Identifier {
         if let Some(gallery) = &self.gallery {
-            return Identifier { id: gallery.id.clone(), uuid: Some(gallery.uuid.clone()) };
+            return Identifier { id: gallery.id.clone(), uuid: (!gallery.uuid.is_empty()).then(|| gallery.uuid.clone()) };
         }
         let local = self.local.as_ref().expect("an extension is installed or from the gallery");
         Identifier { id: local.id.clone(), uuid: local.description["uuid"].as_str().map(str::to_owned) }

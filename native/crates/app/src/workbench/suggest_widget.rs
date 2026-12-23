@@ -11,7 +11,7 @@ use super::editor_message::horizontal_in_page;
 use super::suggest_controller::InsertFlags;
 use super::editor_options::{SUGGEST_FONT_SIZE, SUGGEST_LINE_HEIGHT};
 use super::editor_view::font_info::EditorFont;
-use crate::editor::{OpenEditor, Position, column_x};
+use crate::editor::{OpenEditor, Position};
 use crate::filters::create_matches;
 use crate::keybindings;
 use crate::menus::{MenuAction, MenuId, menu_group_actions};
@@ -339,7 +339,6 @@ impl Workbench {
         context.insert("acceptSuggestionOnEnter".into(), json!(matches!(accept_on_enter.as_str(), Some("on" | "smart") | None)));
         context.insert("suggestionInsertMode".into(), self.suggest_setting(editor, "editor.suggest.insertMode"));
         let head = editor.selection().head;
-        let line = editor.document().lines[head.line].clone();
         let smart = accept_on_enter == "smart";
         let visible = self.suggest_widget_visible();
         let auto = self.suggest.session.as_ref().is_some_and(|session| session.options.auto);
@@ -353,7 +352,8 @@ impl Workbench {
             let mut makes_text_edit = true;
             let typed = head.column.saturating_sub(item.edit_start.column);
             if smart && auto && item.additional_text_edits.is_null() && item.insert_text_rules & crate::suggest::INSERT_AS_SNIPPET == 0 && typed == item.insert_text.chars().count() {
-                let old: String = line.chars().skip(item.edit_start.column).take(typed).collect();
+                // The typed chars alone: the context keys are gathered several times a frame.
+                let old: String = editor.document().lines[head.line].chars().skip(item.edit_start.column).take(typed).collect();
                 makes_text_edit = old != item.insert_text;
             }
             context.insert("suggestionMakesTextEdit".into(), json!(makes_text_edit));
@@ -388,8 +388,8 @@ impl Workbench {
         if self.suggest.session.as_ref().is_none_or(|session| session.model_id != editor.model_id) || editor.folding.is_hidden(position.line) {
             return None;
         }
-        let text = editor.document().lines.get(position.line)?.clone();
-        let left = column_x(&text, position.column, editor.document().indentation.tab_size) * char_width - editor.scroll.left + content_left;
+        editor.document().lines.get(position.line)?;
+        let left = editor.column_x_of(position.line, position.column) * char_width - editor.scroll.left + content_left;
         let line_top = editor.line_top(editor.view_line(position.line), self.editors.viewport) - editor.scroll.top;
         let editor_bounds = self.text_area_bounds.get();
         let window_size = window.viewport_size().map(f32::from);

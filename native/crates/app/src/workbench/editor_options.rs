@@ -2,25 +2,33 @@
 //! `validate`, read for a code editor with its language's `[lang]` block or, outside one, from the configuration.
 
 use config::configuration::Overrides;
+use config::service::Settings;
 use serde_json::{Value, json};
 
 use super::Workbench;
 use crate::editor::OpenEditor;
 
 /// editorOptions.ts `IEditorOption`: the setting and its `validate`, which falls back to the option's default.
-pub(super) struct EditorOption<T> {
+pub(crate) struct EditorOption<T> {
     pub(super) key: &'static str,
     validate: fn(&Value) -> T,
+}
+
+impl<T> EditorOption<T> {
+    /// textEditor.ts / textResourceConfigurationService.ts: the option for a code editor's resource and language.
+    pub(crate) fn read(&self, settings: &Settings, editor: &OpenEditor) -> T {
+        let document = editor.document();
+        let overrides = Overrides { resource: Some(&document.path), override_identifier: Some(&document.language_id) };
+        let value = settings.get_value(Some(self.key), &overrides);
+        (self.validate)(value.as_ref().unwrap_or(&Value::Null))
+    }
 }
 
 impl Workbench {
     /// textEditor.ts `updateEditorConfiguration`: a code editor's option, read for its resource and language
     /// (textResourceConfigurationService.ts), so a `[lang]` block overrides it.
     pub(super) fn editor_option<T>(&self, editor: &OpenEditor, option: &EditorOption<T>) -> T {
-        let document = editor.document();
-        let overrides = Overrides { resource: Some(&document.path), override_identifier: Some(&document.language_id) };
-        let value = self.settings.lock().unwrap().get_value(Some(option.key), &overrides);
-        (option.validate)(value.as_ref().unwrap_or(&Value::Null))
+        option.read(&self.settings.lock().unwrap(), editor)
     }
 
     /// `editor_option` of the active code editor, the one `with_group` and `with_code_editor` put under the mouse,
@@ -29,6 +37,16 @@ impl Workbench {
         match self.editors.active() {
             Some(editor) => self.editor_option(editor, option),
             None => self.global_editor_option(option),
+        }
+    }
+
+    /// modelService.ts `_readModelOptions`: `editor.bracketPairColorization` of a code editor's model, read for its
+    /// resource and language.
+    pub(super) fn bracket_pair_colorization(&self, editor: &OpenEditor) -> crate::syntax::BracketPairColorization {
+        let settings = self.settings.lock().unwrap();
+        crate::syntax::BracketPairColorization {
+            enabled: BRACKET_PAIR_COLORIZATION_ENABLED.read(&settings, editor),
+            independent_color_pool_per_bracket_type: BRACKET_PAIR_COLORIZATION_INDEPENDENT_COLOR_POOL_PER_BRACKET_TYPE.read(&settings, editor),
         }
     }
 
@@ -55,11 +73,14 @@ const CURSOR_STYLES: &[&str] = &["line", "block", "underline", "line-thin", "blo
 pub(super) const ACCESSIBILITY_PAGE_SIZE: EditorOption<usize> = EditorOption { key: "editor.accessibilityPageSize", validate: |value| clamped_int(value, 500, 1, MAX_SAFE_SMALL_INTEGER) };
 pub(super) const ACCESSIBILITY_SUPPORT: EditorOption<&str> = EditorOption { key: "editor.accessibilitySupport", validate: |value| string_set(value, "auto", &["auto", "off", "on"]) };
 pub(super) const ARIA_LABEL: EditorOption<String> = EditorOption { key: "editor.ariaLabel", validate: |value| string(value, &crate::nls::localize_key(Some("vs/editor/common/config/editorOptions#editorViewAccessibleLabel"), "Editor content")) };
+pub(super) const BRACKET_PAIR_COLORIZATION_ENABLED: EditorOption<bool> = EditorOption { key: "editor.bracketPairColorization.enabled", validate: |value| boolean(value, true) };
+pub(super) const BRACKET_PAIR_COLORIZATION_INDEPENDENT_COLOR_POOL_PER_BRACKET_TYPE: EditorOption<bool> = EditorOption { key: "editor.bracketPairColorization.independentColorPoolPerBracketType", validate: |value| boolean(value, false) };
 /// codeActionContributions.ts, not an editor option: the schema's default.
 pub(super) const CODE_ACTIONS_TRIGGER_ON_FOCUS_CHANGE: EditorOption<bool> = EditorOption { key: "editor.codeActions.triggerOnFocusChange", validate: |value| boolean(value, false) };
 pub(super) const COLUMN_SELECTION: EditorOption<bool> = EditorOption { key: "editor.columnSelection", validate: |value| boolean(value, false) };
 pub(super) const CONTEXTMENU: EditorOption<bool> = EditorOption { key: "editor.contextmenu", validate: |value| boolean(value, true) };
 pub(super) const CURSOR_BLINKING: EditorOption<&str> = EditorOption { key: "editor.cursorBlinking", validate: |value| string_set(value, "blink", &["blink", "smooth", "phase", "expand", "solid"]) };
+pub(super) const CURSOR_SMOOTH_CARET_ANIMATION: EditorOption<&str> = EditorOption { key: "editor.cursorSmoothCaretAnimation", validate: |value| string_set(value, "off", &["off", "explicit", "on"]) };
 pub(super) const CURSOR_STYLE: EditorOption<&str> = EditorOption { key: "editor.cursorStyle", validate: |value| string_set(value, "line", CURSOR_STYLES) };
 pub(super) const DEFINITION_LINK_OPENS_IN_PEEK: EditorOption<bool> = EditorOption { key: "editor.definitionLinkOpensInPeek", validate: |value| boolean(value, false) };
 pub(super) const DOUBLE_CLICK_SELECTS_BLOCK: EditorOption<bool> = EditorOption { key: "editor.doubleClickSelectsBlock", validate: |value| boolean(value, true) };
@@ -123,7 +144,7 @@ pub(super) const RENAME_ENABLE_PREVIEW: EditorOption<bool> = EditorOption { key:
 pub(super) const RENDER_CONTROL_CHARACTERS: EditorOption<bool> = EditorOption { key: "editor.renderControlCharacters", validate: |value| boolean(value, true) };
 pub(super) const RENDER_WHITESPACE: EditorOption<&str> = EditorOption { key: "editor.renderWhitespace", validate: |value| string_set(value, "selection", &["none", "boundary", "selection", "trailing", "all"]) };
 pub(super) const ROUNDED_SELECTION: EditorOption<bool> = EditorOption { key: "editor.roundedSelection", validate: |value| boolean(value, true) };
-pub(super) const SCROLL_BEYOND_LAST_LINE: EditorOption<bool> = EditorOption { key: "editor.scrollBeyondLastLine", validate: |value| boolean(value, true) };
+pub(crate) const SCROLL_BEYOND_LAST_LINE: EditorOption<bool> = EditorOption { key: "editor.scrollBeyondLastLine", validate: |value| boolean(value, true) };
 pub(super) const SCROLL_ON_MIDDLE_CLICK: EditorOption<bool> = EditorOption { key: "editor.scrollOnMiddleClick", validate: |value| boolean(value, false) };
 /// `EditorScrollbar.validate`: clamped to 0 to 1000.
 pub(super) const SCROLLBAR_HORIZONTAL_SCROLLBAR_SIZE: EditorOption<usize> = EditorOption { key: "editor.scrollbar.horizontalScrollbarSize", validate: |value| clamped_int(value, 12, 0, 1000) };

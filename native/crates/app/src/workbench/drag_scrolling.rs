@@ -7,7 +7,7 @@ use std::time::Instant;
 use gpui::{Context, Modifiers, Pixels, Point};
 
 use super::Workbench;
-use crate::editor::{Position, column_x};
+use crate::editor::Position;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Outside {
@@ -130,8 +130,7 @@ impl Workbench {
 
     fn line_end_visible(&self, position: Position) -> f32 {
         let editor = self.editors.active().expect("a drag scrolling runs on an open editor");
-        let document = editor.document();
-        column_x(&document.lines[position.line], position.column, document.indentation.tab_size)
+        editor.column_x_of(position.line, position.column)
     }
 }
 

@@ -766,10 +766,31 @@ mod tests {
         main.take_events();
         assert!(main.watcher.as_ref().unwrap().roots().is_empty(), "fallback survived restored workspace coverage");
 
-        // Drain FSEvents' startup batch before measuring a single write. Count the URIs
-        // in outgoing `$onFileEvent` arguments across batches from both possible sources.
-        std::thread::sleep(Duration::from_millis(400));
-        main.take_events();
+        // FSEvents can fold an update into the file's creation. Probe until the restored
+        // watch reports an update, then require a quiet interval before the measured write.
+        let quiet = Duration::from_millis(400);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut interval = quiet;
+        let mut ready = false;
+        loop {
+            assert!(deadline.saturating_duration_since(std::time::Instant::now()) >= interval, "restored watch did not settle (updated: {ready})");
+            match main.receiver.recv_timeout(interval) {
+                Ok((_, _, batch)) => {
+                    if batch.iter().any(|change| change.path == file && change.kind == ChangeType::Updated) {
+                        ready = true;
+                        interval = quiet;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if ready => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    std::fs::write(&file, "export const card = 3; // probe").unwrap();
+                    interval = (interval * 2).min(Duration::from_secs(4));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+
+        // Count the URIs in outgoing `$onFileEvent` arguments across batches from both possible sources.
         std::fs::write(&file, "export const card = 4;").unwrap();
         let wanted = file_uri(&file);
         let mut changed = 0;
@@ -778,7 +799,7 @@ mod tests {
             for event in main.take_events() {
                 let hits = event["changed"].as_array().unwrap().iter().filter(|uri| **uri == wanted).count();
                 if hits > 0 && changed == 0 {
-                    deadline = std::time::Instant::now() + Duration::from_millis(400);
+                    deadline = std::time::Instant::now() + quiet;
                 }
                 changed += hits;
             }

@@ -301,6 +301,7 @@ impl Workbench {
         let focus = self.editor_focus.clone();
         // Linux: the editor window takes the main window's title bar style (title_bar_style.rs).
         let window_decorations = super::title_bar_style::window_options_decorations(self.native_title_bar);
+        let simple_full_screen = self.uses_simple_full_screen();
         cx.defer(move |cx| {
             let titlebar = TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(10.), px(10.))) };
             // window.ts `WindowMinimumSize`.
@@ -318,6 +319,7 @@ impl Workbench {
                     true
                 });
                 super::title_bar_style::refresh_on_decorations_change(window);
+                crate::full_screen::prepare_window(window, simple_full_screen);
                 let activated = workbench.clone();
                 cx.new(|cx| AuxiliaryWindow {
                     workbench: workbench.clone(),
@@ -447,6 +449,10 @@ impl Workbench {
         let auxiliary = self.auxiliary_part_of_window(window).is_some();
         context.insert("isAuxiliaryWindowFocusedContext".into(), json!(auxiliary));
         context.insert("isAuxiliaryWindow".into(), json!(auxiliary));
+        // titlebarPart.ts `IsCompactTitleBarContext`: an editor window's title bar is compact with its window
+        // (auxiliaryEditorPart.ts `updateOptions({ compact })`); the main window's never is.
+        let compact = self.auxiliary_part_of_window(window).is_some_and(|part| self.is_compact_part(part));
+        context.insert("isCompactTitleBar".into(), json!(compact));
     }
 
     /// An editor window: the title bar, the part's groups and the status bar with the part's editor status

@@ -58,7 +58,8 @@ impl Workbench {
 
     /// `ResourceRenderer` of a folder node: twistie, folder icon, the compressed label and `MenuId.SCMResourceFolderContext`
     /// inline on hover and as its context menu, run with the folder's resources (`RepositoryPaneActionRunner`).
-    pub(super) fn scm_folder_row(&self, provider: &Provider, group: &Group, path: PathBuf, label: String, depth: usize, context: Rc<crate::contextkey::KeyContext>, cx: &mut Context<Self>) -> Stateful<Div> {
+    #[allow(clippy::too_many_arguments, reason = "provider, group, folder path and label, depth, tree indent and menu context")]
+    pub(super) fn scm_folder_row(&self, provider: &Provider, group: &Group, path: PathBuf, label: String, depth: usize, tree_indent: f32, context: Rc<crate::contextkey::KeyContext>, cx: &mut Context<Self>) -> Stateful<Div> {
         let foreground = self.foreground_or("sideBar.foreground");
         let key = (provider.handle, group.handle, path);
         let expanded = !self.scm.collapsed_folders.contains(&key);
@@ -86,8 +87,8 @@ impl Workbench {
             .group(id.clone())
             .h(px(ROW_HEIGHT))
             .relative()
-            // A group's children: one tree level (8px) further in than the group row's twistie.
-            .pl(px(INDENT * (2 + depth) as f32 + 3.))
+            // A group's children: one tree level (`tree_indent`) further in than the group row's twistie.
+            .pl(px(INDENT + (1 + depth) as f32 * tree_indent + 3.))
             .pr(px(8.))
             .flex()
             .items_center()
@@ -107,7 +108,10 @@ impl Workbench {
             .child(hover)
             .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground))
             // explorerViewer.ts as the Explorer: a theme without folder icons (Seti) puts the label right after the twistie.
-            .children(icon.map(|icon| icon.ml(px(3.))))
+            .children(icon.map(|icon| {
+                let icon_selector = format!("{id}-icon");
+                icon.debug_selector(move || icon_selector).ml(px(3.))
+            }))
             .child(div().flex_1().min_w_0().ml(px(label_margin)).truncate().child(label))
             .child(div().flex_shrink_0().invisible().group_hover(id, |actions| actions.visible()).child(actions))
             .children(badge)

@@ -153,3 +153,61 @@ fn the_launch_picker_shrinks_before_the_run_and_debug_title(cx: &mut TestAppCont
     assert!(picker.right() <= actions.right(), "picker {picker:?} overflows actions {actions:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// viewPaneContainer.ts `onContextMenu` with viewDescriptorService.ts
+/// `registerViewsVisibilityActionsForContainer`: a right click on a pane header shows Hide '<view>' and then the
+/// container's view toggles in registration order, Folders among them disabled because it cannot be hidden.
+#[gpui::test]
+fn a_right_click_on_a_pane_header_hides_the_view_and_lists_the_container_toggles(cx: &mut TestAppContext) {
+    use crate::workbench::view_panes::{FILE_VIEW, OUTLINE_VIEW, TIMELINE_VIEW};
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-view-title-menu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = dir.clone();
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let workspace = config::workspace::Workspace::folder(folder.clone());
+        Workbench::new(theme, app_root.clone(), Some(workspace), Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx)
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.view.explorer", Vec::new(), window, cx)));
+    cx.run_until_parked();
+
+    let header = cx.debug_bounds("pane-header-outline").expect("the Outline pane draws its header");
+    cx.simulate_mouse_down(header.center(), gpui::MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let menu = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().expect("the pane header opens its menu").levels[0].actions.clone());
+    // `1_hide` order 1: `${viewDescriptor.id}.removeView`, titled `Hide '{0}'`.
+    assert!(matches!(&menu[0], MenuAction::Command { id, title, enabled: true, .. } if id == &format!("{OUTLINE_VIEW}.removeView") && title == "Hide 'Outline'"), "{menu:?}");
+    assert!(matches!(menu[1], MenuAction::Separator), "the toggles follow their own group: {menu:?}");
+    let toggle = |view: &str| {
+        let id = format!("{view}.toggleVisibility");
+        menu.iter().position(|action| matches!(action, MenuAction::Command { id: command, .. } if *command == id)).unwrap_or_else(|| panic!("{id} in {menu:?}"))
+    };
+    // `2_toggleVisibility` with the descriptors' order as each item's: Folders, Outline, then Timeline.
+    assert!(toggle(FILE_VIEW) < toggle(OUTLINE_VIEW) && toggle(OUTLINE_VIEW) < toggle(TIMELINE_VIEW), "{menu:?}");
+    // explorerViewlet.ts: Folders sets `canToggleVisibility: false`, so its toggle and its Hide stay disabled.
+    assert!(matches!(&menu[toggle(FILE_VIEW)], MenuAction::Command { title, enabled: false, checked: true, .. } if title == "Folders"), "{menu:?}");
+    assert!(matches!(&menu[toggle(OUTLINE_VIEW)], MenuAction::Command { title, enabled: true, checked: true, .. } if title == "Outline"), "{menu:?}");
+
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(&format!("{OUTLINE_VIEW}.removeView"), Vec::new(), window, cx)));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.view_hidden("explorer", OUTLINE_VIEW)), "Hide 'Outline' hides the view");
+
+    // The pane header's menu is still open, and its block takes every press until it closes.
+    workbench.update_in(cx, |workbench, window, cx| workbench.hide_context_menu(window, cx));
+    // viewPaneContainer.ts `showContextMenu`: the title, outside every pane, carries the container's own menu.
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let title = cx.debug_bounds("side-bar-title-label").expect("the Explorer draws its title");
+    cx.simulate_mouse_down(title.center(), gpui::MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let menu = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().expect("the title opens the container's menu").levels[0].actions.clone());
+    let titles: Vec<String> = menu.iter().filter_map(|action| match action {
+        MenuAction::Command { title, .. } => Some(title.clone()),
+        _ => None,
+    }).collect();
+    assert!(titles.contains(&"Outline".to_string()) && titles.contains(&"Timeline".to_string()), "{menu:?}");
+    assert!(!titles.iter().any(|title| title.starts_with("Hide '")), "the container's menu has no Hide: {menu:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

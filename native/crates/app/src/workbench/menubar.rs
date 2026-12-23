@@ -34,6 +34,13 @@ use crate::update::State;
 
 /// GTK 3 Adwaita's `menubar > menuitem`: a 16px minimum height and 4px of padding above and below.
 const NATIVE_MENU_BAR_HEIGHT: f32 = 24.;
+const APP_ICON_WIDTH: f32 = 35.;
+const MENU_TITLE_FONT_SIZE: f32 = 13.;
+const MENU_TITLE_PADDING: f32 = 8.;
+
+fn menu_title_width(label: &str, window: &Window) -> Pixels {
+    px(super::panel::text_width(label, MENU_TITLE_FONT_SIZE, window).ceil() + 2. * MENU_TITLE_PADDING)
+}
 
 actions!(menubar, [Hide, HideOthers, ShowAll]);
 
@@ -249,15 +256,27 @@ impl Workbench {
         super::keyboard::report_failure(outcome, cx);
     }
 
+    pub(super) fn title_bar_left_min_width(&self, window: &Window) -> Pixels {
+        let icon = if crate::full_screen::is_full_screen(window) { px(0.) } else { px(APP_ICON_WIDTH) };
+        let menu = match menubar_visibility(&self.setting("window.menuBarVisibility")) {
+            "hidden" => px(0.),
+            "toggle" if self.menubar_focus.state < MenubarState::Focused => px(0.),
+            "compact" => px(APP_ICON_WIDTH),
+            _ => px(16. + 2. * MENU_TITLE_PADDING),
+        };
+        icon + menu
+    }
+
     /// titlebarPart.ts `.titlebar-left` of a custom title bar on Windows and Linux: the app icon, 35px wide with the
     /// product icon at 16px (titlebarpart.css `.window-appicon`, none in full screen), then the main window's menu bar.
     /// The icon drags the window, or with `window.doubleClickIconToClose` closes it on a double click instead.
-    pub(super) fn title_bar_left(&self, auxiliary: bool, foreground: Rgba, context: Option<&crate::contextkey::KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn title_bar_left(&self, auxiliary: bool, foreground: Rgba, context: Option<&crate::contextkey::KeyContext>, width: Option<Pixels>, window: &Window, cx: &mut Context<Self>) -> Div {
         let close_on_double_click = self.setting("window.doubleClickIconToClose") == true;
         let icon = div()
             .id("window-appicon")
             .debug_selector(|| "window-appicon".into())
-            .w(px(35.))
+            .w(px(APP_ICON_WIDTH))
+            .when(width.is_some(), |icon| icon.flex_shrink_0())
             .h_full()
             .flex()
             .items_center()
@@ -273,26 +292,28 @@ impl Workbench {
             });
         // titlebarPart.ts: the app icon only under the custom title bar, the menu bar only without the native menu.
         let native_title_bar = cfg!(target_os = "linux") && self.native_title_bar;
+        let show_icon = !crate::full_screen::is_full_screen(window) && !native_title_bar;
+        let menu_width = width.map(|width| if show_icon { width - px(APP_ICON_WIDTH) } else { width });
         div()
             .flex()
-            .when(!window.is_fullscreen() && !native_title_bar, |left| left.child(icon))
-            .children((!auxiliary && !self.has_native_menu()).then(|| self.custom_menubar(foreground, context, window, cx)).flatten())
+            .when(show_icon, |left| left.child(icon))
+            .children((!auxiliary && !self.has_native_menu()).then(|| self.custom_menubar(foreground, context, menu_width, window, cx)).flatten())
     }
 
     /// The menu bar Electron puts under the desktop's title bar on Linux (window.ts `hasNativeMenu`, GTK's menu bar):
     /// the port's menu bar in a row of its own, as gpui_platform_linux draws no menu bar.
     pub(super) fn native_menu_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.has_native_menu() || window.is_fullscreen() {
+        if !self.has_native_menu() || crate::full_screen::is_full_screen(window) {
             return None;
         }
         let foreground = self.color("menu.foreground");
-        let menubar = self.custom_menubar(foreground, None, window, cx)?;
+        let menubar = self.custom_menubar(foreground, None, None, window, cx)?;
         Some(div().debug_selector(|| "native-menubar".into()).w_full().h(px(NATIVE_MENU_BAR_HEIGHT)).flex_none().bg(self.color("menu.background")).child(menubar.h_full()))
     }
 
     /// menubarControl.ts `CustomMenubarControl`, the menu bar titlebarPart.ts puts after the app icon on Windows:
     /// a title per top-level menu, or one `menu` button under `compact`.
-    pub(super) fn custom_menubar(&self, foreground: Rgba, context: Option<&crate::contextkey::KeyContext>, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn custom_menubar(&self, foreground: Rgba, context: Option<&crate::contextkey::KeyContext>, width: Option<Pixels>, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let setting = self.setting("window.menuBarVisibility");
         let visibility = menubar_visibility(&setting);
         // menubar.ts `HIDDEN`: `toggle` shows the bar only while Alt has focused it or a menu is open.
@@ -301,9 +322,6 @@ impl Workbench {
             "toggle" => self.menubar_focus.state >= MenubarState::Focused,
             _ => true,
         };
-        if !shown {
-            return None;
-        }
         let selection = self.color("menubar.selectionBackground");
         let selection_foreground = self.theme.color("menubar.selectionForeground");
         let focus_border = self.color("focusBorder");
@@ -320,8 +338,9 @@ impl Workbench {
                 .occlude()
                 .child(output_view::bounds_tracker(bounds))
         };
-        let menubar = div().h_full().flex().text_size(px(13.)).text_color(foreground);
+        let menubar = div().h_full().flex().text_size(px(MENU_TITLE_FONT_SIZE)).text_color(foreground);
         if visibility == "compact" {
+            self.set_menubar_overflow(None, window, cx);
             let bounds = Rc::new(Cell::new(Bounds::default()));
             let menu = button("menubar-compact".into(), bounds.clone())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, _, window, cx| {
@@ -329,7 +348,7 @@ impl Workbench {
                     cx.stop_propagation();
                     workbench.show_custom_menu(None, bounds.get(), window, cx)
                 }))
-                .w(px(35.))
+                .w(px(APP_ICON_WIDTH))
                 .justify_center()
                 .hover(|menu| menu.bg(selection))
                 .child(self.icon("menu", 16., 16., foreground));
@@ -345,27 +364,73 @@ impl Workbench {
                 &own_context
             }
         };
-        let mut titles = Vec::new();
-        let mut index = 0;
-        for action in menu_actions(&self.menus, MenuId::MenubarMainMenu, context) {
-            let MenuAction::Submenu { title, .. } = action else { continue };
-            let group: SharedString = format!("menubar-{index}").into();
+        let mut titles: Vec<_> = menu_actions(&self.menus, MenuId::MenubarMainMenu, context).into_iter().filter_map(|action| match action {
+            MenuAction::Submenu { title, .. } => Some(title),
+            _ => None,
+        }).collect();
+        // menubar.ts `updateOverflowAction`: save room for the overflow button only after the full row fails to fit.
+        // Reserve space for both forms of a localized title so showing its mnemonic cannot shift the overflow.
+        let mut overflow_start = None;
+        if let Some(width) = width {
+            let widths: Vec<_> = titles.iter().map(|title| {
+                let label = mnemonic_menu_label(title);
+                let mnemonic_label = focus::mnemonic_title(title).0;
+                let width = menu_title_width(&label, window);
+                if label == mnemonic_label { width } else { width.max(menu_title_width(&mnemonic_label, window)) }
+            }).collect();
+            let mut used = widths.iter().copied().fold(px(0.), |sum, width| sum + width);
+            if used > width {
+                let overflow_width = px(16. + 2. * MENU_TITLE_PADDING);
+                for title_width in widths.into_iter().rev() {
+                    titles.pop();
+                    used -= title_width;
+                    if used + overflow_width <= width {
+                        break;
+                    }
+                }
+                overflow_start = Some(titles.len());
+                titles.push(Default::default());
+            }
+        }
+        if !shown {
+            self.set_menubar_overflow(overflow_start, window, cx);
+            return None;
+        }
+        self.set_menubar_overflow(overflow_start, window, cx);
+        if let Some(index) = self.menubar_focus.pending_mnemonic {
+            // Defer from this draw so the buttons' bounds trackers run before either menu level opens.
+            let workbench = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if let Some(workbench) = workbench.upgrade() {
+                    workbench.update(cx, |workbench, cx| workbench.resume_menubar_mnemonic(index, window, cx));
+                }
+            });
+        }
+        let buttons = titles.into_iter().enumerate().map(|(index, title)| {
+            let overflow = overflow_start == Some(index);
+            let group: SharedString = if overflow { "menubar-overflow".into() } else { format!("menubar-{index}").into() };
             let highlighted = self.menubar_focus.highlighted(index);
-            let label = match self.menubar_focus.show_mnemonics {
-                true => underlined_mnemonic(&title).into_any_element(),
-                false => mnemonic_menu_label(&title).into_any_element(),
+            let label = if overflow {
+                let icon_color = if highlighted { selection_foreground.unwrap_or(foreground) } else { foreground };
+                self.icon("menubar-more", 16., 16., icon_color).into_any_element()
+            } else if self.menubar_focus.show_mnemonics {
+                underlined_mnemonic(&title).into_any_element()
+            } else {
+                mnemonic_menu_label(&title).into_any_element()
             };
             // menubarControl.css: `.open` and `:focus` titles take the selection colors, `:focus` with the focus
             // border; the pointer's hover only while the focus is not in the bar.
             let label = div()
-                .px(px(8.))
+                .px(px(MENU_TITLE_PADDING))
                 .rounded(px(5.))
                 .line_height(px(22.))
                 .when(!focused_bar, |label| label.group_hover(group.clone(), move |label| label.bg(selection)))
                 .when(highlighted, |label| label.bg(selection).when_some(selection_foreground, |label, color| label.text_color(color)))
                 .when(highlighted && focused_bar, |label| label.relative().child(div().absolute().inset_0().rounded(px(5.)).border_1().border_color(focus_border)))
                 .child(label);
-            let title_button = button(group.clone(), self.menubar_focus.title_bounds(index))
+            button(group.clone(), self.menubar_focus.title_bounds(index))
+                .when(width.is_some(), |button| button.flex_shrink_0())
+                .when(overflow, |button| button.aria_label(crate::nls::localize_key(Some("vs/base/browser/ui/menu/menubar#mMore"), "More").into_owned()))
                 .group(group)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, _, window, cx| {
                     cx.stop_propagation();
@@ -376,11 +441,9 @@ impl Workbench {
                         workbench.menubar_title_hover(index, window, cx);
                     }
                 }))
-                .child(label);
-            titles.push(title_button);
-            index += 1;
-        }
-        Some(menubar.children(titles).when_some(self.menubar_focus.handle().filter(|_| focused_bar), |menubar, handle| menubar.track_focus(handle)))
+                .child(label)
+        });
+        Some(menubar.children(buttons).when_some(self.menubar_focus.handle().filter(|_| focused_bar), |menubar, handle| menubar.track_focus(handle)))
     }
 
     /// Opens the menu bar's menu `index` below `anchor`, or under `compact` (`None`) a menu of the menus.

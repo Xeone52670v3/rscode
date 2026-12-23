@@ -68,7 +68,10 @@ impl Workbench {
     /// `openExtension`: the extension's editor, reused when it is open; a click in the list opens it as preview.
     pub(super) fn open_extension_editor(&mut self, extension: Extension, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
         let id = extension.identifier().id;
-        let path = PathBuf::from(format!("{}", id.to_lowercase()));
+        let path = match extension.gallery.as_ref().filter(|gallery| gallery.store_kind == exthost::stores::StoreKind::Static) {
+            Some(gallery) => PathBuf::from(format!("{}@{}", id.to_lowercase(), gallery.store)),
+            None => PathBuf::from(id.to_lowercase()),
+        };
         // editorGroupFinder.ts `handleModalEditorPart`: an editor opened without preserveFocus closes the modal.
         if !preview {
             self.close_modal_editor(window, cx);
@@ -109,11 +112,11 @@ impl Workbench {
 
     /// The editor's extension as the workbench now knows it.
     fn editor_extension(&self, editor: &ExtensionEditor) -> Option<Extension> {
-        let mut extension = self.find_extension(&editor.id)?;
-        if extension.gallery.is_none() {
-            extension.gallery = editor.gallery.clone();
+        if let Some(gallery) = &editor.gallery {
+            let local = self.local_extensions_where(|installed| installed.id.eq_ignore_ascii_case(&editor.id));
+            return Some(self.gallery_extension(gallery, &local));
         }
-        Some(extension)
+        self.find_extension(&editor.id)
     }
 
     /// After a change: editors whose extension was uninstalled keep their gallery entry; the markdown stays.
@@ -134,13 +137,22 @@ impl Workbench {
             return;
         }
         let Some(extension) = self.editor_extension(editor) else { return };
-        let local = extension.local.as_ref().map(|local| local.location.clone());
+        let local = extension.local.as_ref().filter(|local| {
+            extension.gallery.as_ref().is_none_or(|gallery| local.description[exthost::stores::STORE_KEY] == gallery.store)
+        }).map(|local| local.location.clone());
+        let zed = extension.local.as_ref().filter(|local| local.description[exthost::zed_manifest::MANIFEST_KEY].is_object()).map(|local| {
+            let text = |key: &str| local.description[key].as_str().unwrap_or_default().to_owned();
+            (local.description["repository"]["url"].as_str().map(str::to_owned), text("name"), text("description"))
+        });
         let gallery = extension.gallery.clone();
         let name = if tab == Tab::Details { "readme" } else { "changelog" };
         let stores = self.stores.clone();
         let fetch = cx.background_executor().spawn(async move {
             if let Some(text) = local.as_deref().and_then(|folder| local_markdown(folder, name)) {
                 return Ok(text);
+            }
+            if let (None, Some((repository, id, description)), "readme") = (&gallery, &zed, name) {
+                return Ok(exthost::stores::zed::readme(repository.as_deref(), id, description, &crate::VERSION));
             }
             let gallery_extension = gallery.ok_or(())?;
             let text = if name == "readme" { stores.get_readme(&gallery_extension) } else { stores.get_changelog(&gallery_extension) };
@@ -188,7 +200,7 @@ impl Workbench {
         let tokens_css = self.tokens_css();
         let theme_styles = self.webview_theme_styles();
         let events = self.webview_events(window, cx);
-        let pre = self.app_root.join("src/vs/workbench/contrib/webview/browser/pre");
+        let pre = webview::pre_dir(&self.app_root);
         for editor in &mut self.extension_editors {
             let shown = active.as_deref() == Some(editor.path.as_path());
             if !shown {
@@ -410,11 +422,13 @@ impl Workbench {
         // `ExtensionEditorManageExtensionAction` shows for every state.
         {
             let id = extension.identifier().id;
+            let source = extension.store().map(str::to_owned);
             actions = actions.child(self.icon("gear", 22., 16., self.foreground_or("icon.foreground")).id("extension-editor-manage").rounded(px(4.)).cursor_pointer().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |workbench, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    let Some(extension) = workbench.find_extension(&id) else { return };
+                    let selected = workbench.extension_editors.iter().find(|editor| editor.id == id && editor.gallery.as_ref().map(|g| g.store.as_str()) == source.as_deref());
+                    let Some(extension) = selected.and_then(|editor| workbench.editor_extension(editor)).or_else(|| workbench.find_extension(&id)) else { return };
                     workbench.show_manage_extension_menu(extension, true, event.position, window, cx);
                 }),
             ));
@@ -436,7 +450,7 @@ impl Workbench {
             .overflow_hidden()
             .text_size(px(14.))
             .child(self.extension_icon(extension, 128.))
-            .child(div().pl(px(12.)).overflow_hidden().child(title).child(subtitle).child(div().mt(px(10.)).child(extension.description().to_owned())).child(actions))
+            .child(div().pl(px(12.)).overflow_hidden().child(title).child(subtitle).child(div().mt(px(10.)).child(extension.description().to_owned())).when_some(not_available(extension), |header, line| header.child(div().mt(px(4.)).child(line))).child(actions))
     }
 
     /// The navbar: 36px, the tabs in panel title colors, the checked one underlined.
@@ -527,6 +541,9 @@ impl Workbench {
             if let Some(size) = local.description["__metadata"]["size"].as_u64() {
                 entries.push((localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#size"), "Size"), format_size(size), false));
             }
+            if let Some(authors) = authors(extension) {
+                entries.push(("Authors".into(), authors, false));
+            }
             match self.stores.installed_store(local) {
                 exthost::stores::InstalledStore::None => {}
                 exthost::stores::InstalledStore::Enabled(store) => entries.push(("Store".into(), store.name.clone(), false)),
@@ -538,6 +555,9 @@ impl Workbench {
         if let Some(gallery) = &extension.gallery {
             let mut entries = Vec::new();
             if extension.local.is_none() {
+                if let Some(authors) = authors(extension) {
+                    entries.push(("Authors".into(), authors, false));
+                }
                 entries.push((localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#id"), "Identifier"), gallery.id.clone(), true));
                 entries.push((localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#Version"), "Version"), gallery.version.clone(), true));
                 if let Some(store) = self.stores.get(&gallery.store) {
@@ -830,6 +850,27 @@ fn gallery_resources(gallery: &exthost::stores::GalleryExtension) -> Vec<(std::b
     resources
 }
 
+/// A Zed extension's authors, without their email addresses.
+fn authors(extension: &Extension) -> Option<String> {
+    let authors: Vec<&str> = match (&extension.gallery, &extension.local) {
+        (Some(gallery), _) => gallery.authors.iter().map(String::as_str).collect(),
+        (None, Some(local)) => local.description[exthost::zed_manifest::MANIFEST_KEY]["authors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect(),
+        (None, None) => Vec::new(),
+    };
+    let names: Vec<&str> = authors.into_iter().map(exthost::stores::zed::author_name).filter(|name| !name.is_empty()).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// The parts of a Zed extension the port leaves out (port/notes.md "Zed extension bridge").
+fn not_available(extension: &Extension) -> Option<String> {
+    let parts = match (&extension.gallery, &extension.local) {
+        (Some(gallery), _) => exthost::zed_manifest::left_out_parts(&gallery.provides),
+        (None, Some(local)) => exthost::zed_manifest::left_out_parts(&exthost::zed_manifest::provides(&local.description[exthost::zed_manifest::MANIFEST_KEY])),
+        (None, None) => Vec::new(),
+    };
+    (!parts.is_empty()).then(|| format!("Not available in RSCode: {}", parts.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,4 +1116,20 @@ mod tests {
         assert!(up_inside < px(0.), "a wheel up inside the README leaves the page");
         assert_eq!(up_from_start, px(0.), "a wheel up from the README's start scrolls the page up");
     }
+    /// A Zed extension's page names its authors without their email and the parts the port leaves out, from the store's
+    /// row or, once installed, from its `extension.toml`.
+    #[test]
+    fn a_zed_page_names_its_authors_and_the_parts_left_out() {
+        let gallery = GalleryExtension { authors: vec!["Jane Doe <jane@example.com>".into(), "Max".into()], provides: vec!["grammars".into(), "slash-commands".into(), "context-servers".into()], ..GalleryExtension::default() };
+        let row = Extension { local: None, gallery: Some(gallery), state: crate::extensions_model::ExtensionState::Uninstalled, enablement: crate::extension_enablement::EnablementState::EnabledGlobally, running: false, restart_required: false };
+        assert_eq!(authors(&row).as_deref(), Some("Jane Doe, Max"));
+        assert_eq!(not_available(&row).as_deref(), Some("Not available in RSCode: Context Servers, Slash Commands"));
+        let manifest = json!({ "authors": ["Jane Doe <jane@example.com>"], "grammars": { "toml": {} } });
+        let description = json!({ "name": "toml", "publisher": "zed", "version": "1.0.0", "zedManifest": manifest });
+        let local = exthost::scan::ScannedExtension { id: "zed.toml".into(), location: PathBuf::new(), description: description.into() };
+        let installed = Extension { local: Some(local), gallery: None, state: crate::extensions_model::ExtensionState::Installed, ..row };
+        assert_eq!(authors(&installed).as_deref(), Some("Jane Doe"));
+        assert_eq!(not_available(&installed), None);
+    }
+
 }

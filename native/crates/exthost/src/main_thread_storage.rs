@@ -7,7 +7,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use config::workspace::Workspace;
 use serde_json::{Value, json};
 use storage::Storage;
 use storage::state::FileStorage;
@@ -26,13 +25,15 @@ pub struct MainThreadStorage {
 
 impl MainThreadStorage {
     /// Opens `state.vscdb` in the profile's `global` storage folder (`User/globalStorage` in the default profile)
-    /// and `User/workspaceStorage/<id>/state.vscdb`, creating the folders. A window without a folder keeps its
-    /// workspace state in memory.
-    pub fn open(paths: &SessionPaths, global: &Path) -> std::io::Result<Self> {
+    /// and `User/workspaceStorage/<id>/state.vscdb`, creating the folders. A window without a folder takes the id of
+    /// its empty workspace, `empty_window` (workspace.ts `toWorkspaceIdentifier`: its backup folder's name, else
+    /// `ext-dev` while developing an extension); without one it keeps its workspace state in memory.
+    pub fn open(paths: &SessionPaths, global: &Path, empty_window: Option<&str>) -> std::io::Result<Self> {
         std::fs::create_dir_all(global)?;
-        let workspace = match paths.workspace {
-            Some(workspace) => Storage::open(&workspace_storage(paths.user_data, workspace)?),
-            None => Storage::in_memory(),
+        let workspace = match (paths.workspace, empty_window) {
+            (Some(workspace), _) => Storage::open(&workspace_storage(paths.user_data, &workspace_id(workspace))?),
+            (None, Some(id)) => Storage::open(&workspace_storage(paths.user_data, id)?),
+            (None, None) => Storage::in_memory(),
         };
         let workspace = Arc::new(Mutex::new(workspace));
         Ok(MainThreadStorage { profile: Arc::new(Mutex::new(Storage::open(&global.join("state.vscdb")))), workspace })
@@ -124,9 +125,37 @@ pub fn generate_uuid() -> String {
 
 /// Upstream also writes `workspace.json` next to the database for its cleanup of stale workspace storage,
 /// which the port does not have.
-fn workspace_storage(user_data: &Path, workspace: &Workspace) -> std::io::Result<std::path::PathBuf> {
-    let dir = user_data.join("User/workspaceStorage").join(workspace_id(workspace));
+fn workspace_storage(user_data: &Path, id: &str) -> std::io::Result<std::path::PathBuf> {
+    let dir = user_data.join("User/workspaceStorage").join(id);
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join("state.vscdb"))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// rscode#240: workspace.ts `toWorkspaceIdentifier` names an empty window's workspace after its backup folder, so
+    /// its workspace state (the editor part's memento, the view states, the layout) is in
+    /// `User/workspaceStorage/<backup folder>/state.vscdb` and comes back when the window is restored with it.
+    #[test]
+    fn an_empty_window_keeps_its_workspace_state_under_its_backup_folder() {
+        let user_data = std::env::temp_dir().join(format!("exthost-empty-window-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&user_data);
+        let paths = SessionPaths { app_root: Path::new("/app"), user_data: &user_data, workspace: None };
+        let global = user_data.join("User/globalStorage");
+        let key = "memento/workbench.parts.editor";
+        let storage = MainThreadStorage::open(&paths, &global, Some("1791315756173")).unwrap();
+        storage.workspace.lock().unwrap().set(key, "{}".into());
+        drop(storage);
+        assert!(user_data.join("User/workspaceStorage/1791315756173/state.vscdb").is_file());
+
+        let restored = MainThreadStorage::open(&paths, &global, Some("1791315756173")).unwrap();
+        assert_eq!(restored.workspace.lock().unwrap().get(key), Some("{}"), "the restored window reads it back");
+        let other = MainThreadStorage::open(&paths, &global, Some("1791315756174")).unwrap();
+        assert_eq!(other.workspace.lock().unwrap().get(key), None, "another empty window has its own");
+        let unknown = MainThreadStorage::open(&paths, &global, None).unwrap();
+        assert_eq!(unknown.workspace.lock().unwrap().path(), None, "no id: in memory");
+        let _ = std::fs::remove_dir_all(&user_data);
+    }
+}

@@ -86,6 +86,12 @@ impl Workbench {
         context.insert("notebookCellMarkdownEditMode".into(), json!(cell.kind == MARKUP && row.editing));
         context.insert("notebookCellHasOutputs".into(), json!(!cell.outputs.is_empty()));
         context.insert("notebookCellInputIsCollapsed".into(), json!(false));
+        // The row's execution, not the focused cell's that `key_context` brought (`updateForExecutionState`).
+        if cell.kind == MARKUP {
+            context.remove("notebookCellExecuting");
+        } else {
+            context.insert("notebookCellExecuting".into(), json!(self.host.notebooks.kernels.state(&model.uri_string(), cell.handle).is_some()));
+        }
         let line_numbers = match self.notebook_views.cell_line_numbers.get(&cell_key(&cell.uri)) {
             Some(true) => "on",
             Some(false) => "off",

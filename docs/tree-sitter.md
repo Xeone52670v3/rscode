@@ -56,7 +56,13 @@ A change over the whole tree is cut to the nodes whose content changed (`treesit
 
 ## Grammar choice
 
-`app/src/languages/grammars.rs` is `treeSitterLibraryService.ts`: VS Code's four tree-sitter grammars (`TREESITTER_ALLOWED_SUPPORT`: `css`, `typescript`, `ini`, `regex`), their wasm from `node_modules/@vscode/tree-sitter-wasm/wasm` and highlights from `src/vs/editor/common/languages/highlights` under the app root, as upstream ships them. `tree_sitter_grammar` gives a language's grammar while `editor.experimental.preferTreeSitter.<language>` is on, read without the language override as upstream's `observableConfigValue` reads it; else the document is TextMate's. Each grammar compiles once for the process (`TreeSitterGrammar::load`, on the background), whatever registry the running extensions rebuild. A change of `preferTreeSitter` tokenizes again each open document whose backend changed (`Workbench::refresh_tokenizations`). The compiled modules are cached in `<user data>/CachedData/tree-sitter`.
+`app/src/languages/grammars.rs` is `treeSitterLibraryService.ts`: VS Code's four tree-sitter grammars (`TREESITTER_ALLOWED_SUPPORT`: `css`, `typescript`, `ini`, `regex`), their wasm from `node_modules/@vscode/tree-sitter-wasm/wasm` and highlights from `src/vs/editor/common/languages/highlights` under the app root, as upstream ships them. `tree_sitter_grammar` gives a language's grammar while `editor.experimental.preferTreeSitter.<language>` is on, read without the language override as upstream's `observableConfigValue` reads it; otherwise TextMate takes precedence over a Zed extension’s grammar. Each grammar compiles once for the process (`TreeSitterGrammar::load`, on the background), whatever registry the running extensions rebuild. A change of `preferTreeSitter` tokenizes again each open document whose backend changed (`Workbench::refresh_tokenizations`). The compiled modules are cached in `<user data>/CachedData/tree-sitter`.
+
+## Zed grammars and outline
+
+`app/src/languages.rs::Languages::tree_sitter_grammar` uses a Zed package’s grammar for a language without a TextMate grammar. `treesitter/src/capture_names.rs::textmate_scope` maps its highlight captures to scopes the active theme can color. The same choice applies when capturing tokens for inspection. Embedded-language injections are unsupported.
+
+`app/src/workbench/document_symbols.rs::Workbench::outline_model` combines extension host results with the grammar’s optional `outline.scm`. The background task reads the tree and text of the same version. `app/src/syntax/outline.rs::document_symbols` derives a symbol kind from context words, then the node kind, and falls back to a variable. Replacing the grammar invalidates that model’s cached outline.
 
 ## Check a change
 

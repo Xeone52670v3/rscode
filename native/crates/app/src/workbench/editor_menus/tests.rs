@@ -170,6 +170,67 @@ fn the_tab_bar_menu_switches_the_tabs_mode(cx: &mut TestAppContext) {
     assert_eq!(checked, [("workbench.action.showMultipleEditorTabs", "Multiple Tabs", true), ("workbench.action.showEditorTab", "Single Tab", false), ("workbench.action.hideEditorTabs", "Hidden", false)]);
 }
 
+fn double_click(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+    for click_count in [1, 2] {
+        cx.simulate_event(gpui::MouseDownEvent { position, modifiers: gpui::Modifiers::none(), button: MouseButton::Left, click_count, first_mouse: false });
+        cx.simulate_event(gpui::MouseUpEvent { position, modifiers: gpui::Modifiers::none(), button: MouseButton::Left, click_count });
+    }
+    cx.run_until_parked();
+}
+
+/// multiEditorTabsControl.ts: a double click on the tabs container itself opens a pinned untitled editor after the last
+/// tab (rscode#908); one on a tab only pins it.
+#[gpui::test]
+fn a_double_click_on_the_tab_bar_opens_an_untitled_editor_at_its_end(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("tab-bar-double-click", &["a.txt", "b.txt"], cx);
+    let active = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| (editor.document().name(), editor.preview)).unwrap());
+    // The first tab active: the new editor goes at the end, not right of it.
+    workbench.update(cx, |workbench, cx| {
+        workbench.editors.activate(0);
+        workbench.editors_changed(cx);
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    double_click(cx.debug_bounds("editor-tab-0").expect("the first tab").center(), cx);
+    assert_eq!(open_names(&workbench, cx), ["a.txt", "b.txt"], "a double click on a tab opens nothing");
+    let strip = cx.debug_bounds("editor-tab-strip").expect("the tab strip");
+    let empty = point(cx.debug_bounds("tab-action-1").expect("the last tab's close action").right() + px(40.), strip.center().y);
+    double_click(empty, cx);
+    assert_eq!(open_names(&workbench, cx), ["a.txt", "b.txt", "Untitled-1"]);
+    assert_eq!(active(cx), ("Untitled-1".to_string(), false), "the new editor is active and pinned");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// multiEditorTabsControl.ts: with `workbench.editor.wrapTabs` a double click on the last row after its last tab opens
+/// the untitled editor too (rscode#908), and one on the editor actions (actionViewItems.ts stops it) does not.
+#[gpui::test]
+fn a_double_click_on_the_wrapped_tab_bar_opens_an_untitled_editor(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..12).map(|index| format!("file-with-a-long-name-{index}.txt")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (dir, workbench, cx) = workbench_with("wrapped-tab-bar-double-click", &names, cx);
+    workbench.update(cx, |workbench, cx| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+        workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        std::fs::write(dir.join("User/settings.json"), r#"{ "workbench.editor.wrapTabs": true }"#).unwrap();
+        workbench.reload_changed_settings_files(cx);
+    });
+    // The first frame measures the tabs, the next one wraps them.
+    cx.run_until_parked();
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.wrapped_title_height(workbench.editors.id).is_some()), "the tabs wrap");
+    let toolbar = cx.debug_bounds("editor-tab-toolbar").expect("the editor actions");
+    double_click(point(toolbar.left() + px(2.), toolbar.center().y), cx);
+    assert_eq!(open_names(&workbench, cx).len(), 12, "a double click on the editor actions opens nothing");
+    let last_close = cx.debug_bounds("tab-action-11").expect("the last tab's close action");
+    assert!(last_close.right() + px(8.) < toolbar.left(), "the last row has room after its last tab");
+    double_click(point((last_close.right() + toolbar.left()) / 2., last_close.center().y), cx);
+    let open = open_names(&workbench, cx);
+    assert_eq!((open.len(), open.last().map(String::as_str)), (13, Some("Untitled-1")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// editorCommands.ts: Pin Editor sticks the editor (Cmd+K Shift+Enter toggles it), the group's mass closes leave it,
 /// Cmd+W opens the next non-sticky editor instead (`preventPinnedEditorClose`), Close Pinned Editor closes it.
 #[gpui::test]
@@ -550,7 +611,7 @@ fn the_bottom_edge_hit_test_leaves_out_the_horizontal_scrollbar(cx: &mut TestApp
     workbench.update(cx, |workbench, _| {
         let viewport = workbench.editors.viewport;
         // The bottom line shows 5px, under the 12px of the horizontal scrollbar.
-        let top = 180. + (5. - viewport.height).rem_euclid(viewport.line_height);
+        let top = 10. * viewport.line_height + (5. - viewport.height).rem_euclid(viewport.line_height);
         let editor = workbench.editors.active_mut().unwrap();
         editor.set_scroll(top, 0., viewport);
         let bottom = editor.visible_lines(viewport).end - 1;

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::model_events::Cursor;
 use crate::editor::Reveal;
-use crate::editor::{OpenEditor, PeekOwner, Position, Selection, TextDocument, VerticalReveal, column_x};
+use crate::editor::{OpenEditor, PeekOwner, Position, Selection, TextDocument, VerticalReveal};
 
 /// zoneWidget.ts: the arrow is a third of a line high.
 pub(super) const ARROW_HEIGHT: f32 = 6.;
@@ -133,9 +133,9 @@ impl Workbench {
         };
         // zoneWidget.ts `show`: the arrow is not pretty at column 1 and moves to column 2.
         let anchor = zone.anchor?;
-        let line = &editor.document().lines[anchor.line];
-        let arrow_column = anchor.column.max(1).min(line.chars().count().max(1));
-        let arrow_x = content_left + column_x(line, arrow_column, editor.document().indentation.tab_size) * char_width - editor.scroll.left;
+        let line_len = editor.document().lines[anchor.line].chars().count();
+        let arrow_column = anchor.column.max(1).min(line_len.max(1));
+        let arrow_x = content_left + editor.column_x_of(anchor.line, arrow_column) * char_width - editor.scroll.left;
         let arrow = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {

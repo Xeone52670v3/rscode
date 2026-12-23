@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{Context, Div, ExternalPaths, MouseButton, MouseDownEvent, ScrollDelta, ScrollHandle, ScrollEvent, Window, canvas, div, point, prelude::*, px};
+use gpui::{Context, Div, ExternalPaths, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollHandle, ScrollEvent, Window, canvas, div, point, prelude::*, px};
 
 use super::super::Workbench;
 use super::super::add_tab::AddTabPlace;
@@ -114,7 +114,8 @@ impl Workbench {
         let scroll = self.tab_scroll(group, upper);
         let active = self.editors.active_index().expect("tab bars are drawn only with an editor open");
         let place = if upper { AddTabPlace::UpperBar } else { AddTabPlace::AfterLastTab { gap: 0. } };
-        let add_tab = self.add_tab_button(group, place, context, window, cx);
+        let bar = self.tab_bar(upper, false);
+        let add_tab = self.add_tab_button(group, place, bar, context, window, cx);
         let connected = !upper && self.connected_editor_tabs();
         let sticky_count = self.editors.sticky_count().saturating_sub(tabs.start).min(tabs.len());
         let sticky_width = if sticky_count > 0 { self.sticky_tab_width(tabs.start).unwrap_or_default() * sticky_count as f32 } else { 0. };
@@ -145,13 +146,9 @@ impl Workbench {
         let laid_out = scroll.clone();
         let add_width = add_tab.as_ref().map(|_| self.tab_wrap(group).add_tab_width);
         let end = tabs.end;
-        div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
+        self.tab_bar_drop(div().relative().flex_1().min_w_0().h_full().flex(), group, bar, cx)
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_tabs_bar_context_menu(group, event.position, window, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(move |workbench, event: &MouseUpEvent, window, cx| workbench.double_click_tabs_container(group, event, window, cx)))
             // multiEditorTabsControl.ts: files dropped on the bar's empty space go after its last tab.
             .on_drop(cx.listener(move |workbench, paths: &ExternalPaths, window, cx| workbench.drop_external_paths_on_tabs(paths.paths().to_vec(), group, end, window, cx)))
             .child(div().flex_none().h_full().flex().children((tabs.start..fixed).map(|index| self.measured_tab(index, index == active, row(index), sizing, window, cx))))

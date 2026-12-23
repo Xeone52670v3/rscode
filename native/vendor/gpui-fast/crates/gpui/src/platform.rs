@@ -2705,11 +2705,11 @@ pub trait InputHandler: 'static {
     ///
     /// Defaults to every key but Enter: an Enter that commits a composition only commits it, so a
     /// chat box does not send the unfinished draft. A terminal, as xterm.js in VS Code, runs the
-    /// line on that Enter and drops the Escape that cancelled the composition.
+    /// line on that Enter and sends the Escape too.
     ///
     /// ```ignore
-    /// fn dispatches_key_ending_composition(&mut self, keystroke: &Keystroke, _: &mut Window, _: &mut App) -> bool {
-    ///     keystroke.key != "escape"
+    /// fn dispatches_key_ending_composition(&mut self, _: &Keystroke, _: &mut Window, _: &mut App) -> bool {
+    ///     true
     /// }
     /// ```
     fn dispatches_key_ending_composition(

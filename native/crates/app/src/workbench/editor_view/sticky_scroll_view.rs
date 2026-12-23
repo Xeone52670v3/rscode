@@ -11,7 +11,7 @@ use crate::workbench::editor_options::{STICKY_SCROLL_ENABLED, STICKY_SCROLL_MAX_
 use crate::workbench::model_events::Cursor;
 use crate::commands::Outcome;
 use super::super::goto_symbol::DEFINITION;
-use crate::editor::{OpenEditor, Position, Reveal, Selection, expand_tabs, utf16_column, column_x};
+use crate::editor::{OpenEditor, Position, Reveal, Selection, expand_tabs, utf16_column};
 
 const ENABLED: &str = "editor.stickyScroll.enabled";
 
@@ -166,19 +166,21 @@ impl Workbench {
                 );
             }
             numbers.push(number);
+            self.shape_editor_model_line(editor, line - 1, metrics, window);
             let text = &editor.document().lines[line - 1];
             // stickyScrollWidget.ts renders the line's first view line only.
             let wrapped_width = editor.wraps().then(|| editor.wrapped_line_width(editor.view_line(line - 1)).unwrap_or_default() * metrics.char_width);
-            let highlights = editor.document().tokens.highlights(&self.theme, &self.languages, &editor.document().lines, line - 1, tab_size);
+            let colorization = self.bracket_pair_colorization(editor);
+            let highlights = editor.document().tokens.highlights(&self.theme, &self.languages, &editor.document().lines, line - 1, tab_size, colorization);
             let highlights = gpui::combine_highlights(highlights, self.sticky_link_styles(editor, line, tab_size));
-            let span_starts = std::rc::Rc::new(editor.document().tokens.span_starts(&self.theme, &self.languages, &editor.document().lines, line - 1));
+            let span_starts = std::rc::Rc::new(editor.document().tokens.span_starts(&self.theme, &self.languages, &editor.document().lines, line - 1, colorization));
             let span_at_x = move |workbench: &Workbench, x: gpui::Pixels| {
                 let x = f32::from(x) - workbench.text_area_left.get() - metrics.content_left() + scroll_left;
                 let editor = workbench.editors.active().expect("sticky lines show only with an editor open");
                 // An edit from the host can shrink the document between this frame and the click.
-                let document = editor.document();
-                let text = document.lines.get(line - 1)?;
-                span_at(text, &span_starts, x / metrics.char_width, tab_size).map(|span| (text.clone(), span))
+                let text = editor.document().lines.get(line - 1)?.clone();
+                let layout = editor.model_text_layout(line - 1);
+                span_at_with(&text, &span_starts, x / metrics.char_width, |col| layout.text_x_at(col)).map(|span| (text, span))
             };
             let span_at_move = span_at_x.clone();
             let mut content = div()
@@ -287,16 +289,19 @@ impl Workbench {
     /// center, on text it goes to the clicked span's start, elsewhere on the line to the line's start.
     fn click_sticky_line(&mut self, end_line: usize, position: Option<Position>, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.modifiers();
-        // `_createClickLinkGesture` `onExecute`: Cmd+click on text goes to the definition of the projected span (Alt
-        // opens it to the side); with several candidates the clicked line is revealed first.
-        if modifiers.platform && !modifiers.control && event.standard_click() {
+        // `_createClickLinkGesture` `onExecute`: a click with the trigger modifier on text goes to the definition of the
+        // projected span (the side-by-side one opens it to the side); with several candidates the clicked line is
+        // revealed first. On macOS a click with Ctrl is a right click.
+        let (trigger, side_by_side) = self.link_modifiers(modifiers);
+        let right_click = crate::keybindings::OS == crate::keybindings::Os::Macintosh && modifiers.control;
+        if trigger && !right_click && event.standard_click() {
             let (Some(position), Some((line, columns))) = (position, self.sticky_scroll.projected_span.clone()) else { return };
             if self.sticky_scroll.candidate_definitions > 1 {
                 let start = Position::new(position.line, 0);
                 self.reveal_from_sticky(start, Reveal::Position(start), window, cx);
             }
             window.focus(&self.editor_focus, cx);
-            self.go_to_definition_with_location(Position::new(line - 1, columns.start)..Position::new(line - 1, columns.end), modifiers.alt, window, cx);
+            self.go_to_definition_with_location(Position::new(line - 1, columns.start)..Position::new(line - 1, columns.end), side_by_side, window, cx);
             return;
         }
         if modifiers.control || modifiers.alt || modifiers.platform || !event.standard_click() {
@@ -458,10 +463,16 @@ impl Workbench {
 
 /// The char columns of the span under `visible`; `getColumnOfNodeOffset` takes its start. `None` past the text,
 /// where the pointer is on the line's element instead of a span.
+#[cfg(test)]
 fn span_at(text: &str, span_starts: &[usize], visible: f32, tab_size: usize) -> Option<Range<usize>> {
+    let layout = crate::editor::injected_text::LineLayout::new(text, tab_size, []);
+    span_at_with(text, span_starts, visible, |column| layout.text_x_at(column))
+}
+
+fn span_at_with(text: &str, span_starts: &[usize], visible: f32, x_at: impl Fn(usize) -> f32) -> Option<Range<usize>> {
     let mut byte_under = None;
     for (char_index, (byte, _)) in text.char_indices().enumerate() {
-        if visible < column_x(text, char_index + 1, tab_size) {
+        if visible < x_at(char_index + 1) {
             byte_under = Some(byte);
             break;
         }
@@ -501,7 +512,7 @@ mod tests {
     fn cmd_over_a_sticky_span_with_definitions_underlines_it(cx: &mut gpui::TestAppContext) {
         use crate::workbench::goto_symbol::tests::{answer, link, open};
         let (workbench, cx, receiver, dir) = open(cx, "sticky-link", "function foo() {\n  return 1;\n}\n");
-        let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+        let cmd = crate::keybindings::ctrl_cmd_key();
         let underlined = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.sticky_link_styles(workbench.editors.active().unwrap(), 1, 4).iter().map(|(range, _)| range.clone()).collect::<Vec<_>>());
 
         workbench.update(cx, |workbench, cx| workbench.sticky_link_moved(Some((1, 9..12)), gpui::Modifiers::default(), cx));

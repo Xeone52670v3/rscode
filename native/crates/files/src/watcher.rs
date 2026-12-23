@@ -2,7 +2,7 @@
 //! for 75 ms (`FILE_CHANGES_HANDLER_DELAY`), coalesced by watcher.ts `EventCoalescer`, matched against each
 //! watch's excludes, and reported with the path the watch was asked for (not its realpath, as `normalizePath`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -300,6 +300,28 @@ pub struct Watcher {
     recursive_roots: Arc<RecursiveRoots>,
     /// What notify's handler restarts after an unexpected error (`Handler::watcher`), set once the watcher exists.
     restart_target: Arc<OnceLock<Polled>>,
+    /// The thread `queue_watch` and `queue_unwatch` hand their requests to, started by the first.
+    queue: Option<Sender<Queued>>,
+    pending: VecDeque<Queued>,
+}
+
+/// A request for the watcher's queue thread, run in the order it was queued.
+enum Queued {
+    Watch { id: u64, path: PathBuf, recursive: bool, excludes: Vec<String> },
+    Unwatch(u64),
+    /// Answered once every request queued before it has run.
+    Flush(Sender<()>),
+}
+
+/// What `watch` and `unwatch` change, shared with the queue thread.
+#[derive(Clone)]
+struct Registrar {
+    fs_events: Arc<Mutex<Backend>>,
+    watches: Arc<Mutex<HashMap<u64, Watch>>>,
+    on_changes: OnChanges,
+    errors: Arc<Errors>,
+    recursive_roots: Arc<RecursiveRoots>,
+    restart_target: Arc<OnceLock<Polled>>,
 }
 
 /// A recursive watch's requested root and its realpath: notify names paths below the one it was given, as
@@ -341,7 +363,7 @@ impl Watcher {
         let batch_watches = watches.clone();
         let on_changes: OnChanges = Arc::new(Mutex::new(Some(Box::new(on_changes))));
         let batch_on_changes = on_changes.clone();
-        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target };
+        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target, queue: None, pending: VecDeque::new() };
         let polled = watcher.polled();
         let _ = watcher.restart_target.set(polled.clone());
         std::thread::Builder::new().name("file-watcher".into()).spawn(move || deliver_batches(&receiver, &batch_watches, &batch_on_changes, &polled))?;
@@ -360,7 +382,126 @@ impl Watcher {
 
     /// `excludes` are glob patterns relative to `path` (`files.watcherExclude`, `IWatchOptions.excludes`). A watch that
     /// fails is kept, suspended, and its error goes to `on_error` (fileService.ts `watch` does not fail either).
+    ///
+    /// A recursive watch returns once notify has a watch on every folder below `path`: on Linux, one inotify watch per
+    /// folder, which takes seconds in a large tree and does not end in a mount that does not answer. `queue_watch` does
+    /// not wait for it.
     pub fn watch(&mut self, id: u64, path: &Path, recursive: bool, excludes: &[String]) -> notify::Result<()> {
+        self.registrar().watch(id, path, recursive, excludes)
+    }
+
+    /// `watch` on the watcher's queue thread, after the requests queued before it. Upstream's watcher runs in a
+    /// process of its own and the window does not wait for it (diskFileSystemProvider.ts `watch`): a change made
+    /// before the watch has its folder is missed, as upstream misses it. Its errors go to `on_error`.
+    pub fn queue_watch(&mut self, id: u64, path: PathBuf, recursive: bool, excludes: Vec<String>) {
+        self.send(Queued::Watch { id, path, recursive, excludes });
+    }
+
+    /// `unwatch` on the queue thread, after the requests queued before it.
+    pub fn queue_unwatch(&mut self, id: u64) {
+        self.send(Queued::Unwatch(id));
+    }
+
+    fn send(&mut self, request: Queued) {
+        self.send_with(request, Self::start_queue);
+    }
+
+    fn start_queue(&self) -> std::io::Result<Sender<Queued>> {
+        let (queue, requests) = channel();
+        let registrar = self.registrar();
+        std::thread::Builder::new().name("file-watcher-queue".into()).spawn(move || run_queue(&requests, &registrar))?;
+        Ok(queue)
+    }
+
+    fn send_with(&mut self, request: Queued, mut start: impl FnMut(&Self) -> std::io::Result<Sender<Queued>>) {
+        // Retry once. If the OS still refuses a worker, keep the requests in order for the next
+        // call. A synchronous fallback could walk a whole workspace on the main thread.
+        let mut next = if self.pending.is_empty() {
+            request
+        } else {
+            self.pending.push_back(request);
+            self.pending.pop_front().unwrap()
+        };
+        for _ in 0..2 {
+            let queue = match self.queue.take().map(Ok).unwrap_or_else(|| start(self)) {
+                Ok(queue) => queue,
+                Err(error) => {
+                    self.queue_error(error);
+                    continue;
+                }
+            };
+            loop {
+                if let Err(error) = queue.send(next) {
+                    next = error.0;
+                    self.queue_error(std::io::Error::other("worker disconnected"));
+                    break;
+                }
+                let Some(request) = self.pending.pop_front() else {
+                    self.queue = Some(queue);
+                    return;
+                };
+                next = request;
+            }
+        }
+        self.pending.push_front(next);
+    }
+
+    fn queue_error(&self, error: std::io::Error) {
+        let error = unexpected(notify::Error::generic(&format!("File watcher queue: {error}")));
+        eprintln!("[File Watcher] {error}");
+        report(&self.errors, &error);
+    }
+
+    /// Waits until the requests queued so far have run.
+    fn flush(&self) {
+        let Some(queue) = &self.queue else { return };
+        let (done, ran) = channel();
+        if queue.send(Queued::Flush(done)).is_ok() {
+            let _ = ran.recv();
+        }
+    }
+
+    /// The requested paths of the watches, in no order, once the queued requests have run.
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.flush();
+        self.watches.lock().unwrap().values().map(|watch| watch.root.clone()).collect()
+    }
+
+    pub fn unwatch(&mut self, id: u64) {
+        self.registrar().unwatch(id);
+    }
+
+    fn registrar(&self) -> Registrar {
+        Registrar { fs_events: self.fs_events.clone(), watches: self.watches.clone(), on_changes: self.on_changes.clone(), errors: self.errors.clone(), recursive_roots: self.recursive_roots.clone(), restart_target: self.restart_target.clone() }
+    }
+
+    fn polled(&self) -> Polled {
+        self.registrar().polled()
+    }
+}
+
+/// The queue thread: it ends with the watcher, and a request queued before the watcher went is dropped, so a
+/// replaced workspace watcher does not go on walking its folders.
+fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar) {
+    while let Ok(request) = requests.recv() {
+        let dropped = registrar.on_changes.lock().unwrap().is_none();
+        match request {
+            Queued::Flush(done) => {
+                let _ = done.send(());
+            }
+            _ if dropped => {}
+            Queued::Watch { id, path, recursive, excludes } => {
+                if let Err(error) = registrar.watch(id, &path, recursive, &excludes) {
+                    eprintln!("[File Watcher] {}: {error}", path.display());
+                }
+            }
+            Queued::Unwatch(id) => registrar.unwatch(id),
+        }
+    }
+}
+
+impl Registrar {
+    fn watch(&self, id: u64, path: &Path, recursive: bool, excludes: &[String]) -> notify::Result<()> {
         // parseWatcherPatterns: relative to the watched path, ignoring case as macOS does.
         let excludes: Vec<Glob> = excludes.iter().map(|pattern| glob::parse(pattern, glob::Options { ignore_case: true, ..glob::Options::default() })).collect();
         let real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -386,12 +527,7 @@ impl Watcher {
         Ok(())
     }
 
-    /// The requested paths of the watches, in no order.
-    pub fn roots(&self) -> Vec<PathBuf> {
-        self.watches.lock().unwrap().values().map(|watch| watch.root.clone()).collect()
-    }
-
-    pub fn unwatch(&mut self, id: u64) {
+    fn unwatch(&self, id: u64) {
         let mut watches = self.watches.lock().unwrap();
         // Under `watches`: `resume_appeared` inserts the root again while it holds them.
         self.recursive_roots.lock().unwrap().remove(&id);
@@ -2034,5 +2170,100 @@ mod tests {
         std::fs::write(dir.join("back.txt"), "").unwrap();
         wait_for(&mut seen, &change(dir.join("back.txt").to_str().unwrap(), Added));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_queue_start_retries_without_waiting_for_a_walk() {
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let path = std::env::current_dir().unwrap();
+        let request = Queued::Watch { id: 1, path: path.clone(), recursive: false, excludes: Vec::new() };
+        let watches = watcher.watches.clone();
+        let walking = watches.lock().unwrap();
+        let mut attempts = 0;
+        watcher.send_with(request, |watcher| {
+            attempts += 1;
+            if attempts == 1 { Err(std::io::Error::other("cannot start worker")) } else { watcher.start_queue() }
+        });
+        drop(walking);
+        assert_eq!(watcher.roots(), [path]);
+    }
+
+    #[test]
+    fn failed_queue_starts_preserve_request_order_until_recovery() {
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let (errors, reported) = channel();
+        watcher.on_error(Arc::new(move |_| errors.send(()).unwrap()));
+        let path = std::env::current_dir().unwrap();
+        let request = Queued::Watch { id: 1, path: path.clone(), recursive: false, excludes: Vec::new() };
+        watcher.send_with(request, |_| Err(std::io::Error::other("cannot start worker")));
+        assert!(watcher.queue.is_none());
+        assert_eq!(reported.try_iter().count(), 2);
+        watcher.queue_watch(2, path.join("later"), false, Vec::new());
+        assert!(watcher.roots().contains(&path));
+        watcher.queue_unwatch(1);
+        assert_eq!(watcher.roots(), [path.join("later")]);
+    }
+
+    #[test]
+    fn a_disconnected_queue_retries_the_current_request() {
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let (errors, reported) = channel();
+        watcher.on_error(Arc::new(move |_| errors.send(()).unwrap()));
+        watcher.queue = Some(channel().0);
+        let path = std::env::current_dir().unwrap();
+        watcher.queue_watch(1, path.clone(), false, Vec::new());
+        assert_eq!(watcher.roots(), [path]);
+        reported.try_recv().unwrap();
+        watcher.queue_unwatch(1);
+        assert!(watcher.roots().is_empty());
+    }
+
+    /// rscode#848, rscode#1079: `queue_watch` returns while another watch holds the watcher, as a recursive walk of a
+    /// large tree or of a mount that does not answer holds it, and the watch is there once the walk ends.
+    #[test]
+    fn a_queued_watch_does_not_wait_for_the_watch_before_it() {
+        let dir = std::env::temp_dir().join(format!("files-queue-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sender, batches) = channel();
+        let mut watcher = Watcher::new(move |batch| drop(sender.send(batch))).unwrap();
+        let walking = watcher.watches.clone();
+        let walk = walking.lock().unwrap();
+        watcher.queue_watch(1, dir.clone(), true, Vec::new());
+        watcher.queue_watch(2, dir.join("later.txt"), false, Vec::new());
+        drop(walk);
+        assert_eq!(watcher.roots().len(), 2);
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        let wanted = change(dir.join("a.txt").to_str().unwrap(), Added);
+        let mut changes = Vec::new();
+        while !changes.contains(&wanted)
+            && let Ok(batch) = batches.recv_timeout(Duration::from_secs(3))
+        {
+            changes.extend(batch);
+        }
+        assert!(changes.contains(&wanted), "{changes:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A watcher dropped while its queue waits on a walk runs none of the requests after that walk.
+    #[test]
+    fn a_dropped_watcher_drops_its_queued_watches() {
+        let dir = std::env::temp_dir().join(format!("files-queue-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let watches = watcher.watches.clone();
+        let walk = watches.lock().unwrap();
+        watcher.queue_watch(1, dir.clone(), true, Vec::new());
+        watcher.queue_watch(2, dir.join("sub"), true, Vec::new());
+        drop(watcher);
+        drop(walk);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&watches) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&watches), 1, "the queue thread ended with the watcher");
+        assert!(!watches.lock().unwrap().contains_key(&2));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

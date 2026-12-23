@@ -547,6 +547,15 @@ fn adjacent_links_to_one_href_are_two_links() {
     assert_eq!(links, [1, 1, 2]);
 }
 
+/// An icon-only link is a tab stop between its neighbors, and a link's icon and text are one.
+#[test]
+fn a_links_icon_belongs_to_its_tab_stop() {
+    let markdown = serde_json::json!({ "value": "[$(a) one](command:x) [$(copy)](command:y) $(b) [two](command:z) [$(c)](command:untrusted)", "supportThemeIcons": true, "isTrusted": { "enabledCommands": ["x", "y", "z"] } });
+    let mut blocks = super::markdown_blocks(&markdown);
+    let links: Vec<_> = super::link_spans(&mut blocks).into_iter().map(|spans| (spans.len(), spans[0].link.as_deref().unwrap().to_owned())).collect();
+    assert_eq!(links, [(2, "command:x".to_owned()), (1, "command:y".to_owned()), (1, "command:z".to_owned())]);
+}
+
 /// hoverWidget.ts `addFocusTrap`: in a trapFocus hover Tab moves from the container through its links and back to the
 /// container, Shift+Tab the other way, and Enter opens the focused link.
 #[gpui::test]
@@ -1037,13 +1046,13 @@ fn each_markdown_section_keeps_its_own_trust() {
         { "value": "[abc1234](command:git.viewCommit)", "isTrusted": { "enabledCommands": ["git.viewCommit"] } },
     ]);
     let mut blocks = super::markdown_blocks(&markdown);
-    let links: Vec<_> = super::link_spans(&mut blocks).into_iter().map(|spans| (spans[0].link_index, spans[0].link.clone())).collect();
+    let links: Vec<_> = super::link_spans(&mut blocks).into_iter().map(|spans| (spans[0].link_index, spans[0].link.as_deref().map(str::to_owned))).collect();
     assert_eq!(links, [(1, Some("https://example.com".to_owned())), (2, Some("command:git.viewCommit".to_owned()))]);
     assert_eq!(super::markdown_value(&markdown), "[spoof](command:git.viewCommit) [site](https://example.com)\n\n[abc1234](command:git.viewCommit)");
 }
 
 /// The sections git's hover.ts `getHistoryItemHover` sends: the stats keep their text, and the commands section's links
-/// run. Copy, an icon-only link, has nothing to click (ledger.md Later "markdown icon links and images").
+/// run, Copy's too, which is an icon alone.
 #[test]
 fn a_git_history_item_tooltip_keeps_its_stats_and_commands() {
     let markdown = serde_json::json!([
@@ -1054,8 +1063,25 @@ fn a_git_history_item_tooltip_keeps_its_stats_and_commands() {
     let mut blocks = super::markdown_blocks(&markdown);
     let text = crate::markdown::plain_text(&blocks);
     assert!(text.contains("Ana, 2 days ago (December 9, 2026 at 6:00 PM)") && text.contains("3 files changed,\u{a0}12 insertions(+),\u{a0}4 deletions(-)"), "{text:?}");
-    let links: Vec<_> = super::link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.clone()).collect();
-    assert_eq!(links, ["mailto:ana@example.com", "command:git.viewCommit?%5B%5D", "https://github.com/o/r/commit/abc1234"]);
+    let links: Vec<_> = super::link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.as_deref().map(str::to_owned)).collect();
+    assert_eq!(links, ["mailto:ana@example.com", "command:git.viewCommit?%5B%5D", "command:git.copyContentToClipboard?%22abc1234%22", "https://github.com/o/r/commit/abc1234"]);
+}
+
+/// An icon is content of its `<a>` (markdownRenderer.ts `renderLabelWithIcons`), so a click on it opens the link, also
+/// when the icon is all the link has; one beside the link opens nothing.
+#[gpui::test]
+fn a_click_on_a_links_icon_opens_the_link(cx: &mut TestAppContext) {
+    let (workbench, cx) = open_workbench("hover-icon-link", cx);
+    let markdown = serde_json::json!({ "value": "$(account)[$(copy)](command:workbench.action.toggleSidebarVisibility) [$(github) Open](command:workbench.action.toggleSidebarVisibility)", "supportThemeIcons": true, "isTrusted": true });
+    let (_, cx) = cx.add_window_view(|_, _| HoverMarkdown(workbench.clone(), markdown));
+    cx.run_until_parked();
+    let mut click = |icon: &'static str| {
+        let before = workbench.read_with(cx, |workbench, _| workbench.side_bar_visible());
+        let center = cx.debug_bounds(icon).unwrap_or_else(|| panic!("no {icon}")).center();
+        cx.simulate_click(center, gpui::Modifiers::default());
+        workbench.read_with(cx, |workbench, _| workbench.side_bar_visible()) != before
+    };
+    assert_eq!([click("codicon-account"), click("codicon-copy"), click("codicon-github")], [false, true, true]);
 }
 
 /// git's hover.ts `appendShortStats` (1.150.0): the files, then the insertions and deletions in `<span style="color:…">`,

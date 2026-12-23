@@ -12,6 +12,8 @@ impl OpenEditor {
         model.document.indentation = indentation;
         let guides = indent_guides(&model.document.lines, indentation.tab_size, indentation.indent_size(), model.document.off_side);
         model.guides = guides;
+        drop(model);
+        self.shaped_lines.borrow_mut().clear();
     }
 
     /// `TextModel.detectIndentation`: the guess sets the indent size to the guessed tab size.

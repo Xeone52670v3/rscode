@@ -138,6 +138,44 @@ fn a_gallery_install_brings_its_dependencies_and_pack_first(cx: &mut TestAppCont
     assert_eq!(sent_jobs(&fixture.messages), ["a.dep", "a.leaf", "a.member", "a.root"]);
 }
 
+/// Starts `workbench` with version 1.0.0 of the gallery extension `a.yaml` installed; the gallery has 2.0.0.
+fn start_with_an_outdated_extension(fixture: &Fixture, workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    let description = json!({ "name": "yaml", "publisher": "a", "version": "1.0.0", "uuid": "uuid-a.yaml" });
+    let installed = exthost::scan::ScannedExtension { id: "a.yaml".into(), location: fixture.dir.clone(), description: description.into() };
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    workbench.update(cx, |workbench, cx| {
+        workbench.extensions = vec![installed.clone()];
+        workbench.set_installed_extensions(vec![installed], user, Vec::new(), cx);
+    });
+    cx.run_until_parked();
+}
+
+/// extensionsWorkbenchService.ts `eventuallyCheckForUpdates(true)` then `autoUpdateExtensions`: an outdated extension
+/// updates after startup with no command from the user.
+#[gpui::test]
+fn an_outdated_extension_updates_by_itself_at_startup(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("auto-update-startup", &[("a.yaml", &[], &[])], cx);
+    start_with_an_outdated_extension(&fixture, &workbench, cx);
+    assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
+}
+
+/// extensionsWorkbenchService.ts `UpdatesCheckInterval`: a window left open checks again after 12 hours, and reads
+/// `extensions.autoCheckUpdates` at that time.
+#[gpui::test]
+fn an_outdated_extension_updates_by_itself_at_the_next_interval(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("auto-update-interval", &[("a.yaml", &[], &[])], cx);
+    let auto_check = |on: bool, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(on)), config::service::Target::User, None, &[]).unwrap());
+    };
+    auto_check(false, cx);
+    start_with_an_outdated_extension(&fixture, &workbench, cx);
+    assert_eq!(sent_jobs(&fixture.messages), Vec::<String>::new(), "the startup check is off");
+    auto_check(true, cx);
+    cx.executor().advance_clock(Duration::from_secs(12 * 60 * 60));
+    cx.run_until_parked();
+    assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
+}
+
 /// extensionsActions.ts `InstallAnotherVersionAction`: a pre-release install picks from every compatible version, the
 /// installed one marked current, and the picked version installs.
 #[gpui::test]
@@ -248,7 +286,7 @@ fn the_stores_follow_the_setting(cx: &mut TestAppContext) {
     workbench.update(cx, |workbench, cx| {
         let ids = |workbench: &Workbench| workbench.stores.enabled().map(|store| store.id.clone()).collect::<Vec<_>>();
         workbench.stores = workbench.configured_stores();
-        assert_eq!(ids(workbench), ["open-vsx"]);
+        assert_eq!(ids(workbench), ["open-vsx", "zed-community"]);
         let update = GalleryExtension { id: "a.yaml".into(), store: "open-vsx".into(), ..GalleryExtension::default() };
         workbench.extensions_viewlet.gallery.insert(update.id.clone(), update);
         let stores = json!([
@@ -259,8 +297,8 @@ fn the_stores_follow_the_setting(cx: &mut TestAppContext) {
         let before = workbench.model_creation_options();
         let change = workbench.settings.lock().unwrap().update_value(exthost::stores::SETTING, Some(&stores), config::service::Target::User, None, &[]).unwrap();
         workbench.configuration_changed(&change, before, cx);
-        assert_eq!(ids(workbench), ["mirror"]);
-        assert_eq!(workbench.stores.all().len(), 2);
+        assert_eq!(ids(workbench), ["zed-community", "mirror"]);
+        assert_eq!(workbench.stores.all().len(), 3);
         assert!(workbench.extensions_viewlet.gallery.is_empty());
 
         let before = workbench.model_creation_options();
@@ -286,4 +324,88 @@ fn failed_install_uses_the_gallery_message_and_preserves_the_id(cx: &mut TestApp
         cx.run_until_parked();
         workbench.read_with(cx, |workbench, _| assert!(workbench.notifications.model.items.iter().any(|item| item.message.raw == expected)));
     }
+}
+
+/// The Extensions view's installed Zed package names its languages by the window's ids: its "Shell Script" is
+/// VS Code's `shellscript`, not Zed's `shell script`.
+#[gpui::test]
+fn the_installed_zed_package_s_languages_take_the_window_s_ids(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("zed-installed-ids", &[], cx);
+    exthost::zed_manifest::test_support::write_package(&fixture.dir.join("extensions/zed.toml-1.1.0"));
+    std::fs::write(fixture.dir.join("extensions/extensions.json"), r#"[{ "identifier": { "id": "zed.toml" }, "relativeLocation": "zed.toml-1.1.0", "version": "1.1.0" }]"#).unwrap();
+    let shell = exthost::scan::scan_extension(&Path::new(env!("VSCODE_SRC")).join("extensions/shellscript"), true).unwrap();
+    workbench.update(cx, |workbench, _| {
+        let user = exthost::extension_management::UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+        workbench.extensions_viewlet.builtins = vec![shell];
+        workbench.extensions_viewlet.user = Some(user);
+        assert!(workbench.rescan_installed_extensions());
+        let zed = workbench.extensions_viewlet.installed.iter().find(|extension| extension.id == "zed.toml").unwrap();
+        let ids: Vec<&str> = zed.description["contributes"]["languages"].as_array().unwrap().iter().map(|language| language["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&"shellscript") && !ids.contains(&"shell script"), "{ids:?}");
+    });
+}
+
+/// A Zed package's settings and debuggers: a section of `<server>.*` settings per language server, a binary path
+/// per debug adapter, a key another extension registered first stays that extension's; its debug adapters are
+/// debug types with their schema for launch and attach.
+#[test]
+fn a_zed_package_s_settings_and_debuggers_register() {
+    let folder = std::env::temp_dir().join(format!("zed-settings-{}", std::process::id()));
+    exthost::zed_manifest::test_support::write_package(&folder);
+    let zed = exthost::scan::scan_extension(&folder, false).unwrap();
+    let first = json!({ "contributes": { "configuration": { "properties": { "taplo.settings": { "type": "object" } } } } });
+    // Other windows report scan diagnostics under zed.toml in the process-wide message log.
+    // Give this registration its own key so only its configuration diagnostics are observed.
+    let registration = "zed.settings-test";
+    let registry = Registry::with_extensions(&[("someone.taplo", &first), (registration, &zed.description)]);
+    assert!(registry.property("taplo.binary.path").is_some_and(|property| property.schema["type"] == "string" && property.restricted));
+    assert!(registry.property("rdbg.binary.path").is_some());
+    let messages = crate::workbench::extension_features::extension_messages(registration, &registry);
+    assert_eq!(messages, [(crate::notifications::Severity::Warning, "Cannot register 'taplo.settings'. This property is already registered.".to_owned())]);
+    let debuggers = config::debuggers::debuggers(&[(zed.id.as_str(), &zed.description)]);
+    assert_eq!(debuggers.iter().map(|debugger| (debugger.debug_type.as_str(), debugger.label())).collect::<Vec<_>>(), [("rdbg", "rdbg")]);
+    assert_eq!(debuggers[0].contribution["configurationAttributes"]["attach"]["properties"]["script"]["type"], "string");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A Zed package brings its languages, tree-sitter grammars, themes, icon themes and snippets when it starts and
+/// takes them along when it stops, without a restart; an open document of its language takes its grammar, its
+/// configuration and its outline.
+#[gpui::test]
+fn a_zed_package_s_contributions_come_and_go_with_it(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("zed-contributions", &[], cx);
+    let folder = fixture.dir.join("extensions/zed.toml-1.1.0");
+    exthost::zed_manifest::test_support::write_package(&folder);
+    let zed = exthost::scan::scan_extension(&folder, false).unwrap();
+    let file = fixture.dir.join("Cargo.toml");
+    std::fs::write(&file, "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\n").unwrap();
+    workbench.update(cx, |workbench, cx| workbench.set_running_extensions(vec![zed.clone()], cx));
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file.clone(), true, window, cx));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let document = workbench.editors.active().unwrap().document();
+        assert_eq!(document.language_id, "toml");
+        assert!(document.tokens.is_tree_sitter());
+        assert_eq!(workbench.languages.comments("toml").line, Some("#"));
+        assert_eq!(workbench.color_themes.iter().map(|theme| theme.label.as_str()).collect::<Vec<_>>(), ["Fam Dark", "Fam Light"]);
+        assert_eq!(crate::file_icons::file_icon_themes(&workbench.extensions).into_iter().map(|theme| theme.id).collect::<Vec<_>>(), ["Icons"]);
+        assert_eq!(workbench.extensions[0].description["contributes"]["snippets"][0]["zedGlobal"], true);
+    });
+    let uri = json!({ "scheme": "file", "path": file.to_string_lossy() });
+    let symbols = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_executeDocumentSymbolProvider", vec![uri], window, cx));
+    cx.run_until_parked();
+    let crate::commands::Outcome::Pending(symbols) = symbols else { panic!("the outline is computed") };
+    let symbols = futures::executor::block_on(symbols).unwrap().unwrap();
+    let names = |symbols: &serde_json::Value| symbols.as_array().unwrap().iter().map(|symbol| symbol["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(names(&symbols), ["package", "dependencies"]);
+    assert_eq!(names(&symbols[1]["children"]), ["serde"]);
+
+    workbench.update(cx, |workbench, cx| workbench.set_running_extensions(Vec::new(), cx));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert!(!workbench.editors.active().unwrap().document().tokens.is_tree_sitter());
+        assert!(workbench.color_themes.is_empty());
+        assert!(!workbench.languages.is_registered("toml"));
+        assert!(!workbench.has_document_symbol_provider(workbench.editors.active().unwrap().model_id));
+    });
 }

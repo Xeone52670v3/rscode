@@ -265,6 +265,42 @@ fn a_contents_trimmed_text_is_drawn_after_an_edit(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// inlineDecorations.ts `_getOrCreateViewModelDecoration` widens an `isWholeLine` decoration from the model's current
+/// text, so Error Lens's message (#890) stays at the end of its line through edits, undo and another editor's edits.
+#[gpui::test]
+fn a_whole_line_decorations_content_stays_at_the_lines_end_after_edits(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("decoration-whole-line-edit", cx);
+    open(&workbench, vec![file_uri(&dir.join("far.js"))], cx).unwrap();
+    let id = workbench.read_with(cx, |workbench, _| crate::host_sync::snapshot_id(workbench.editors.active().unwrap()));
+    let request = |method: &str, args: Vec<Value>, cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadTextEditors", method, &args, window, cx));
+    let options = json!({ "isWholeLine": true, "before": { "contentText": "b" }, "after": { "contentText": "a" } });
+    request("$registerTextEditorDecorationType", vec![json!("test"), json!("T"), options], cx).unwrap();
+    // An empty range inside "three".
+    request("$trySetDecorationsFast", vec![json!(id), json!("T"), json!([3, 3, 3, 3])], cx).unwrap();
+    workbench.update(cx, |workbench, _| {
+        let content = |editor: &crate::editor::OpenEditor| editor.injected_text.iter().map(|injection| injection.position).collect::<Vec<_>>();
+        let editor = workbench.editors.active_mut().unwrap();
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 5)]);
+        // On another line.
+        editor.move_to(Position::new(0, 0), false);
+        editor.type_text("x");
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 5)]);
+        // On its own line, which gets longer, and back.
+        editor.move_to(Position::new(2, 5), false);
+        editor.type_text("s!");
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 7)]);
+        editor.undo().unwrap();
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 5)]);
+        // Another editor of the model makes the line longer.
+        let mut other = crate::editor::OpenEditor::of_model(editor.model.clone(), false, editor.model_id + 1);
+        other.move_to(Position::new(2, 5), false);
+        other.type_text("ws");
+        editor.sync_with_model();
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 7)]);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// abstractCodeEditorService.ts `getCSSTextForModelDecorationContentClassName`: `width` makes the content an
 /// inline block, its border box with `box-sizing: border-box` once a border is set, and the margin takes room
 /// outside it.
