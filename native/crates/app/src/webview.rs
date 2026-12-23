@@ -106,11 +106,14 @@ impl std::fmt::Debug for ResourceRead {
 }
 
 pub struct Webview {
+    instance_id: u64,
     native: Native,
     resources: Rc<Resources>,
     /// Messages for the host page before it posted `webview-ready`, sent in order once it has.
     pending: Option<Vec<String>>,
 }
+
+static NEXT_WEBVIEW_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The host page and its sibling resources. A Windows checkout reads the copy patched by build-exthost.
 /// copyAppFiles puts that same copy in the Windows package at the usual path.
@@ -130,15 +133,17 @@ fn pre_dir_on(app_root: &Path, os: Os) -> PathBuf {
 impl Webview {
     /// A hidden webview over `window` loading the host page; `origin` is the webview's `this.origin`, the salt of its host name.
     pub fn new(window: &gpui::Window, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
+        let instance_id = NEXT_WEBVIEW_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
         let native = Native::new(window, resources.clone(), host_page_url(id, origin, extension_id));
-        Webview { native, resources, pending: Some(Vec::new()) }
+        Webview { instance_id, native, resources, pending: Some(Vec::new()) }
     }
 
     /// `new`, drawn as an element of the window's content where GPUI composites native views (macOS): the body paints
     /// `element` in place of `place`, and the view has the keyboard while `focus_handle` is focused.
     #[allow(clippy::too_many_arguments, reason = "new's inputs and the App the element is made in")]
     pub fn new_element(window: &mut gpui::Window, cx: &mut gpui::App, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
+        let instance_id = NEXT_WEBVIEW_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
         let url = host_page_url(id, origin, extension_id);
         #[cfg(target_os = "macos")]
@@ -148,7 +153,12 @@ impl Webview {
             let _ = cx;
             Native::new(window, resources.clone(), url)
         };
-        Webview { native, resources, pending: Some(Vec::new()) }
+        Webview { instance_id, native, resources, pending: Some(Vec::new()) }
+    }
+
+    /// Unique identity for this live `Webview` instance, distinguishing it from any replacement under the same handle.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// The element that shows a webview made by `new_element` on macOS.

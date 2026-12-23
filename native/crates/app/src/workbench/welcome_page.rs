@@ -1481,11 +1481,16 @@ impl Workbench {
     pub(super) fn handle_welcome_webview_event(&mut self, event: WebviewEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.channel == "did-keydown" {
             if let Some(keystroke) = super::webview_panels::keystroke(&event.data) {
+                let expected_instance = self.welcome.media.as_ref().map(|media| media.webview.instance_id());
                 let workbench = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
                     if workbench.upgrade().is_some_and(|workbench| {
                         let wb = workbench.read(cx);
-                        wb.welcome.media.as_ref().map(|media| media.webview.has_keyboard()).unwrap_or_else(|| !wb.any_webview_owns_keyboard())
+                        match (expected_instance, wb.welcome.media.as_ref()) {
+                            (Some(expected), Some(media)) => media.webview.instance_id() == expected && media.webview.has_keyboard(),
+                            (None, None) => !wb.any_webview_owns_keyboard(),
+                            _ => false,
+                        }
                     }) {
                         crate::webview::dispatch_page_keystroke(window, keystroke, cx);
                     }

@@ -660,9 +660,10 @@ impl Workbench {
                     });
                     if keys.contains(&crate::keybindings::Chord::from_keystroke(&key)) {
                         let sender_id = event.id;
+                        let expected_instance = self.webview_keyboard_state_for(&sender_id).map(|(instance_id, _)| instance_id);
                         let workbench = cx.entity().downgrade();
                         window.defer(cx, move |window, cx| {
-                            if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id)) {
+                            if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id, expected_instance)) {
                                 webview::dispatch_page_keystroke(window, key, cx);
                             }
                         });
@@ -971,12 +972,9 @@ impl Workbench {
             || self.welcome_media_has_keyboard()
     }
 
-    /// Whether the webview that sent a `did-keydown` event (`id`) may dispatch it: a mounted native webview must own
-    /// the keyboard at dispatch time, and an unmounted sender (headless tests) is allowed only when no other native
-    /// webview owns the keyboard.
-    pub(super) fn webview_owns_keyboard(&self, id: &str) -> bool {
-        let sender_state = if let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == id) {
-            panel.webview.as_ref().map(Webview::has_keyboard)
+    fn webview_keyboard_state_for(&self, id: &str) -> Option<(u64, bool)> {
+        if let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == id) {
+            panel.webview.as_ref().map(|webview| (webview.instance_id(), webview.has_keyboard()))
         } else if id.starts_with(super::editor_insets::INSET_ID_PREFIX) {
             self.inset_keyboard_state(id)
         } else if let Some(tab) = id.strip_prefix(super::notebook_editor::WEBVIEW_ID_PREFIX).and_then(|tab| tab.parse().ok()) {
@@ -985,19 +983,31 @@ impl Workbench {
             self.extension_editor_keyboard_state(id)
         } else {
             None
-        };
-        sender_state.unwrap_or_else(|| !self.any_webview_owns_keyboard())
+        }
     }
 
-    /// webview.ts `handleKeyEvent`: defers a host-page `did-keydown` to keybindings only if the sending webview (`id`)
-    /// still owns the keyboard when the deferred dispatch runs, preventing a background webview from triggering paste
-    /// into another focused webview.
+    /// Whether the webview instance that sent a `did-keydown` event (`id`, `expected_instance`) may dispatch it: a
+    /// mounted native webview must still be the same instance and own the keyboard at dispatch time, and an unmounted
+    /// sender (headless tests) is allowed only when no other native webview owns the keyboard.
+    pub(super) fn webview_owns_keyboard(&self, id: &str, expected_instance: Option<u64>) -> bool {
+        match (expected_instance, self.webview_keyboard_state_for(id)) {
+            (Some(expected), Some((current, owns_keyboard))) => current == expected && owns_keyboard,
+            (Some(_), None) => false,
+            (None, Some(_)) => false,
+            (None, None) => !self.any_webview_owns_keyboard(),
+        }
+    }
+
+    /// webview.ts `handleKeyEvent`: defers a host-page `did-keydown` to keybindings only if the sending webview
+    /// instance still owns the keyboard when the deferred dispatch runs, preventing a background or retired webview
+    /// from triggering paste into another focused webview.
     pub(super) fn dispatch_page_keydown(&self, id: &str, data: &Value, element: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(keystroke) = keystroke(data).filter(|_| !element || prevented_by_host_page(data)) {
             let sender_id = id.to_owned();
+            let expected_instance = self.webview_keyboard_state_for(&sender_id).map(|(instance_id, _)| instance_id);
             let workbench = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
-                if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id)) {
+                if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id, expected_instance)) {
                     webview::dispatch_page_keystroke(window, keystroke, cx);
                 }
             });

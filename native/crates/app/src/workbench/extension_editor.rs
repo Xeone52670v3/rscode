@@ -234,20 +234,21 @@ impl Workbench {
         }
     }
 
-    /// Whether `id` has a live extension-editor webview (`Some(has_keyboard)`), or `None` when none is mounted.
-    pub(super) fn extension_editor_keyboard_state(&self, id: &str) -> Option<bool> {
-        let mut mounted = false;
+    /// Returns `(instance_id, has_keyboard)` for the active extension-editor webview matching `id`, if mounted.
+    pub(super) fn extension_editor_keyboard_state(&self, id: &str) -> Option<(u64, bool)> {
+        let mut fallback = None;
         for editor in &self.extension_editors {
             if format!("extension-editor-{}", editor.id.to_lowercase()) == id
                 && let Some((_, webview)) = &editor.webview
             {
-                mounted = true;
-                if webview.has_keyboard() {
-                    return Some(true);
+                let state = (webview.instance_id(), webview.has_keyboard());
+                if state.1 {
+                    return Some(state);
                 }
+                fallback.get_or_insert(state);
             }
         }
-        mounted.then_some(false)
+        fallback
     }
 
     pub(super) fn any_extension_editor_has_keyboard(&self) -> bool {
