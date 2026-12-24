@@ -3309,7 +3309,7 @@ mod tests {
         assert!(require_selection_serial(&tracker, || stored = "overwritten").is_none());
         assert_eq!(stored, "existing");
 
-        tracker.update(SerialKind::KeyPress, 42, None);
+        tracker.update(SerialKind::KeyPress, 42);
         let serial = require_selection_serial(&tracker, || stored = "updated");
         assert_eq!(serial.map(|s| s.as_raw()), Some(42));
         assert_eq!(stored, "updated");
