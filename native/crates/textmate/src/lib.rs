@@ -8,6 +8,7 @@ mod matcher;
 pub mod plist;
 mod raw;
 mod registry;
+mod required;
 mod rule;
 mod theme;
 

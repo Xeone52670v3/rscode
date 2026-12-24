@@ -140,6 +140,8 @@ impl Workbench {
         if change.is_none() && !moved {
             return;
         }
+        // coreCommands.ts and the mouse set `CursorChangeReason.Explicit`; an edit, an API call or a jump does not.
+        self.cursor_glide.borrow_mut().explicit = change.is_none() && matches!(source, "keyboard" | "mouse");
         self.find_editor_edited(change);
         self.record_navigation(Some(if change.is_some() { Reason::Edit } else { Reason::of_source(source) }));
         if change.is_none() {

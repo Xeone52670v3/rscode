@@ -150,12 +150,15 @@ pub fn parse_search_paths(pattern: &str, workspace: &Workspace) -> Result<Search
         if segment.is_empty() {
             continue;
         }
-        let segment = match workspace.home {
-            Some(home) => untildify(segment, home),
-            None => segment.to_string(),
-        };
-        if is_search_path(&segment) {
-            search_paths.push(segment);
+        if let Some(home) = workspace.home.map(Path::new).filter(|home| home.is_absolute())
+            && let Some(rest) = segment.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+        {
+            // Only the user-written suffix is a glob; the known home folder is literal.
+            search_paths.push((Some(home), format!("./{}", rest.trim_start_matches(['/', '\\']))));
+            continue;
+        }
+        if is_search_path(segment) {
+            search_paths.push((None, segment.to_string()));
             continue;
         }
         let mut glob = segment.trim_end_matches('/').trim_end_matches('\\').to_string();
@@ -177,26 +180,22 @@ fn is_search_path(segment: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
 }
 
-/// `untildify`: a leading `~` is the user's home.
-fn untildify(path: &str, home: &str) -> String {
-    match path.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{home}{rest}"),
-        _ => path.to_string(),
-    }
-}
-
 /// `expandGlobalGlob`; ripgrep cannot read nested `{}`, so the two globs stay apart (#32761).
 fn expand_global_glob(pattern: &str) -> [String; 2] {
     [format!("**/{pattern}/**"), format!("**/{pattern}")].map(|glob| glob.replace("**/**", "**"))
 }
 
 /// `expandSearchPathPatterns`: one entry per folder, its patterns merged in the order they came.
-fn expand_search_path_patterns(search_paths: &[String], workspace: &Workspace) -> Result<Vec<SearchPathPattern>, String> {
+fn expand_search_path_patterns(search_paths: &[(Option<&Path>, String)], workspace: &Workspace) -> Result<Vec<SearchPathPattern>, String> {
     let mut expanded: Vec<SearchPathPattern> = Vec::new();
-    for search_path in search_paths {
+    for (home, search_path) in search_paths {
         let (path_portion, glob_portion) = split_glob_from_path(search_path);
         let glob_portion = glob_portion.map(|glob| normalize_glob_pattern(&glob));
-        for (folder, folder_pattern) in expand_one_search_path(&path_portion, workspace)? {
+        let folders = match home {
+            Some(home) => vec![(normalize(&home.join(path_portion)), None)],
+            None => expand_one_search_path(&path_portion, workspace)?,
+        };
+        for (folder, folder_pattern) in folders {
             for pattern in resolve_one_search_path_pattern(folder_pattern, glob_portion.as_deref()) {
                 match expanded.iter_mut().find(|known| known.search_path == folder) {
                     Some(known) => {

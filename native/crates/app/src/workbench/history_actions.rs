@@ -132,6 +132,20 @@ impl Workbench {
         Some(Entry { group: self.editors.id, scheme: document.scheme.clone(), path: document.path.clone(), selection })
     }
 
+    /// Whether the active editor is another one than the history last heard of.
+    pub(super) fn navigation_editor_changed(&self) -> bool {
+        self.active_entry().map(|entry| (entry.group, entry.scheme, entry.path)) != self.history.last_editor
+    }
+
+    /// `record_navigation` of a selection that opened with its editor: another editor also ends the walk through the
+    /// recently used ones. `with_host_editor` records in a group that is active only meanwhile, which does not.
+    pub(super) fn record_opened_selection(&mut self, reason: Reason) {
+        if self.navigation_editor_changed() {
+            self.history.recently_used = [None, None];
+        }
+        self.record_navigation(Some(reason));
+    }
+
     /// `onDidActiveEditorChange` and `onDidChangeSelection` of the active editor pane: `reason` is `None` for an
     /// editor change.
     pub(super) fn record_navigation(&mut self, reason: Option<Reason>) {

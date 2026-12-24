@@ -134,6 +134,15 @@ impl Workbench {
         Self::watch_webview_resolution(handle, id.to_owned(), answer, cx);
     }
 
+    /// mainThreadWebviewViews.ts `dispose` as its host stops: the providers and webviews go, and each pane, which keeps its
+    /// title and badge, resolves again once the next host registers its provider (webviewViewPane.ts `dispose`).
+    /// `next_handle` goes on, so a late message of the old webview never names a new one.
+    pub(super) fn dispose_webview_views(&mut self) {
+        self.webview_views.providers.clear();
+        self.webview_views.panes.values_mut().for_each(|pane| pane.handle = None);
+        self.webview_panels.panels.retain(|panel| panel.scheme != WEBVIEW_VIEW_SCHEME);
+    }
+
     /// The webview view whose webview has the keyboard: its pane is the focused view.
     pub(super) fn focused_webview_view(&self) -> Option<&'static str> {
         let panel = self.webview_panels.panels.iter().find(|panel| panel.scheme == WEBVIEW_VIEW_SCHEME && panel.focused)?;

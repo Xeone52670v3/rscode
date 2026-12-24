@@ -32,11 +32,18 @@ pub fn compute_default_document_colors(lines: &[String]) -> Vec<ColorInformation
     // The line and the column carry from match to match: counting them from the text's or the line's start for each
     // match was quadratic.
     let mut at = LineCursor::default();
-    for captures in initial.captures_iter(&text) {
+    let mut region = onig::Region::new();
+    let mut end_byte = 0;
+    for start_byte in color_starts(&text) {
+        // A search goes on from the end of the match before it.
+        if start_byte < end_byte {
+            continue;
+        }
+        let Some(length) = initial.match_with_options(&text, start_byte, onig::SearchOptions::SEARCH_OPTION_NONE, Some(&mut region)) else { continue };
+        end_byte = start_byte + length;
         // `initialMatch.filter(captureGroup => captureGroup !== undefined)`: the match, the scheme, the parameters.
-        let groups: Vec<&str> = (0..captures.len()).filter_map(|index| captures.at(index)).collect();
+        let groups: Vec<&str> = (0..region.len()).filter_map(|index| region.pos(index)).map(|(start, end)| &text[start..end]).collect();
         let (Some(&scheme), Some(&parameters)) = (groups.get(1), groups.get(2)) else { continue };
-        let (start_byte, end_byte) = captures.pos(0).expect("group 0 is the match");
         let start = at.position(&text, start_byte);
         let end = Position::new(start.line, start.column + text[start_byte..end_byte].chars().count());
         let color = match scheme {
@@ -51,6 +58,17 @@ pub fn compute_default_document_colors(lines: &[String]) -> Vec<ColorInformation
         }
     }
     result
+}
+
+/// The bytes a match of `INITIAL_VALIDATION` can start at: a `#`, or the name before a `(`. The regex runs only there,
+/// not from every byte of the text.
+fn color_starts(text: &str) -> impl Iterator<Item = usize> {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().filter_map(move |(index, byte)| match byte {
+        b'#' => Some(index),
+        b'(' => ["rgba", "rgb", "hsla", "hsl"].iter().find(|name| bytes[..index].ends_with(name.as_bytes())).map(|name| index - name.len()),
+        _ => None,
+    })
 }
 
 fn round_byte(channel: f32) -> f64 {

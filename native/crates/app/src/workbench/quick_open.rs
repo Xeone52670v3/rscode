@@ -13,7 +13,7 @@ use serde_json::Value;
 use storage::Storage;
 
 use super::Workbench;
-use super::quick_access::Accept;
+use super::quick_access::{Accept, Provider};
 use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::anything_quick_access::{self, FileEntry, FilePick, TextRange};
@@ -36,6 +36,8 @@ pub struct FilePickState {
     pub input: i64,
     last_original_filter: Option<String>,
     last_filter: Option<String>,
+    /// The filter of the picks on screen, which stay while the picks of the typed one are scored.
+    shown_filter: Option<String>,
     pub last_range: Option<TextRange>,
     scorer_cache: FuzzyScorerCache,
     /// The workspace files; `None` while the search loads them.
@@ -219,6 +221,7 @@ impl Workbench {
         if files.is_none() && (!state.merge_delay_passed || history.is_empty()) {
             return None;
         }
+        state.shown_filter = Some(filter);
 
         let mut entries = Vec::new();
         let mut accepts = Vec::new();
@@ -330,6 +333,7 @@ impl Workbench {
             input: id,
             last_original_filter: None,
             last_filter: None,
+            shown_filter: None,
             last_range: None,
             scorer_cache: FuzzyScorerCache::default(),
             files: None,
@@ -351,7 +355,7 @@ impl Workbench {
         state.file_results.push_back(results);
         // The value did not change; a cleared last filter keeps the `:line` check in file_picks from skipping the update.
         state.last_filter = None;
-        self.update_quick_access_picks(id, window, cx);
+        self.update_quick_access_picks_preserving_active(id, window, cx);
         self.flush_quick_input_events(window, cx);
         cx.notify();
     }
@@ -365,9 +369,33 @@ impl Workbench {
         }
         // The value did not change; a cleared last filter keeps the `:line` check in file_picks from skipping the update.
         state.last_filter = None;
-        self.update_quick_access_picks(id, window, cx);
+        self.update_quick_access_picks_preserving_active(id, window, cx);
         self.flush_quick_input_events(window, cx);
         cx.notify();
+    }
+
+    /// pickerQuickAccess.ts `applyFastAndSlowPicks`: when the slow file results replace picks the fast phase already
+    /// showed, the pick that was active among them stays active if it is still in the merged items; otherwise replacing
+    /// the items would make the first pick active again (for Quick Open, the active editor instead of the previous one).
+    /// The picks of another filter are new items, so their first one is active.
+    fn update_quick_access_picks_preserving_active(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        // A result that lands after a prefix like `>` was typed is not for the picks of that prefix.
+        if self.quick_inputs.get(id).is_none_or(|input| Provider::for_value(&input.input_box.value) != Provider::Files) {
+            return;
+        }
+        let shown_filter = |workbench: &Self| workbench.quick_access.files.as_ref().and_then(|state| state.shown_filter.clone());
+        let filter = shown_filter(self);
+        let active = self.quick_inputs.get(id).and_then(|input| Some(input.rows[input.focused?].item.clone()));
+        self.update_quick_access_picks(id, window, cx);
+        if shown_filter(self) != filter {
+            return;
+        }
+        let (Some(active), Some(input)) = (active, self.quick_inputs.get_mut(id)) else { return };
+        // The handle is only the place in the list.
+        let same = |item: &Item| item.label == active.label && item.file_icon == active.file_icon;
+        if let Some(handle) = input.rows.iter().map(|row| &row.item).find(|item| same(item)).map(|item| item.handle) {
+            input.set_active_items(&[handle]);
+        }
     }
 
     /// `openAnything`: the file opens pinned unless `workbench.editor.enablePreviewFromQuickOpen`, at the `:line`
@@ -406,14 +434,11 @@ impl Workbench {
         drop(document);
         editor.set_selections(vec![selection]);
         // A new editor has no size yet: it reveals once laid out, as an editor opens at its size upstream.
-        let before_layout = viewport.height == 0. && matches!(reveal, VerticalReveal::CenterIfOutsideViewport);
-        if !before_layout {
-            editor.reveal_range(selection.start(), selection.end(), reveal, viewport);
+        match viewport.height == 0. && matches!(reveal, VerticalReveal::CenterIfOutsideViewport) {
+            true => editor.reveal_after_layout = Some(selection.start()),
+            false => editor.reveal_range(selection.start(), selection.end(), reveal, viewport),
         }
         self.cursor_position_changed(Cursor { moved: true, source: "code.navigation", reveal: Reveal::Nothing }, cx);
-        if before_layout {
-            self.editors.reveal_after_layout = Some(selection.start());
-        }
         self.editor_scrolled(cx);
     }
 }

@@ -72,7 +72,7 @@ impl Workbench {
     pub(super) fn focused_part_but_editor(&self, view: Option<&'static str>, window: &Window) -> Option<Option<FocusPart>> {
         let bar = self.focused_action_bar(window);
         match bar {
-            Some("activity" | "global-activity") => return Some(Some(FocusPart::ActivityBar)),
+            Some("activity" | "activity-menubar" | "global-activity") => return Some(Some(FocusPart::ActivityBar)),
             Some(super::side_bar::COMPACT_ACTIVITY_BAR) => return Some(Some(FocusPart::SideBar)),
             Some(bar) if super::panel::PANEL_TITLE_BARS.contains(&bar) => return Some(Some(FocusPart::Panel)),
             Some(bar) if super::panel::AUXILIARY_BAR_TITLE_BARS.contains(&bar) => return Some(Some(FocusPart::AuxiliaryBar)),

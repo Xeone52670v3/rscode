@@ -218,3 +218,80 @@ test('two trusted copy events in one frame preserve the first event custom text'
 	flushTimers();
 	expect(posted).toEqual(['FIRST']);
 });
+
+test('paste_script traverses shadow roots into nested same-origin iframes', () => {
+	const match = clipboardRs.match(/pub\(super\) fn paste_script[\s\S]*?r#"([\s\S]*?)"#/);
+	if (!match) throw new Error('Missing paste_script template in clipboard.rs');
+	const script = match[1]
+		.replaceAll('{{', '{')
+		.replaceAll('}}', '}')
+		.replace('{uri_guard}', '')
+		.replace('{image_line}', '')
+		.replace('{text}', JSON.stringify('PASTED'));
+
+	const received: Array<{ target: string; text: string | undefined }> = [];
+	const inserted: string[] = [];
+
+	class FakeDataTransfer {
+		store = new Map<string, string>();
+		setData(type: string, data: string) {
+			this.store.set(type, String(data));
+		}
+		getData(type: string) {
+			return this.store.get(type);
+		}
+	}
+	class FakeClipboardEvent {
+		type: string;
+		clipboardData: FakeDataTransfer;
+		constructor(type: string, init: { clipboardData: FakeDataTransfer }) {
+			this.type = type;
+			this.clipboardData = init.clipboardData;
+		}
+	}
+
+	const innerInput = {
+		tagName: 'INPUT',
+		dispatchEvent(e: FakeClipboardEvent) {
+			received.push({ target: 'inner-input', text: e.clipboardData.getData('text/plain') });
+			return false;
+		},
+	};
+	const innerWin = {
+		DataTransfer: FakeDataTransfer,
+		ClipboardEvent: FakeClipboardEvent,
+		document: {
+			activeElement: innerInput,
+			body: innerInput,
+			execCommand: (_cmd: string, _ui: boolean, text: string) => inserted.push(text),
+		},
+	};
+	const shadowIframe = {
+		tagName: 'IFRAME',
+		contentWindow: innerWin,
+		dispatchEvent() {
+			received.push({ target: 'shadow-iframe', text: undefined });
+			return true;
+		},
+	};
+	const shadowHost = {
+		tagName: 'DIV',
+		shadowRoot: { activeElement: shadowIframe },
+	};
+	const activeFrameWin = {
+		DataTransfer: FakeDataTransfer,
+		ClipboardEvent: FakeClipboardEvent,
+		document: {
+			activeElement: shadowHost,
+			body: shadowHost,
+			execCommand: () => {},
+		},
+	};
+	const hostDoc = {
+		getElementById: (id: string) => (id === 'active-frame' ? { contentWindow: activeFrameWin } : null),
+	};
+
+	runInNewContext(script, { document: hostDoc, window: activeFrameWin });
+	expect(received).toEqual([{ target: 'inner-input', text: 'PASTED' }]);
+	expect(inserted).toEqual([]);
+});

@@ -317,15 +317,22 @@ pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>, exp
 {uri_guard}  const frame = document.getElementById('active-frame');
   let w = frame ? frame.contentWindow : window;
   let target = w.document.activeElement || w.document.body;
-  while (target && target.tagName === 'IFRAME' && target.contentWindow) {{
-    try {{
-      w = target.contentWindow;
-      target = w.document.activeElement || w.document.body;
-    }} catch {{
-      break;
+  while (target) {{
+    if (target.shadowRoot && target.shadowRoot.activeElement) {{
+      target = target.shadowRoot.activeElement;
+      continue;
     }}
+    if (target.tagName === 'IFRAME' && target.contentWindow) {{
+      try {{
+        w = target.contentWindow;
+        target = w.document.activeElement || w.document.body;
+        continue;
+      }} catch {{
+        break;
+      }}
+    }}
+    break;
   }}
-  while (target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
   if (!target) return;
   const data = new w.DataTransfer();
 {image_line}  const text = {text};

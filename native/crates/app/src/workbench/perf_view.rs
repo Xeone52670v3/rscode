@@ -26,6 +26,9 @@ impl Workbench {
             super::welcome_page::WALKTHROUGH_SCHEME => "gettingStartedPage".to_owned(),
             scheme => scheme.to_owned(),
         };
+        if self.editors.active_diff().is_some() {
+            return vec!["workbench.editors.textDiffEditor".to_owned()];
+        }
         self.editors.active().map(|editor| pane(&editor.document().scheme)).into_iter().collect()
     }
 

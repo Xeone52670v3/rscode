@@ -31,7 +31,7 @@ Visitors arrive from GitHub, Hacker News or a shared link, on a desktop or lapto
 - The latest release includes macOS, Linux and Windows on x64 and arm64. Windows offers a per-user installer and a portable zip. See `README.md` for packaging and system requirements.
 - Extensions come from Open VSX; more VS Code galleries can be added as stores.
 - Left out on purpose: AI features, Microsoft services, telemetry, remote and tunnels.
-- 7233 of 7739 detected UI sites check the display language pack.
+- 7309 of 7866 detected UI sites check the display language pack.
 - Use `README.md` for coverage and the release notes for benchmark figures.
 - Required legal line: "Not affiliated with Microsoft. Visual Studio Code is a trademark of Microsoft."
 - The official site is https://rscode.app.

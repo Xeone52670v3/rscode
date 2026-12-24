@@ -3,6 +3,8 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+use objc2::rc::Retained;
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSArray, NSString};
 use serde_json::{Map, Value};
 
@@ -69,6 +71,11 @@ pub fn current_layout_info() -> Value {
     Value::Object(info)
 }
 
+/// Whether an input method (Korean, Pinyin) takes the keys, by the `.inputmethod.` Input Method Kit asks for in the id.
+pub fn input_method_active() -> bool {
+    current_layout_info()["id"].as_str().is_some_and(|id| id.contains(".inputmethod."))
+}
+
 /// `getKeyMap()`: per DOM code, the four characters and whether each is a dead key; `{}` when the input source
 /// has no Unicode layout data.
 pub fn current_raw_mapping() -> Value {
@@ -126,14 +133,7 @@ unsafe fn key_code_to_text(layout: *const c_void, key_code: u16, modifiers: u32)
 /// The key down AppKit is dispatching (`NSApp.currentEvent`), which GPUI's `Keystroke` reports without its key
 /// code; none for a synthesized keystroke.
 pub fn current_key_event() -> Option<KeyEvent> {
-    use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType};
-    let mtm = objc2::MainThreadMarker::new()?;
-    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
-    if event.r#type() != NSEventType::KeyDown {
-        return None;
-    }
-    let key_code = event.keyCode();
-    let code = MAC_KEY_CODES.iter().find(|(_, code)| *code == key_code)?.0;
+    let (event, code) = current_native_key(NSEventType::KeyDown)?;
     let flags = event.modifierFlags();
     Some(KeyEvent {
         code,
@@ -142,4 +142,21 @@ pub fn current_key_event() -> Option<KeyEvent> {
         alt: flags.contains(NSEventModifierFlags::Option),
         meta: flags.contains(NSEventModifierFlags::Command),
     })
+}
+
+/// The DOM `code`, `shiftKey` and `repeat` of the key down or key up AppKit is dispatching.
+pub fn current_physical_key(up: bool) -> Option<(&'static str, bool, bool)> {
+    let (event, code) = current_native_key(if up { NSEventType::KeyUp } else { NSEventType::KeyDown })?;
+    Some((code, event.modifierFlags().contains(NSEventModifierFlags::Shift), !up && event.isARepeat()))
+}
+
+fn current_native_key(event_type: NSEventType) -> Option<(Retained<NSEvent>, &'static str)> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    if event.r#type() != event_type {
+        return None;
+    }
+    let key_code = event.keyCode();
+    let code = MAC_KEY_CODES.iter().find(|(_, code)| *code == key_code)?.0;
+    Some((event, code))
 }

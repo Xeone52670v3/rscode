@@ -350,7 +350,7 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
     let profile = CliProfile::from_args(&args, launched_from_cli);
     let mut command_line = CommandLine::from_args(&parsed, &cwd);
     let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|window| window.downcast::<Workbench>());
-    // Without a window to remove from, `--remove` folders open (windowsMainService.ts `doOpen`).
+    // Without a window to add to or remove from, `--add` and `--remove` folders open (windowsMainService.ts `open`).
     if last_active.is_none() {
         command_line.without_window();
     }

@@ -901,6 +901,38 @@ fn a_new_terminal_in_a_multi_folder_workspace_starts_in_the_picked_folder(cx: &m
     assert_eq!(cwds(cx).len(), 1, "a canceled pick creates no terminal");
 }
 
+/// terminalActions.ts `createNewTerminal` with `terminal.integrated.defaultLocation: "editor"`: the new terminal is an
+/// editor, in the folder picked as in the panel.
+#[gpui::test]
+fn a_new_terminal_opens_in_the_editor_area_when_that_is_its_default_location(cx: &mut gpui::TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("rscode-terminal-default-location-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    std::fs::write(dir.join("User/settings.json"), r#"{ "terminal.integrated.defaultLocation": "editor" }"#).unwrap();
+    let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let mut workspace = config::workspace::Workspace::folder(a);
+    workspace.folders.push(config::workspace::WorkspaceFolder::file(b.clone(), "b".into()));
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+    let run = |command: &str, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command(command, Vec::new(), window, cx));
+        cx.run_until_parked();
+    };
+    run("workbench.action.terminal.new", cx);
+    run("quickInput.next", cx);
+    run("workbench.action.acceptSelectedQuickOpenItem", cx);
+    workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        assert!(view.group_instances().is_empty(), "no terminal in the panel");
+        let [editor] = view.editor_instances.as_slice() else { panic!("one editor terminal: {:?}", view.editor_instances) };
+        assert_eq!(view.instance(*editor).unwrap().launch.cwd, b);
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A terminal in a panel at the window's right edge, 200 lines written and scrolled to the top.
 fn terminal_with_output_at_the_right_edge(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, u32, &mut gpui::VisualTestContext) {
     let (workbench, cx) = workbench_with_terminals(1, cx);
@@ -1217,6 +1249,64 @@ fn macos_printable_keys_are_left_to_the_ime(cx: &mut gpui::TestAppContext) {
     assert_eq!(*received.borrow(), "Ax", "an unbound plain key reaches the input handler once");
     workbench.update(cx, |workbench, _| workbench.terminal_view.active_instance_mut().unwrap().waiting_on_exit = true);
     assert!(!key_down(cx, "a", Some("a"), Modifiers::none()), "any key closes a task terminal that waits on exit");
+}
+
+/// rscode#1580, keyboardService.ts: a program that asked for the kitty keyboard protocol tells Shift+Enter from Enter
+/// and gets releases once it wants event types; `enableKittyKeyboardProtocol` off keeps the xterm sequences.
+#[gpui::test]
+fn a_program_gets_the_kitty_keyboard_protocol_it_asked_for(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    cx.update(|window, _| window.activate_window());
+    let received = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let sink = received.clone();
+    let id = workbench.update_in(cx, |workbench, window, cx| {
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        let id = workbench.add_terminal(launch, None, window, cx);
+        workbench.terminal_view.instance_mut(id).unwrap().process_input = Some(Box::new(move |text| sink.borrow_mut().push_str(text)));
+        workbench.show_terminal_tab(window, cx);
+        id
+    });
+    cx.run_until_parked();
+    let output = |data: &[u8], cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, data, window, cx));
+    let press = |key: &str, cx: &mut gpui::VisualTestContext| {
+        received.borrow_mut().clear();
+        cx.simulate_keystrokes(key);
+        received.borrow().clone()
+    };
+    let release = |key: &str, cx: &mut gpui::VisualTestContext| {
+        received.borrow_mut().clear();
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: crate::parse_keystroke(key).unwrap() });
+        received.borrow().clone()
+    };
+
+    assert_eq!(press("shift-enter", cx), "\r");
+    output(b"\x1b[>1u", cx);
+    assert_eq!(press("shift-enter", cx), "\x1b[13;2u");
+    assert_eq!(press("enter", cx), "\r");
+    assert_eq!(press("escape", cx), "\x1b[27u");
+    assert_eq!(press("x", cx), "x", "text goes on as text");
+    // Ctrl+Shift+- on Linux and Windows, where GPUI's keystroke has no Shift.
+    cx.simulate_modifiers_change(gpui::Modifiers { control: true, shift: true, ..Default::default() });
+    assert_eq!(press("ctrl-_", cx), "\x1b[95;6u");
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(release("up", cx), "", "no releases without event types");
+    output(b"\x1b[=3u", cx);
+    assert_eq!(release("up", cx), "\x1b[1;1:3A");
+    assert_eq!(release("enter", cx), "");
+    // macOS: the app menu's keys are not the terminal's.
+    #[cfg(target_os = "macos")]
+    assert_eq!(press("cmd-h", cx), "");
+
+    let user_data = std::env::temp_dir().join(format!("rscode-kitty-keyboard-{}", std::process::id()));
+    workbench.update(cx, |workbench, cx| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user_data.clone(), None);
+        workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+        workbench.update_configuration(&serde_json::json!({ "target": 2, "key": "terminal.integrated.enableKittyKeyboardProtocol", "value": false }), cx).unwrap();
+        assert_eq!(workbench.terminal_view.instance(id).unwrap().term.kitty_keyboard_flags(), 0, "the setting reaches a terminal before it is drawn again");
+    });
+    std::fs::remove_dir_all(&user_data).unwrap();
+    assert_eq!(press("shift-enter", cx), "\r");
+    assert_eq!(release("up", cx), "");
 }
 
 /// Each test has its own in-memory user settings layer.

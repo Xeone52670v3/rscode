@@ -160,6 +160,21 @@ fn scroll_beyond_last_line_takes_the_setting_and_language_block(cx: &mut TestApp
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// modelService.ts `getCreationOptions` reads `editor.bracketPairColorization` for the model's language and resource, so
+/// a `[lang]` block turns the colors off for that language only.
+#[gpui::test]
+fn bracket_pair_colorization_takes_the_language_block(cx: &mut TestAppContext) {
+    let settings = r#"{ "editor.bracketPairColorization.independentColorPoolPerBracketType": true, "[plaintext]": { "editor.bracketPairColorization.enabled": false } }"#;
+    let (workbench, cx, dir) = open_plaintext(cx, "bracket-colors", settings);
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        let colorization = crate::syntax::BracketPairColorization { enabled: false, independent_color_pool_per_bracket_type: true };
+        assert_eq!(workbench.bracket_pair_colorization(editor), colorization);
+        assert!(workbench.global_editor_option(&BRACKET_PAIR_COLORIZATION_ENABLED));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// textResourceConfigurationService.ts `getValue(resource, position, section)`: a code editor reads its options with
 /// its language's `[lang]` block; outside one the block does not apply.
 #[gpui::test]

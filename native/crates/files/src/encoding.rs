@@ -397,7 +397,6 @@ fn codec(encoding: &str) -> Option<Codec> {
         return Some(Codec::Table(upper));
     }
     let label = match name.as_str() {
-        UTF8_WITH_BOM => UTF8.to_string(),
         "cp950" | "windows950" | "ms950" | "950" => return Some(Codec::Dbcs(&CP950)),
         _ => to_canonical_name(&name),
     };
@@ -405,8 +404,11 @@ fn codec(encoding: &str) -> Option<Codec> {
 }
 
 /// `toCanonicalName`: the WHATWG label of a VS Code encoding id.
-fn to_canonical_name(name: &str) -> String {
+pub fn to_canonical_name(name: &str) -> String {
     let label = match name {
+        UTF8_WITH_BOM => UTF8,
+        // Search can also receive a label that already has its separators.
+        _ if name.contains('-') => name,
         "shiftjis" => "shift-jis",
         "utf16le" => "utf-16le",
         "utf16be" => "utf-16be",

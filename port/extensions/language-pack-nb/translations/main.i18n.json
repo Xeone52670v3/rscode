@@ -658,6 +658,9 @@
 			"TypeParameter": "typeparameter",
 			"Variable": "variabel"
 		},
+		"vs/editor/common/languages/modesRegistry": {
+			"plainText.alias": "Ren tekst"
+		},
 		"vs/editor/common/standaloneStrings": {
 			"acceptSuggestAction": "Bruk Godta forslag{0} for å godta det valgte forslaget.",
 			"announceCursorPosition": "Kjør kommandoen Les opp markørposisjon{0} for å høre gjeldende linje og kolonne.",
@@ -4982,6 +4985,8 @@
 			"openLogsFolder": "Åpne loggmappen"
 		},
 		"vs/workbench/contrib/markers/browser/markers.contribution": {
+			"copyMarker": "Kopier",
+			"copyMessage": "Kopier melding",
 			"miMarker": "&&Problemer",
 			"noProblems": "Ingen problemer",
 			"problems": "Problemer",
@@ -7923,6 +7928,9 @@
 			"newFileTitle": "Ny fil...",
 			"notebook": "Notatblokk",
 			"welcome.newFile": "Ny fil..."
+		},
+		"vs/workbench/contrib/welcomeViews/common/viewsWelcomeContribution": {
+			"ViewsWelcomeExtensionPoint.proposedAPI": "viewsWelcome-bidraget i '{0}' krever 'enabledApiProposals: [\"contribViewsWelcome\"]' for å bruke den foreslåtte egenskapen 'group'."
 		},
 		"vs/workbench/contrib/welcomeWalkthrough/browser/editor/editorWalkThrough": {
 			"editorWalkThrough": "Interaktiv editorlekeplass",

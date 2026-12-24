@@ -665,3 +665,18 @@ fn unsupported_window_zoom_has_no_default_shortcuts() {
         }
     }
 }
+
+/// inputClipboardActions.ts registers `execCopy`/`execCut`/`execPaste` behind `platform.isMacintosh`: on Windows Ctrl+C
+/// with a terminal selection resolves to terminal.clipboard.contribution.ts `copyAndClearSelection`, and with no
+/// selection it stays `editor.action.clipboardCopyAction`, which is not in `commandsToSkipShell`, so the shell gets it.
+#[test]
+fn windows_ctrl_c_in_the_terminal_copies_its_selection() {
+    let resolver = Resolver::new(super::default_keybindings_in(Os::Windows, &[]), vec![]);
+    assert!(resolver.lookup_keybindings("execCopy").is_empty());
+    let selected = context(&[("terminalFocus", json!(true)), ("terminalHasBeenCreated", json!(true)), ("terminalTextSelected", json!(true))]);
+    assert_resolve(&resolver, &selected, "ctrl+c", "workbench.action.terminal.copyAndClearSelection");
+    let unselected = context(&[("terminalFocus", json!(true)), ("terminalHasBeenCreated", json!(true))]);
+    assert_resolve(&resolver, &unselected, "ctrl+c", "editor.action.clipboardCopyAction");
+    assert!(!crate::terminal::skip_shell::DEFAULT_COMMANDS_TO_SKIP_SHELL.contains(&"editor.action.clipboardCopyAction"));
+    assert!(crate::terminal::skip_shell::DEFAULT_COMMANDS_TO_SKIP_SHELL.contains(&"workbench.action.terminal.copyAndClearSelection"));
+}

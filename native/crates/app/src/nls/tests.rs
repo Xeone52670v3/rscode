@@ -100,6 +100,22 @@ fn chinese_locales() {
 }
 
 #[test]
+fn extension_host_nls_keeps_the_requested_locale_with_and_without_a_pack() {
+    let mut nls = Nls::english("fr-ca");
+    for (language, available) in [("en", json!({})), ("fr", json!({ "*": "fr" }))] {
+        nls.language = language.into();
+        let (name, value) = extension_host_env(&nls);
+        assert_eq!(name, "VSCODE_NLS_CONFIG");
+        let config: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(config["userLocale"], "fr-ca");
+        assert_eq!(config["locale"], "fr-ca");
+        assert_eq!(config["resolvedLanguage"], language);
+        assert_eq!(config["availableLanguages"], available);
+        assert!(config["osLocale"].is_string());
+    }
+}
+
+#[test]
 fn argv_locale_is_written_and_cleared() {
     let file = std::env::temp_dir().join(format!("rscode-argv-locale-{}/argv.json", std::process::id()));
     let _ = std::fs::remove_dir_all(file.parent().unwrap());

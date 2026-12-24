@@ -38,6 +38,7 @@ use crate::terminal::environment_collection::EnvironmentCollections;
 use crate::terminal::PtyReceiver;
 use crate::terminal::flow_control::FlowControl;
 use crate::terminal::keys::{self, KeyResult};
+use crate::terminal::kitty_keyboard;
 use crate::terminal::mouse::{self, MouseAction};
 use crate::terminal::profiles::{self, Profile};
 use crate::terminal::pty::PtyEvent;
@@ -653,6 +654,18 @@ impl Workbench {
             }
             Outcome::done()
         });
+        // terminal.clipboard.contribution.ts `copyAndClearSelection` (Windows Ctrl+C with a selection): copy, then clear
+        // the selection so the next Ctrl+C reaches the shell as SIGINT.
+        self.commands.register("workbench.action.terminal.copyAndClearSelection", |workbench, _, _, cx| {
+            let Some(instance) = workbench.terminal_view.active_instance_mut() else { return Outcome::done() };
+            if let Some(text) = instance.selection_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            instance.term.clear_selection();
+            workbench.sync_terminals_to_host();
+            cx.notify();
+            Outcome::done()
+        });
         // terminal.clipboard.contribution.ts: both commands return the paste's promise, settled once the prompt is
         // answered.
         self.commands.register("workbench.action.terminal.paste", |workbench, _, window, cx| match workbench.terminal_view.active_instance_id() {
@@ -843,11 +856,11 @@ impl Workbench {
     /// and a canceled pick creates no terminal.
     fn create_new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace().filter(|workspace| workspace.folders.len() > 1).cloned() else {
-            return self.create_terminal(None, false, window, cx);
+            return self.create_terminal_at_default_location(None, window, cx);
         };
         let pairs = shrink_workspace_folder_cwd_pairs(workspace.folders.iter().filter_map(|folder| self.workspace_folder_cwd(folder)).collect());
         if let [pair] = pairs.as_slice() {
-            return self.create_terminal_in(pair.cwd.clone(), window, cx);
+            return self.create_terminal_at_default_location(Some(pair.cwd.clone()), window, cx);
         }
         let mut entries = Vec::new();
         for (index, pair) in pairs.iter().enumerate() {
@@ -867,9 +880,22 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             let Ok(Ok(Value::Number(index))) = picked.await else { return };
             let Some(pair) = index.as_u64().and_then(|index| pairs.into_iter().nth(index as usize)) else { return };
-            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.create_terminal_in(pair.cwd, window, cx));
+            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.create_terminal_at_default_location(Some(pair.cwd), window, cx));
         })
         .detach();
+    }
+
+    /// `createTerminal({ location: defaultLocation, cwd })`: terminalConfigurationService.ts `defaultLocation`, an
+    /// editor for `terminal.integrated.defaultLocation: "editor"`, else the panel.
+    fn create_terminal_at_default_location(&mut self, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setting("terminal.integrated.defaultLocation") != "editor" {
+            return self.create_terminal_with_cwd(None, false, cwd, window, cx);
+        }
+        match self.contributed_default_profile() {
+            // TerminalLocation.Editor
+            Some(contributed) => self.create_contributed_terminal(contributed, json!(2), cwd, window, cx),
+            None => self.create_terminal_editor_in(None, cwd, super::terminal_editor::EditorTarget::Active, window, cx),
+        }
     }
 
     /// terminalActions.ts `resolveWorkspaceFolderCwd`: `terminal.integrated.cwd` of the folder's resource, its variables
@@ -1040,6 +1066,8 @@ impl Workbench {
     /// becomes active after.
     pub(super) fn create_contributed_terminal(&mut self, profile: ContributedProfile, location: Value, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let activation = self.host.activate_by_event(&format!("onTerminalProfile:{}", profile.id));
+        // TerminalLocation.Editor, or `{ viewColumn }`
+        let in_editor = location == 2 || !location["viewColumn"].is_null();
         // An undefined option is no key over the RPC.
         let mut options = json!({ "location": location });
         for (key, value) in [("icon", profile.icon.clone()), ("color", profile.color.clone()), ("cwd", cwd.map(|cwd| cwd.to_string_lossy().into_owned()))] {
@@ -1066,7 +1094,13 @@ impl Workbench {
                     return;
                 }
                 if let Some(&last) = workbench.terminal_view.group_instances().concat().last() {
-                    workbench.terminal_view.set_active(last);
+                    // The panel and the editors share a focus handle: `set_active` would send the keys of the terminal
+                    // editor to the panel.
+                    if in_editor {
+                        workbench.terminal_view.select_panel_instance(last);
+                    } else {
+                        workbench.terminal_view.set_active(last);
+                    }
                     cx.notify();
                 }
             });
@@ -1667,10 +1701,8 @@ impl Workbench {
         }
         // `restartBlinkAnimation` on a key: the cursor shows.
         self.terminal_view.cursor_blink_off = false;
-        match resolution {
-            Resolution::MoreChordsNeeded if self.setting("terminal.integrated.allowChords") == true && keystroke.key != "escape" => return false,
-            Resolution::KbFound { command, .. } if self.setting("terminal.integrated.sendKeybindingsToShell") != true && (keystroke.modifiers.platform || self.skips_shell(command)) => return false,
-            _ => {}
+        if self.key_skips_terminal(keystroke, resolution) {
+            return false;
         }
         // terminalInstance.ts: with Tab Focus Mode on, Tab and Shift+Tab move the focus as the browser's Tab order does.
         if keystroke.key == "tab" && self.tab_focus_mode() {
@@ -1678,16 +1710,26 @@ impl Workbench {
         }
         let mac_option_is_meta = self.setting("terminal.integrated.macOptionIsMeta") == true;
         let Some(instance) = self.terminal_view.active_instance_mut() else { return false };
+        // keyboardService.ts `useKitty`: the program asked for the kitty keyboard protocol.
+        let kitty_flags = instance.term.kitty_keyboard_flags();
+        let kitty_event = (kitty_flags != 0).then(|| kitty_keyboard::KeyEvent::new(keystroke, window.modifiers().shift, false)).filter(|event| !event.is_third_level_shift(mac_option_is_meta) && !event.is_menu_key());
+        let result = match &kitty_event {
+            Some(event) => event.evaluate(kitty_flags, mac_option_is_meta).map_or(KeyResult::None, KeyResult::Send),
+            None => keys::evaluate(keystroke, instance.term.mode().contains(TermMode::APP_CURSOR), mac_option_is_meta),
+        };
         // xterm.js types text from its textarea's input event, after the input method: on macOS an unbound key that
         // only types text goes on to it and comes back through `ime::TerminalIme`. A bound one is typed here, as
-        // xterm's `_keyDown` cancels the event of a key the workbench leaves to the shell.
+        // xterm's `_keyDown` cancels the event of a key the workbench leaves to the shell. A text key the kitty
+        // protocol encodes is sent here too, unless an input method composes with it (keyCode 229 upstream).
         #[cfg(target_os = "macos")]
         if !instance.waiting_on_exit && matches!(resolution, Resolution::NoMatchingKb) && ime::leaves_to_ime(keystroke, mac_option_is_meta) {
-            return false;
+            let encoded = matches!(&result, KeyResult::Send(data) if data.starts_with('\x1b'));
+            if !encoded || !kitty_event.is_some_and(|event| event.is_numpad() || !crate::keyboard_layout::input_method_active()) {
+                return false;
+            }
         }
-        let application_cursor = instance.term.mode().contains(TermMode::APP_CURSOR);
         let shown = instance.id;
-        match keys::evaluate(keystroke, application_cursor, mac_option_is_meta) {
+        match result {
             // A task terminal whose process ended closes on any key (`waitOnExit`).
             KeyResult::Send(_) if instance.waiting_on_exit => {
                 let id = instance.id;
@@ -1706,6 +1748,42 @@ impl Workbench {
         self.sync_terminals_to_host();
         self.notify_terminal_parts(shown, cx);
         true
+    }
+
+    /// xterm.js `_keyUp`: a program that asked for the kitty protocol's event types gets the key's release.
+    pub(super) fn terminal_key_up(&mut self, keystroke: &Keystroke, window: &Window, cx: &mut Context<Self>) {
+        if !self.terminal_view.focus.is_focused(window) || self.action_widget_visible() || self.chord_status().is_some() {
+            return;
+        }
+        let Some(instance) = self.terminal_view.active_instance_mut().filter(|instance| !instance.waiting_on_exit) else { return };
+        let flags = instance.term.kitty_keyboard_flags();
+        if !kitty_keyboard::reports_releases(flags) {
+            return;
+        }
+        let (resolution, _) = self.resolve_key(crate::keyboard_mapper::event_chord(keystroke), window, cx, &mut Vec::new());
+        if self.key_skips_terminal(keystroke, &resolution) || keystroke.key == "tab" && self.tab_focus_mode() {
+            return;
+        }
+        let mac_option_is_meta = self.setting("terminal.integrated.macOptionIsMeta") == true;
+        let event = kitty_keyboard::KeyEvent::new(keystroke, window.modifiers().shift, true);
+        if event.is_menu_key() {
+            return;
+        }
+        let Some(data) = event.evaluate(flags, mac_option_is_meta) else { return };
+        let Some(instance) = self.terminal_view.active_instance_mut() else { return };
+        instance.input(&data);
+        let id = instance.id;
+        self.sync_terminals_to_host();
+        self.notify_terminal_parts(id, cx);
+    }
+
+    /// terminalInstance.ts `attachCustomKeyEventHandler`: a chord's first key and the commands that skip the shell.
+    fn key_skips_terminal(&self, keystroke: &Keystroke, resolution: &Resolution) -> bool {
+        match resolution {
+            Resolution::MoreChordsNeeded => self.setting("terminal.integrated.allowChords") == true && keystroke.key != "escape",
+            Resolution::KbFound { command, .. } => self.setting("terminal.integrated.sendKeybindingsToShell") != true && (keystroke.modifiers.platform || self.skips_shell(command)),
+            _ => false,
+        }
     }
 
     fn terminal_did_type(&mut self, id: u32, data: &str) {
@@ -2341,8 +2419,8 @@ impl Workbench {
         if self.setting("workbench.experimental.modernUI") == true { SCROLLBAR_WIDTH_MODERN } else { SCROLLBAR_WIDTH }
     }
 
-    /// The xterm.js options the settings set: `scrollback`, `wordSeparator` and `cursorStyle`, which a program's
-    /// DECSCUSR overrides.
+    /// The xterm.js options the settings set: `scrollback`, `wordSeparator`, `vtExtensions.kittyKeyboard` and
+    /// `cursorStyle`, which a program's DECSCUSR overrides.
     pub(super) fn terminal_config(&self) -> Config {
         let shape = match self.setting("terminal.integrated.cursorStyle").as_str() {
             Some("line") => CursorShape::Beam,
@@ -2353,6 +2431,15 @@ impl Workbench {
             scrolling_history: self.setting("terminal.integrated.scrollback").as_u64().unwrap_or(1000) as usize,
             semantic_escape_chars: self.setting("terminal.integrated.wordSeparators").as_str().unwrap_or_default().to_owned(),
             default_cursor_style: CursorStyle { shape, blinking: self.setting("terminal.integrated.cursorBlinking") == true },
+            kitty_keyboard: self.setting("terminal.integrated.enableKittyKeyboardProtocol") == true,
+        }
+    }
+
+    /// xtermTerminal.ts `updateConfig` on a changed `terminal.integrated` setting, for the hidden terminals too.
+    pub(super) fn configure_terminals(&mut self) {
+        let config = self.terminal_config();
+        for instance in &mut self.terminal_view.instances {
+            instance.configure(config.clone());
         }
     }
 

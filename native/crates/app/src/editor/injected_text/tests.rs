@@ -34,6 +34,18 @@ fn a_click_on_an_injection_goes_to_its_column() {
 }
 
 #[test]
+fn mouse_visible_maps_injections_to_model_columns_and_keeps_the_overflow() {
+    // "ab" + "abc" (3 columns wide) + "cd": layout x 6 is the model boundary after `c`, column 3.
+    let layout = LineLayout::new("abcd", 4, [(2, 3., "abc")]);
+    assert_eq!(layout.mouse_visible(3.), 2., "on the injection");
+    assert_eq!(layout.mouse_visible(6.), 3.);
+    assert_eq!(layout.mouse_visible(7.), 7., "at the rendered line's end");
+    assert_eq!(layout.mouse_visible(8.), 8., "past the rendered line's end");
+    // A tab snaps once to the boundary past its midpoint, not through the rounded pointer column.
+    assert_eq!(LineLayout::new("\ta", 4, []).mouse_visible(2.2), 4.);
+}
+
+#[test]
 fn a_hover_takes_the_char_under_the_mouse() {
     // "ab" + "abc" (3 columns wide) + "cd": a hover x on a char's right half stays on that char.
     let layout = LineLayout::new("abcd", 4, [(2, 3., "abc")]);

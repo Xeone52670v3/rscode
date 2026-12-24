@@ -260,7 +260,6 @@ impl Workbench {
         self.configuration_changed(change, before, cx);
         // configuration.ts `onDidChangeWorkspaceFolders`: the added folders' settings migrate too.
         self.migrate_configurations(cx);
-        self.text_files.watched_files.clear();
         self.start_file_watcher(cx);
         self.sync_settings_watches();
         // An added folder of another scheme waits for its provider's activation, then for its settings.

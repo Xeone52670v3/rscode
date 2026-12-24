@@ -446,7 +446,7 @@ impl Workbench {
             Err(error) => eprintln!("[extensions] scanning the user extensions: {error:#}"),
         }
         exthost::zed_manifest::resolve_language_ids(&mut installed, &[]);
-        viewlet.installed = installed;
+        self.extensions_viewlet.installed = installed;
         self.sync_language_packs();
         scanned
     }
@@ -627,6 +627,7 @@ impl Workbench {
         });
         self.commands.register("workbench.extensions.action.refreshExtension", |workbench, _, _, cx| {
             workbench.rescan_installed_extensions();
+            workbench.refresh_extension_changelogs();
             workbench.check_for_updates(cx);
             workbench.show_extensions_views(true, cx);
             Outcome::done()
@@ -814,7 +815,7 @@ impl Workbench {
         }
         self.commands.register("workbench.extensions.action.toggleAutoUpdateForExtension", |workbench, args, _, cx| {
             let id = args.first().and_then(Value::as_str).unwrap_or_default();
-            if let Some(extension) = workbench.local_extensions().into_iter().find(|extension| extension.identifier().id.eq_ignore_ascii_case(id)) {
+            if let Some(extension) = workbench.find_extension(id) {
                 workbench.toggle_auto_update_for(&extension, cx);
             }
             Outcome::done()

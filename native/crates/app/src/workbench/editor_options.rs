@@ -6,6 +6,7 @@ use config::service::Settings;
 use serde_json::{Value, json};
 
 use super::Workbench;
+use super::editor_view::font_info::{FONT_LIGATURES_OFF, FONT_LIGATURES_ON};
 use crate::editor::OpenEditor;
 
 /// editorOptions.ts `IEditorOption`: the setting and its `validate`, which falls back to the option's default.
@@ -40,6 +41,16 @@ impl Workbench {
         }
     }
 
+    /// modelService.ts `_readModelOptions`: `editor.bracketPairColorization` of a code editor's model, read for its
+    /// resource and language.
+    pub(super) fn bracket_pair_colorization(&self, editor: &OpenEditor) -> crate::syntax::BracketPairColorization {
+        let settings = self.settings.lock().unwrap();
+        crate::syntax::BracketPairColorization {
+            enabled: BRACKET_PAIR_COLORIZATION_ENABLED.read(&settings, editor),
+            independent_color_pool_per_bracket_type: BRACKET_PAIR_COLORIZATION_INDEPENDENT_COLOR_POOL_PER_BRACKET_TYPE.read(&settings, editor),
+        }
+    }
+
     /// `configurationService.getValue` of an editor option outside a code editor: no language override.
     pub(super) fn global_editor_option<T>(&self, option: &EditorOption<T>) -> T {
         (option.validate)(&self.setting(option.key))
@@ -63,11 +74,14 @@ const CURSOR_STYLES: &[&str] = &["line", "block", "underline", "line-thin", "blo
 pub(super) const ACCESSIBILITY_PAGE_SIZE: EditorOption<usize> = EditorOption { key: "editor.accessibilityPageSize", validate: |value| clamped_int(value, 500, 1, MAX_SAFE_SMALL_INTEGER) };
 pub(super) const ACCESSIBILITY_SUPPORT: EditorOption<&str> = EditorOption { key: "editor.accessibilitySupport", validate: |value| string_set(value, "auto", &["auto", "off", "on"]) };
 pub(super) const ARIA_LABEL: EditorOption<String> = EditorOption { key: "editor.ariaLabel", validate: |value| string(value, &crate::nls::localize_key(Some("vs/editor/common/config/editorOptions#editorViewAccessibleLabel"), "Editor content")) };
+pub(super) const BRACKET_PAIR_COLORIZATION_ENABLED: EditorOption<bool> = EditorOption { key: "editor.bracketPairColorization.enabled", validate: |value| boolean(value, true) };
+pub(super) const BRACKET_PAIR_COLORIZATION_INDEPENDENT_COLOR_POOL_PER_BRACKET_TYPE: EditorOption<bool> = EditorOption { key: "editor.bracketPairColorization.independentColorPoolPerBracketType", validate: |value| boolean(value, false) };
 /// codeActionContributions.ts, not an editor option: the schema's default.
 pub(super) const CODE_ACTIONS_TRIGGER_ON_FOCUS_CHANGE: EditorOption<bool> = EditorOption { key: "editor.codeActions.triggerOnFocusChange", validate: |value| boolean(value, false) };
 pub(super) const COLUMN_SELECTION: EditorOption<bool> = EditorOption { key: "editor.columnSelection", validate: |value| boolean(value, false) };
 pub(super) const CONTEXTMENU: EditorOption<bool> = EditorOption { key: "editor.contextmenu", validate: |value| boolean(value, true) };
 pub(super) const CURSOR_BLINKING: EditorOption<&str> = EditorOption { key: "editor.cursorBlinking", validate: |value| string_set(value, "blink", &["blink", "smooth", "phase", "expand", "solid"]) };
+pub(super) const CURSOR_SMOOTH_CARET_ANIMATION: EditorOption<&str> = EditorOption { key: "editor.cursorSmoothCaretAnimation", validate: |value| string_set(value, "off", &["off", "explicit", "on"]) };
 pub(super) const CURSOR_STYLE: EditorOption<&str> = EditorOption { key: "editor.cursorStyle", validate: |value| string_set(value, "line", CURSOR_STYLES) };
 pub(super) const DEFINITION_LINK_OPENS_IN_PEEK: EditorOption<bool> = EditorOption { key: "editor.definitionLinkOpensInPeek", validate: |value| boolean(value, false) };
 pub(super) const DOUBLE_CLICK_SELECTS_BLOCK: EditorOption<bool> = EditorOption { key: "editor.doubleClickSelectsBlock", validate: |value| boolean(value, true) };
@@ -82,6 +96,9 @@ pub(super) const FIND_LOOP: EditorOption<bool> = EditorOption { key: "editor.fin
 pub(super) const FIND_SEED_SEARCH_STRING_FROM_SELECTION: EditorOption<&str> = EditorOption { key: "editor.find.seedSearchStringFromSelection", validate: |value| find_string_set(value, "always", &["never", "always", "selection"]) };
 pub(super) const FOLDING: EditorOption<bool> = EditorOption { key: "editor.folding", validate: |value| boolean(value, true) };
 pub(super) const FONT_FAMILY: EditorOption<String> = EditorOption { key: "editor.fontFamily", validate: |value| string(value, DEFAULT_FONT_FAMILY) };
+/// `EditorFontLigatures.validate`: the CSS `font-feature-settings` of the editor's text, `liga` and `calt` off unless
+/// a truthy value or `"true"` turns them on, any other string the property itself; as GPUI's font features.
+pub(super) const FONT_LIGATURES: EditorOption<gpui::FontFeatures> = EditorOption { key: "editor.fontLigatures", validate: |value| super::editor_view::font_info::font_feature_settings(font_ligatures(value)) };
 /// `EditorFontSize.validate`: 0 is the default, else clamped to 6 to 100.
 pub(super) const FONT_SIZE: EditorOption<f32> = EditorOption { key: "editor.fontSize", validate: |value| match float(value, DEFAULT_FONT_SIZE as f64) { 0. => DEFAULT_FONT_SIZE, size => size.clamp(6., 100.) as f32 } };
 /// `EditorFontWeight.validate`: "normal" (400), "bold" (700), else a number clamped to 1 to 1000; anything else is "normal".
@@ -165,6 +182,18 @@ pub(super) const UNICODE_HIGHLIGHT_ALLOWED_CHARACTERS: EditorOption<Value> = Edi
 };
 pub(super) const WORD_SEPARATORS: EditorOption<String> = EditorOption { key: "editor.wordSeparators", validate: |value| string(value, crate::editor::word_operations::DEFAULT_WORD_SEPARATORS) };
 pub(super) const WORD_WRAP_INDICATOR: EditorOption<bool> = EditorOption { key: "editor.wordWrapIndicator", validate: |value| boolean(value, false) };
+
+/// `EditorFontLigatures.validate`: `EditorFontLigatures.OFF` when undefined, `"false"`, empty or falsy.
+fn font_ligatures(value: &Value) -> &str {
+    match value {
+        Value::Null | Value::Bool(false) => FONT_LIGATURES_OFF,
+        Value::String(text) if text.is_empty() || text == "false" => FONT_LIGATURES_OFF,
+        Value::String(text) if text == "true" => FONT_LIGATURES_ON,
+        Value::String(text) => text,
+        Value::Number(number) if number.as_f64() == Some(0.) => FONT_LIGATURES_OFF,
+        _ => FONT_LIGATURES_ON,
+    }
+}
 
 /// editorOptions.ts `boolean`: the string `"false"` is false, any other value is JavaScript's `Boolean(value)`.
 /// shortcut: an unset option and an explicit `null` are both the default, upstream makes `null` false.

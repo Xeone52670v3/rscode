@@ -80,7 +80,7 @@ pub(super) enum SaveError {
 }
 
 /// `IFileStat` of a model's file as last read or written: its modification time and size (the etag's parts).
-type Stat = (SystemTime, u64);
+pub(super) type Stat = (SystemTime, u64);
 
 #[derive(Default)]
 pub(super) struct TextFiles {
@@ -97,6 +97,8 @@ pub(super) struct TextFiles {
     /// `pendingResolveSaveConflictMessages`: the conflict editor's help messages.
     pub conflict_messages: Vec<u64>,
     pub(super) watcher: Option<Watcher>,
+    /// workspaceWatcher.ts `watchedWorkspaces`: the folders with their excludes, by watch id.
+    pub(super) watched_folders: HashMap<(PathBuf, Vec<String>), u64>,
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
@@ -225,12 +227,20 @@ impl Workbench {
 
     /// A model of a disk provider's resource (`on_disk`), its stat kept for the save conflict check.
     pub(super) fn read_document(&mut self, scheme: &str, path: &Path) -> std::io::Result<TextDocument> {
+        let bytes = self.read_bytes(scheme, path)?;
+        Ok(TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &self.settings.lock().unwrap()))
+    }
+
+    /// The file's bytes, with its stat kept for the save conflict check: a file resolved without a tab needs it too.
+    pub(super) fn read_bytes(&mut self, scheme: &str, path: &Path) -> std::io::Result<Vec<u8>> {
         files::unc::check_unc_access(path)?;
+        // Before the read: a write in between then fails the next save instead of being overwritten.
+        let stat = stat(path);
         let bytes = std::fs::read(path)?;
-        if let Some(stat) = stat(path) {
+        if let Some(stat) = stat {
             self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
         }
-        Ok(TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &self.settings.lock().unwrap()))
+        Ok(bytes)
     }
 
     /// A file editor's model as `TextFileEditor.setInput` resolves it: a file over `workbench.editorLargeFileConfirmation`
@@ -935,29 +945,49 @@ impl Workbench {
     }
 
     /// `WorkspaceWatcher.watchWorkspace`: the folders recursively, minus `files.watcherExclude`; the changes reach
-    /// `files_changed`.
+    /// `files_changed`. Called again when the folders change (`onDidChangeWorkspaceFolders`), it keeps the watches of
+    /// the folders that stay: a large one takes seconds to watch again, and its changes are missed until then.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
+        let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
+        let requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
+        // A folder that leaves waits for the queue, and the others behind it: without end in a mount that does not
+        // answer. They get a new watcher.
+        let leaves = self.text_files.watched_folders.keys().any(|request| !requests.contains(request));
+        let is_held_back = leaves && self.text_files.watcher.as_ref().is_some_and(Watcher::is_busy);
+        if self.text_files.watcher.is_none() || is_held_back {
+            // Without one the next change tries again: the folders that leave are still in `watched_folders`.
+            let Some(watcher) = self.new_file_watcher(cx) else { return };
+            self.text_files.watcher = Some(watcher);
+            self.text_files.watched_folders.clear();
+            self.text_files.watched_files.clear();
+        }
+        let watcher = self.text_files.watcher.as_mut().expect("made above");
+        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
+        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
+        // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
+        let ended = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).map(|(_, id)| id).collect();
+        watcher.queue_unwatch_all(ended);
+        for request in requests {
+            if !self.text_files.watched_folders.contains_key(&request) {
+                self.text_files.next_watch += 1;
+                watcher.queue_watch(self.text_files.next_watch, request.0.clone(), true, request.1.clone());
+                self.text_files.watched_folders.insert(request, self.text_files.next_watch);
+            }
+        }
+        self.watch_visible_file();
+    }
+
+    fn new_file_watcher(&self, cx: &mut Context<Self>) -> Option<Watcher> {
         let (sender, mut receiver) = mpsc::unbounded::<Vec<Change>>();
         let file_changes = self.file_changes.clone();
-        let mut watcher = match Watcher::new(move |changes| {
+        let watcher = Watcher::new(move |changes| {
             file_changes.publish(&changes);
             drop(sender.unbounded_send(changes));
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => return eprintln!("[File Watcher] {error}"),
-        };
+        })
+        .inspect_err(|error| eprintln!("[File Watcher] {error}"))
+        .ok()?;
         watcher.on_error(self.watch_errors.clone());
-        let folders = self.workspace().map(|workspace| workspace.folders.as_slice()).unwrap_or_default();
-        let watched = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
-        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
-        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079).
-        for (folder, excludes) in watched {
-            self.text_files.next_watch += 1;
-            watcher.queue_watch(self.text_files.next_watch, folder, true, excludes);
-        }
         self.file_changes.set_workspace_watcher(&watcher);
-        self.text_files.watcher = Some(watcher);
-        self.watch_visible_file();
         cx.spawn(async move |workbench, cx| {
             while let Some(changes) = receiver.next().await {
                 if workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx)).is_err() {
@@ -966,6 +996,7 @@ impl Workbench {
             }
         })
         .detach();
+        Some(watcher)
     }
 
     /// editorService.ts `handleVisibleEditorsChange`: the visible file outside the folders is watched alone. A file is
@@ -1016,7 +1047,9 @@ impl Workbench {
             }
         }
         // FileUserDataProvider.handleFileChanges: a disk change reaches the `vscode-userdata` model of the path too.
-        let resources = changes.into_iter().flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
+        // Read once: a branch switch changes thousands of files, few of them open.
+        let open: HashSet<PathBuf> = self.editors.all_editors().map(|model| model.document().path.clone()).collect();
+        let resources = changes.into_iter().filter(|change| open.contains(&change.path)).flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
         for (scheme, change) in resources {
             let Some(model) = self.editors.model(scheme, &change.path) else { continue };
             // editorPlaceholder.ts: a missing file's placeholder reopens once the file is there; other placeholders keep no model.
@@ -1183,7 +1216,7 @@ fn write_elevated(path: &Path, bytes: &[u8], unlock: bool) -> Result<(), SaveErr
     }
 }
 
-fn stat(path: &Path) -> Option<Stat> {
+pub(super) fn stat(path: &Path) -> Option<Stat> {
     files::unc::check_unc_access(path).ok()?;
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.modified().ok()?, metadata.len()))

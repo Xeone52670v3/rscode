@@ -495,6 +495,117 @@ fn text_clicks_select_words_lines_and_everything_and_drags_go_on_by_them(cx: &mu
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// mouseHandler.ts `mouseColumn`: a middle-button drag to the right of every line's end keeps the pointer's
+/// column past the line ends, so each line gets a cursor at its end instead of a selection from clamped columns.
+#[gpui::test]
+fn a_middle_button_drag_past_every_line_end_adds_a_cursor_at_each_end(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("middle-column-past-end", &["a.txt"], cx);
+    let text = "return response()->json([\n    'message' => 'Role deleted successfully',\n    'success' => true,\n]);";
+    workbench.update(cx, |workbench, _| {
+        let edit = (Position::new(0, 0), Position::new(1, 11), text.to_string(), false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let lines = cx.debug_bounds("editor-view-lines").expect("the text area shows");
+    let line_height = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.line_height);
+    let char_width = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.char_width);
+    let longest = text.lines().map(|line| line.chars().count()).max().unwrap();
+    let x = lines.origin.x + px(char_width * (longest + 8) as f32);
+    let y = |line: f32| lines.origin.y + px(line_height * (line + 0.5));
+    let selections = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selections.clone());
+    cx.simulate_mouse_down(point(x, y(0.)), MouseButton::Middle, gpui::Modifiers::none());
+    cx.simulate_mouse_move(point(x, y(3.)), Some(MouseButton::Middle), gpui::Modifiers::none());
+    let expected: Vec<Selection> = text.lines().enumerate().map(|(line, text)| Selection::caret(Position::new(line, text.chars().count()))).collect();
+    assert_eq!(selections(cx), expected);
+    cx.simulate_mouse_up(point(x, y(3.)), MouseButton::Middle, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// mouseTarget.ts `_getMouseColumn`: pointer columns over injected text map back to model columns, so a
+/// middle click on a hint places the caret at its model column instead of clamping to the line's end.
+#[gpui::test]
+fn a_middle_click_on_injected_text_uses_its_model_column(cx: &mut TestAppContext) {
+    use crate::editor::injected_text::{InjectedText, InjectionOwner, WrapWidth};
+    let (dir, workbench, cx) = workbench_with("middle-column-injected", &["a.txt"], cx);
+    workbench.update(cx, |workbench, _| {
+        let edit = (Position::new(0, 0), Position::new(1, 11), "abcd".to_string(), false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+        let hint = InjectedText { position: Position::new(0, 2), columns: 3., content: "xyz".into(), wrap: WrapWidth::Chars, owner: InjectionOwner::InlayHint, id: 1, at_range_start: false };
+        workbench.editors.active_mut().unwrap().injected_text = vec![hint];
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let lines = cx.debug_bounds("editor-view-lines").expect("the text area shows");
+    let line_height = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.line_height);
+    let char_width = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.char_width);
+    let x = lines.origin.x + px(char_width * 6.);
+    let y = lines.origin.y + px(line_height * 0.5);
+    cx.simulate_mouse_down(point(x, y), MouseButton::Middle, gpui::Modifiers::none());
+    let selections = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selections.clone());
+    assert_eq!(selections, [Selection::caret(Position::new(0, 3))]);
+    cx.simulate_mouse_up(point(x, y), MouseButton::Middle, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// mouseHandler.ts `mouseColumn`: a column-selection drag over injected text maps the pointer back to the
+/// model column on every line instead of using the injected layout column.
+#[gpui::test]
+fn a_column_selection_drag_over_injected_text_uses_its_model_column(cx: &mut TestAppContext) {
+    use crate::editor::injected_text::{InjectedText, InjectionOwner, WrapWidth};
+    let (dir, workbench, cx) = workbench_with("column-drag-injected", &["a.txt"], cx);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    std::fs::write(dir.join("User/settings.json"), r#"{ "editor.columnSelection": true }"#).unwrap();
+    let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+    workbench.update(cx, |workbench, _| {
+        *workbench.settings.lock().unwrap() = settings;
+        let edit = (Position::new(0, 0), Position::new(1, 11), "abcd\nabcd".to_string(), false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+        let hint = |line: usize| InjectedText { position: Position::new(line, 2), columns: 3., content: "xyz".into(), wrap: WrapWidth::Chars, owner: InjectionOwner::InlayHint, id: line + 1, at_range_start: false };
+        workbench.editors.active_mut().unwrap().injected_text = vec![hint(0), hint(1)];
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let lines = cx.debug_bounds("editor-view-lines").expect("the text area shows");
+    let line_height = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.line_height);
+    let char_width = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.char_width);
+    let x = lines.origin.x + px(char_width * 6.);
+    let y = |line: f32| lines.origin.y + px(line_height * (line + 0.5));
+    cx.simulate_mouse_down(point(x, y(0.)), MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(point(x, y(1.)), Some(MouseButton::Left), gpui::Modifiers::none());
+    let selections = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selections.clone());
+    assert_eq!(selections, [Selection::caret(Position::new(0, 3)), Selection::caret(Position::new(1, 3))]);
+    cx.simulate_mouse_up(point(x, y(1.)), MouseButton::Left, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// mouseHandler.ts `mouseColumn`: a pointer right of a width-4 tab's midpoint lands after the tab, snapping
+/// once to the tab boundary instead of rounding the layout x first.
+#[gpui::test]
+fn a_middle_click_right_of_a_tabs_midpoint_lands_after_the_tab(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("middle-column-tab", &["a.txt"], cx);
+    workbench.update(cx, |workbench, _| {
+        let edit = (Position::new(0, 0), Position::new(1, 11), "\tab".to_string(), false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let lines = cx.debug_bounds("editor-view-lines").expect("the text area shows");
+    let line_height = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.line_height);
+    let char_width = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.char_width);
+    let x = lines.origin.x + px(char_width * 2.2);
+    let y = lines.origin.y + px(line_height * 0.5);
+    cx.simulate_mouse_down(point(x, y), MouseButton::Middle, gpui::Modifiers::none());
+    let selections = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selections.clone());
+    assert_eq!(selections, [Selection::caret(Position::new(0, 1))]);
+    cx.simulate_mouse_up(point(x, y), MouseButton::Middle, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn a_selecting_drag_below_the_editor_scrolls_and_selects_to_the_bottom_line(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with("drag-scroll", &["a.txt"], cx);

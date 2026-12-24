@@ -11,6 +11,15 @@ use serde_json::{Map, Value, json};
 use crate::external_terminal;
 use crate::model::{ConfigurationModel, is_override_key};
 
+/// windowTitle.ts `defaultWindowTitle`: macOS shows the dirty state and the product itself.
+pub const DEFAULT_WINDOW_TITLE: &str = if cfg!(target_os = "macos") {
+    "${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}"
+} else {
+    "${dirty}${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}${separator}${appName}"
+};
+/// windowTitle.ts `defaultWindowTitleSeparator`.
+pub const DEFAULT_WINDOW_TITLE_SEPARATOR: &str = if cfg!(target_os = "macos") { " \u{2014} " } else { " - " };
+
 /// `ConfigurationScope`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
@@ -160,9 +169,15 @@ impl Registry {
         if !cfg!(target_os = "macos") {
             settings.extend(windows_and_linux_settings());
             apply_platform_font_defaults(&mut settings);
-            // desktop.contribution.ts: `isMacintosh ? 'off' : 'on'`, and the macOS dump holds the 'off'.
-            if let Some(schema) = settings.get_mut("window.openWithoutArgumentsInNewWindow") {
-                schema["default"] = json!("on");
+            // The macOS dump holds the macOS defaults; desktop.contribution.ts: `isMacintosh ? 'off' : 'on'`.
+            for (key, default) in [
+                ("window.openWithoutArgumentsInNewWindow", "on"),
+                ("window.title", DEFAULT_WINDOW_TITLE),
+                ("window.titleSeparator", DEFAULT_WINDOW_TITLE_SEPARATOR),
+            ] {
+                if let Some(schema) = settings.get_mut(key) {
+                    schema["default"] = json!(default);
+                }
             }
         }
         // externalTerminal.contribution.ts: the external terminal settings default to the platform's terminal.
@@ -663,10 +678,27 @@ fn windows_settings() -> Map<String, Value> {
     settings
 }
 
-/// electron-browser/desktop.contribution.ts: `window.controlsStyle` is `included: !isMacintosh`, so the macOS dump in
-/// core-settings.json has none.
+/// electron-browser/desktop.contribution.ts: `window.controlsStyle` is `included: !isMacintosh`, and
+/// workbench.contribution.ts `window.menuBarVisibility` `included: isWindows || isLinux || isWeb`, so the macOS dump in
+/// core-settings.json has neither.
 fn windows_and_linux_settings() -> Map<String, Value> {
     let Value::Object(settings) = json!({
+        "window.menuBarVisibility": {
+            "type": "string",
+            "enum": ["classic", "visible", "toggle", "hidden", "compact"],
+            "markdownEnumDescriptions": [
+                "Menu is displayed at the top of the window and only hidden in full screen mode.",
+                "Menu is always visible at the top of the window even in full screen mode.",
+                "Menu is hidden but can be displayed at the top of the window via the Alt key.",
+                "Menu is always hidden.",
+                "Menu is displayed as a compact button in the side bar. This value is ignored when `#window.titleBarStyle#` is `native` and `#window.menuStyle#` is either `native` or `inherit`.",
+            ],
+            "default": "classic",
+            "scope": 1,
+            "markdownDescription": "Control the visibility of the menu bar. A setting of 'toggle' means that the menu bar is hidden and a single press of the Alt key will show it. A setting of 'compact' will move the menu into the side bar.",
+            "section": { "id": "window", "title": "Window", "order": 8 },
+            "restricted": false,
+        },
         "window.controlsStyle": {
             "type": "string",
             "enum": ["native", "custom", "hidden"],
@@ -770,6 +802,19 @@ mod tests {
         assert_eq!(windows_settings()["security.allowedUNCHosts"]["default"], json!([]));
     }
 
+    /// workbench.contribution.ts registers `window.menuBarVisibility` on Windows and Linux only.
+    #[test]
+    fn the_menu_bar_visibility_setting_is_registered_off_macos() {
+        let registry = Registry::with_extensions(&[]);
+        let property = registry.properties.get("window.menuBarVisibility");
+        assert_eq!(property.is_some(), cfg!(not(target_os = "macos")));
+        if let Some(property) = property {
+            assert_eq!(property.scope, Scope::Application);
+            assert_eq!(property.schema["enum"], json!(["classic", "visible", "toggle", "hidden", "compact"]));
+            assert_eq!(property.schema["default"], json!("classic"));
+        }
+    }
+
     /// desktop.contribution.ts: `window.openWithoutArgumentsInNewWindow` defaults to `isMacintosh ? 'off' : 'on'`; on
     /// Linux a second launch without arguments (the dock's New Window) must open a window, not focus the last one.
     #[test]
@@ -777,6 +822,14 @@ mod tests {
         let registry = Registry::with_extensions(&[]);
         let expected = if cfg!(target_os = "macos") { "off" } else { "on" };
         assert_eq!(registry.properties["window.openWithoutArgumentsInNewWindow"].default, json!(expected));
+    }
+
+    /// workbench.contribution.ts registers windowTitle.ts's defaults, which differ on macOS.
+    #[test]
+    fn the_window_title_settings_default_to_the_platforms_title() {
+        let registry = Registry::with_extensions(&[]);
+        assert_eq!(registry.properties["window.title"].default, json!(DEFAULT_WINDOW_TITLE));
+        assert_eq!(registry.properties["window.titleSeparator"].default, json!(DEFAULT_WINDOW_TITLE_SEPARATOR));
     }
 
     #[test]

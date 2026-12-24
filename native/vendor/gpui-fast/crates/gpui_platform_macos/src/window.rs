@@ -830,6 +830,21 @@ impl MacWindowState {
         }
     }
 
+    /// Shows the title in the full-screen titlebar, as Electron does.
+    fn set_fullscreen_title_visible(&self, visible: bool) {
+        if !self.transparent_titlebar {
+            return;
+        }
+        let visibility = if visible {
+            NSWindowTitleVisibility::Visible
+        } else {
+            NSWindowTitleVisibility::Hidden
+        };
+        unsafe {
+            let _: () = msg_send![self.native_window, setTitleVisibility: visibility];
+        }
+    }
+
     fn capture_traffic_light_frames(&self) -> Option<TrafficLightFrames> {
         let buttons = self.traffic_light_buttons()?;
         let titlebar_container = Self::titlebar_container(&buttons.close)?;
@@ -3466,12 +3481,14 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
     lock.apply_fullscreen_titlebar_opacity();
+    lock.set_fullscreen_title_visible(true);
 }
 
 extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.restore_windowed_titlebar_transparency();
+    lock.set_fullscreen_title_visible(false);
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
 }
@@ -3481,6 +3498,7 @@ extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyO
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = true;
     lock.restore_windowed_titlebar_transparency();
+    lock.set_fullscreen_title_visible(false);
     lock.move_traffic_light();
 }
 
@@ -3490,6 +3508,7 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
     lock.is_exiting_fullscreen = false;
     if lock.is_fullscreen() {
         lock.apply_fullscreen_titlebar_opacity();
+        lock.set_fullscreen_title_visible(true);
     }
     lock.restore_traffic_light();
 }

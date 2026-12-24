@@ -8,12 +8,12 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use diff::{DiffOptions, LineRange, LineRangeMapping};
+use diff::{LineRange, LineRangeMapping};
 use serde_json::{Value, json};
 
-use crate::diff_editor::unchanged_regions::{OutlineSymbol, UnchangedDrag, UnchangedRegion};
-use crate::diff_editor::{ComputedDiff, Side, ZoneSide, additional_heights, range_alignment, translate_position};
-use crate::editor::{OpenEditor, Position, Selection, split_query, uri_string, uri_value};
+use crate::diff_editor::unchanged_regions::{self, OutlineSymbol, UnchangedDrag, UnchangedKey, UnchangedRegion};
+use crate::diff_editor::{ComputedDiff, PendingDiff, Side, ZoneSide, additional_heights, range_alignment, translate_position};
+use crate::editor::{OpenEditor, Position, Selection, TextModel, split_query, uri_string, uri_value};
 
 /// The scheme of a multi diff editor's tab entry; its `MultiDiffInput` names the models it shows.
 pub const MULTI_DIFF_EDITOR_SCHEME: &str = "multi-diff-editor";
@@ -67,6 +67,7 @@ pub struct MultiDiffInput {
     pub context_keys: Vec<(String, Value)>,
     /// The active file and the 1-based modified line its editor's cursor is on (`activeDiffItem`).
     pub cursor: Option<(usize, usize)>,
+    pub opening: Option<Opening>,
     /// The file whose header the pointer is over (`header-hovered`).
     pub hovered_header: Option<usize>,
     /// The active file's code editor with the focus is its original one (`_activeControl`), else its modified one.
@@ -81,6 +82,19 @@ pub struct MultiDiffInput {
     pub split_ratio: Option<f32>,
     /// `multiDiffEditor.syncSplitView` as last read, `None` before the first read.
     split_synced: Option<bool>,
+}
+
+/// What an opened editor reveals once the diff of that file is there: a file by its modified side and a range in it, or
+/// without one the first change. The editor shows when every file has a diff, or after `_timeout`
+/// (multiDiffEditorInput.ts `raceTimeout(vm.waitForDiffOr1s(), 1000)`).
+pub struct Opening {
+    pub reveal: Option<(Side, Option<diff::Range>)>,
+    /// The active file and line at the opening, and the scroll position: once one of them moved, nothing is revealed.
+    pub cursor: Option<(usize, usize)>,
+    pub scroll_top: f32,
+    /// The editor is not drawn yet.
+    pub waiting: bool,
+    pub _timeout: gpui::Task<()>,
 }
 
 /// A row of the file list: a file by its index, or a tree folder by its path relative to the tree's root.
@@ -100,8 +114,9 @@ pub struct FileDiff {
     pub go_to_file_title: Option<String>,
     pub collapsed: bool,
     pub diff: Option<ComputedDiff>,
+    pub pending_diff: Option<PendingDiff>,
     pub unchanged: Vec<UnchangedRegion>,
-    unchanged_key: Option<((u32, u32), usize, usize)>,
+    unchanged_key: Option<UnchangedKey>,
     /// A side's model did not load (`isBinary`): the file shows the binary file placeholder.
     pub unloadable: bool,
     /// commentThreadFloatingWidgetRoom.ts: the space (original, modified) after each side's last line that makes the
@@ -149,7 +164,7 @@ impl Row {
 
 impl MultiDiffInput {
     pub fn new(source: Option<Side>, label: Option<String>, files: Vec<FileDiff>) -> Self {
-        MultiDiffInput { source, label, files, scroll_top: 0., view_height: Rc::default(), view_bounds: Rc::default(), body_width: Rc::default(), context_keys: Vec::new(), cursor: None, hovered_header: None, original_focused: false, file_list_focus: None, collapsed_folders: HashSet::new(), unchanged_drag: None, split_ratio: None, split_synced: None }
+        MultiDiffInput { source, label, files, scroll_top: 0., view_height: Rc::default(), view_bounds: Rc::default(), body_width: Rc::default(), context_keys: Vec::new(), cursor: None, opening: None, hovered_header: None, original_focused: false, file_list_focus: None, collapsed_folders: HashSet::new(), unchanged_drag: None, split_ratio: None, split_synced: None }
     }
 
     /// The split ratio `file`'s diff editor uses, `None` for the default: the shared one while synced.
@@ -384,7 +399,7 @@ fn translate_edge(position: diff::Position, mappings: &[LineRangeMapping], start
 
 impl FileDiff {
     pub fn new(original: Option<Side>, modified: Option<Side>, go_to_file: Option<Value>) -> Self {
-        FileDiff { original, modified, go_to_file, go_to_file_title: None, collapsed: false, diff: None, unchanged: Vec::new(), unchanged_key: None, unloadable: false, room: (0., 0.), original_editor: None, modified_editor: None, placed_zones: (Vec::new(), Vec::new()), synced_scroll: 0., find_space: (0., 0.), symbols: Vec::new(), symbols_version: None, split_ratio: None }
+        FileDiff { original, modified, go_to_file, go_to_file_title: None, collapsed: false, diff: None, pending_diff: None, unchanged: Vec::new(), unchanged_key: None, unloadable: false, room: (0., 0.), original_editor: None, modified_editor: None, placed_zones: (Vec::new(), Vec::new()), synced_scroll: 0., find_space: (0., 0.), symbols: Vec::new(), symbols_version: None, split_ratio: None }
     }
 
     pub fn editor(&self, side: ZoneSide) -> Option<&OpenEditor> {
@@ -507,30 +522,12 @@ impl FileDiff {
         }
     }
 
-    /// Recomputes the diff when either side's version or an option changed, then the unchanged regions
-    /// (`min_hidden` and `min_context` lines) of a new diff. Each side is its lines and version.
-    pub fn update(&mut self, original: (&[String], u32), modified: (&[String], u32), options: DiffOptions, min_hidden: usize, min_context: usize) {
-        let versions = (original.1, modified.1);
-        if !self.diff.as_ref().is_some_and(|diff| diff.versions == versions && diff.options == options) {
-            let diff = diff::compute_diff(original.0, modified.0, options);
-            self.diff = Some(ComputedDiff { versions, options, diff });
-            self.unchanged_key = None;
-        }
-        let unchanged_key = (versions, min_hidden, min_context);
-        if self.unchanged_key == Some(unchanged_key) {
-            return;
-        }
-        let changes = &self.diff.as_ref().expect("computed above").diff.changes;
-        let (original_count, modified_count) = (original.0.len(), modified.0.len());
-        self.unchanged = UnchangedRegion::from_diffs(changes, original_count, modified_count, min_hidden, min_context);
-        // hideUnchangedRegionsFeature.ts: one region covering the whole modified model (no change) shows nothing.
-        if let [only] = self.unchanged[..]
-            && only.modified_line == 1
-            && only.line_count == modified_count
-        {
-            self.unchanged.clear();
-        }
-        self.unchanged_key = Some(unchanged_key);
+    /// Moves the diff with the edits of the models (`None` for a missing side) since, and gives a new one its unchanged
+    /// regions of `counts` (minimum and context lines).
+    pub fn update(&mut self, original: Option<&TextModel>, modified: Option<&TextModel>, counts: (usize, usize)) {
+        let Some(diff) = &mut self.diff else { return };
+        diff.follow(original, modified);
+        unchanged_regions::update(&mut self.unchanged, &mut self.unchanged_key, diff, original, modified, counts);
     }
 
     /// The rows of the diff: side by side each changed stretch of `range_alignment` with the shorter side filled,
@@ -575,7 +572,7 @@ impl FileDiff {
         let mut rows = Vec::new();
         let (mut original, mut modified) = (1, 1);
         for stretch in range_alignment(&computed.diff, original_lines, side_by_side, &[], &[], 1.) {
-            self.push_unchanged(&mut rows, original, modified, stretch.modified.start - modified, compact);
+            self.push_unchanged(&mut rows, LineRange::new(original, stretch.original.start), LineRange::new(modified, stretch.modified.start), compact);
             let (original_len, modified_len) = (stretch.original.len(), stretch.modified.len());
             let line = |range: LineRange, offset: usize| (offset < range.len()).then_some(range.start - 1 + offset);
             if side_by_side {
@@ -588,38 +585,43 @@ impl FileDiff {
             }
             (original, modified) = (stretch.original.end, stretch.modified.end);
         }
-        self.push_unchanged(&mut rows, original, modified, (modified_count + 1).saturating_sub(modified), compact);
+        self.push_unchanged(&mut rows, LineRange::new(original, original.max(original_lines.len() + 1)), LineRange::new(modified, modified.max(modified_count + 1)), compact);
         rows
     }
 
-    /// `count` unchanged lines from 1-based `original` and `modified`, a hidden region's lines as its placeholder.
+    /// The unchanged lines `original` and `modified`, a hidden region's lines as its placeholder, then the lines an edit
+    /// left one side more until the next diff.
     /// hideUnchangedRegionsFeature.ts: with `compact` (`compactControl`) a fully revealed region keeps its placeholder,
     /// after its top lines, to collapse it again.
-    fn push_unchanged(&self, rows: &mut Vec<Row>, original: usize, modified: usize, count: usize, compact: bool) {
-        let placeholder_at = |line: usize| self.unchanged.iter().enumerate().find(|(_, region)| region.hidden_modified().start == line && (compact || !region.is_fully_revealed()));
-        let mut offset = 0;
-        while offset < count {
-            let line = modified + offset;
-            if let Some((region, hidden)) = placeholder_at(line) {
-                let lines = hidden.hidden_modified().len();
-                rows.push(Row::Hidden { region, lines });
-                if lines > 0 {
-                    offset += lines;
-                    continue;
-                }
+    fn push_unchanged(&self, rows: &mut Vec<Row>, original_lines: LineRange, modified_lines: LineRange, compact: bool) {
+        let (mut original, mut modified) = (original_lines.start, modified_lines.start);
+        for (index, region) in self.unchanged.iter().enumerate() {
+            let (hidden_original, hidden_modified) = (region.hidden_original(), region.hidden_modified());
+            // A region an edit left reaching into a change shows its lines until the next diff.
+            let inside = original <= hidden_original.start && hidden_original.end <= original_lines.end && modified <= hidden_modified.start && hidden_modified.end <= modified_lines.end;
+            if !inside || (region.is_fully_revealed() && !compact) {
+                continue;
             }
-            rows.push(Row::Line { original: Some(original - 1 + offset), modified: Some(line - 1) });
-            offset += 1;
+            push_lines(rows, original..hidden_original.start, modified..hidden_modified.start);
+            rows.push(Row::Hidden { region: index, lines: hidden_modified.len() });
+            (original, modified) = (hidden_original.end, hidden_modified.end);
         }
-        if let Some((region, _)) = placeholder_at(modified + count).filter(|(_, region)| region.is_fully_revealed()) {
-            rows.push(Row::Hidden { region, lines: 0 });
-        }
+        push_lines(rows, original..original_lines.end, modified..modified_lines.end);
+    }
+}
+
+/// The 1-based lines of both sides next to each other, then the rest of the longer side.
+fn push_lines(rows: &mut Vec<Row>, mut original: std::ops::Range<usize>, mut modified: std::ops::Range<usize>) {
+    while !original.is_empty() || !modified.is_empty() {
+        rows.push(Row::Line { original: original.next().map(|line| line - 1), modified: modified.next().map(|line| line - 1) });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use diff::DiffOptions;
 
     use super::*;
 
@@ -633,8 +635,16 @@ mod tests {
 
     fn computed(original: &[String], modified: &[String]) -> FileDiff {
         let mut file = FileDiff::new(side("/a.txt"), side("/a.txt"), None);
-        file.update((original, 1), (modified, 1), DiffOptions::default(), 3, 3);
+        diff_file(&mut file, Some(original), modified, DiffOptions::default());
         file
+    }
+
+    fn diff_file(file: &mut FileDiff, original: Option<&[String]>, modified: &[String], options: DiffOptions) {
+        let model = |lines: &[String]| crate::editor::test_editor(&lines.join("\n"), "\n");
+        let (original, modified) = (original.map(model), model(modified));
+        let versions = (u32::from(original.is_some()), 1);
+        file.diff = Some(ComputedDiff::of(&original.as_ref().map_or(String::new(), |model| model.document().lines.join("\n")), &modified.document().lines.join("\n"), versions, options));
+        file.update(original.as_ref().map(|model| model.text_model()).as_deref(), Some(&modified.text_model()), (3, 3));
     }
 
     fn line(original: Option<usize>, modified: Option<usize>) -> Row {
@@ -647,6 +657,57 @@ mod tests {
         let file = computed(&original, &modified);
         assert_eq!(file.rows(&original, modified.len(), true, false, &[], &[]), vec![line(Some(0), Some(0)), line(Some(1), Some(1)), line(None, Some(2)), line(Some(2), Some(3))]);
         assert_eq!(file.rows(&original, modified.len(), false, false, &[], &[]), vec![line(Some(0), Some(0)), line(Some(1), None), line(None, Some(1)), line(None, Some(2)), line(Some(2), Some(3))]);
+    }
+
+    #[test]
+    fn a_line_typed_between_the_changes_has_a_row_before_the_next_diff() {
+        let (original, modified) = (crate::editor::test_editor("a\nb\nc\nd", "\n"), crate::editor::test_editor("a\nB\nc\nd", "\n"));
+        let mut file = FileDiff::new(side("/a.txt"), side("/a.txt"), None);
+        file.diff = Some(ComputedDiff::of("a\nb\nc\nd", "a\nB\nc\nd", (1, 1), DiffOptions::default()));
+        let mut rows_after = |line: usize, text: &str| {
+            let mut modified = OpenEditor::of_model(modified.model.clone(), false, 9);
+            modified.set_selections(vec![Selection::caret(Position::new(line, 0))]);
+            modified.type_text(text);
+            file.update(Some(&original.text_model()), Some(&modified.text_model()), (3, 3));
+            file.rows(&original.document().lines, modified.document().lines.len(), true, false, &[], &[])
+        };
+        assert_eq!(rows_after(3, "x\n"), [line(Some(0), Some(0)), line(Some(1), Some(1)), line(Some(2), Some(2)), line(Some(3), Some(3)), line(None, Some(4))]);
+        assert_eq!(rows_after(0, "0\n"), [line(Some(0), Some(0)), line(None, Some(1)), line(Some(1), Some(2)), line(Some(2), Some(3)), line(Some(3), Some(4)), line(None, Some(5))]);
+    }
+
+    #[test]
+    fn each_line_has_one_place_after_an_edit_at_a_hidden_region() {
+        let text: Vec<String> = (1..=20).map(|line| format!("line {line}")).collect();
+        let changed = text.join("\n").replace("line 10", "changed");
+        // An edit from `start` to `end`, and the lines hidden after it.
+        let hidden_after = |start: (usize, usize), end: (usize, usize), typed: &str| {
+            let (original, mut modified) = (crate::editor::test_editor(&text.join("\n"), "\n"), crate::editor::test_editor(&changed, "\n"));
+            let mut file = FileDiff::new(side("/a.txt"), side("/a.txt"), None);
+            file.diff = Some(ComputedDiff::of(&text.join("\n"), &changed, (1, 1), DiffOptions::default()));
+            file.update(Some(&original.text_model()), Some(&modified.text_model()), (3, 3));
+            modified.set_selections(vec![Selection { anchor: Position::new(start.0, start.1), head: Position::new(end.0, end.1) }]);
+            modified.type_text(typed);
+            file.update(Some(&original.text_model()), Some(&modified.text_model()), (3, 3));
+            let count = modified.document().lines.len();
+            let rows = file.rows(&original.document().lines, count, true, false, &[], &[]);
+            let mut hidden = Vec::new();
+            for (side, count) in [(ZoneSide::Original, 20), (ZoneSide::Modified, count)] {
+                let regions = file.side_layout(&rows, side, &[], 18., 24.).1;
+                let shown = rows.iter().filter_map(|row| match *row {
+                    Row::Line { original, modified } => if side == ZoneSide::Original { original } else { modified },
+                    _ => None,
+                });
+                let mut lines: Vec<usize> = shown.chain(regions.iter().cloned().flatten()).collect();
+                lines.sort_unstable();
+                assert_eq!(lines, (0..count).collect::<Vec<_>>(), "{typed:?} {rows:?}");
+                hidden.push(regions);
+            }
+            hidden
+        };
+        // Five lines above the first region, which moves down.
+        assert_eq!(hidden_after((0, 0), (0, 0), "1\n2\n3\n4\n5\n")[1].len(), 2);
+        // The nine lines above the change become one: the change is where the first region hid lines.
+        assert_eq!(hidden_after((0, 0), (9, 0), "x\n"), [vec![13..20], vec![5..12]]);
     }
 
     #[test]
@@ -697,7 +758,7 @@ mod tests {
     fn an_added_file_diffs_against_an_empty_model() {
         let modified = lines("one\ntwo");
         let mut file = FileDiff::new(None, side("/new.txt"), None);
-        file.update((&EMPTY_MODEL, 0), (&modified, 1), DiffOptions::default(), 3, 3);
+        diff_file(&mut file, None, &modified, DiffOptions::default());
         assert_eq!(file.status(), Some("A"));
         assert_eq!(file.rows(&EMPTY_MODEL, modified.len(), true, false, &[], &[]), vec![line(Some(0), Some(0)), line(None, Some(1))]);
     }
@@ -707,10 +768,10 @@ mod tests {
         let modified = lines("added\n");
         let mut file = FileDiff::new(None, side("/new.txt"), None);
         let rows = |file: &FileDiff| file.rows(&EMPTY_MODEL, modified.len(), true, false, &[], &[]);
-        file.update((&EMPTY_MODEL, 0), (&modified, 1), DiffOptions::default(), 3, 3);
+        diff_file(&mut file, None, &modified, DiffOptions::default());
         assert_eq!(rows(&file), [line(None, Some(0)), line(Some(0), Some(1))]);
         let builtin = DiffOptions { algorithm: diff::DiffAlgorithm::Advanced, ..Default::default() };
-        file.update((&EMPTY_MODEL, 0), (&modified, 1), builtin, 3, 3);
+        diff_file(&mut file, None, &modified, builtin);
         assert_eq!(rows(&file), [line(Some(0), Some(0)), line(None, Some(1))]);
     }
 

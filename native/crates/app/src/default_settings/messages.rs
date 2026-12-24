@@ -1081,6 +1081,7 @@ const SETTINGS: &[Row] = &[
     ("window.density.layout", "vs/workbench/browser/workbench.contribution#windowDensityLayout", "", &["vs/workbench/browser/workbench.contribution#windowDensityLayout.default", "vs/workbench/browser/workbench.contribution#windowDensityLayout.compact"]),
     ("window.dialogStyle", "vs/workbench/electron-browser/desktop.contribution#dialogStyle", "", &[]),
     ("window.doubleClickIconToClose", "vs/workbench/electron-browser/desktop.contribution#window.doubleClickIconToClose", "", &[]),
+    ("window.menuBarVisibility", "vs/workbench/browser/workbench.contribution#menuBarVisibility", "", &["vs/workbench/browser/workbench.contribution#window.menuBarVisibility.classic", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.visible", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.toggle", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.hidden", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.compact"]),
     ("window.menuStyle", "vs/workbench/electron-browser/desktop.contribution#window.menuStyle.mac", "", &[]),
     ("window.nativeFullScreen", "vs/workbench/electron-browser/desktop.contribution#window.nativeFullScreen", "", &[]),
     ("window.nativeTabs", "vs/workbench/electron-browser/desktop.contribution#window.nativeTabs", "", &[]),

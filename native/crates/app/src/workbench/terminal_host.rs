@@ -182,6 +182,7 @@ impl Workbench {
                 if let Some(pid) = pid {
                     self.host.send("ExtHostTerminalService", "$acceptTerminalProcessId", vec![json!(id), json!(pid)]);
                 }
+                self.task_process_ready(id);
             }
             ("MainThreadTerminalService", "$sendProcessProperty") => {
                 let (id, property) = (arg(0).as_u64().unwrap_or_default() as u32, arg(1));

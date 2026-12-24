@@ -334,7 +334,7 @@ fn spans_render_as_on_macos() {
 fn command_links_render_as_text() {
     let blocks = parse("our [keyboard reference guide](command:workbench.action.keybindingsReference) and [docs](https://code.visualstudio.com/docs)");
     let Block::Paragraph(inline) = &blocks[0] else { panic!("a paragraph") };
-    let links: Vec<_> = inline.spans.iter().filter_map(|span| span.link.clone()).collect();
+    let links: Vec<_> = inline.spans.iter().filter_map(|span| span.link.as_deref()).collect();
     assert_eq!(links, ["https://code.visualstudio.com/docs"]);
 }
 

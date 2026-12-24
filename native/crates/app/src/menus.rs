@@ -172,6 +172,8 @@ pub enum MenuId {
     DebugCallStackToolbar,
     /// `MenuId.DebugCallStackContext`: a Call Stack row's context menu.
     DebugCallStackContext,
+    /// `MenuId.ProblemsPanelContext`: a Problems row's context menu.
+    ProblemsPanelContext,
     /// `MenuId.DebugVariablesContext`: a Variables row's context menu.
     DebugVariablesContext,
     /// `MenuId.DebugWatchContext`: a Watch row's context menu.
@@ -608,6 +610,10 @@ const WORKBENCH_MENUS: &[Row] = &[
     (MenuId::DebugCallStackContext, None, "workbench.action.debug.restartFrame", "Restart Frame", "navigation", 10., Some("callStackItemType == 'stackFrame' && restartFrameSupported"), Some("stackFrameSupportsRestart")),
     (MenuId::DebugCallStackContext, None, "debug.copyStackTrace", "Copy Call Stack", "3_modification", 20., Some("callStackItemType == 'stackFrame'"), None),
     (MenuId::DebugCallStackContext, None, "debug.action.openDisassemblyView", "Open Disassembly View", "z_commands", 50., Some("inDebugMode && debugState == 'stopped' && callStackItemType == 'stackFrame' && disassembleRequestSupported"), Some("focusedStackFrameHasInstructionReference")),
+    // markers.contribution.ts: Copy over the tree, Copy Message over a marker, and Copy Message over a related information.
+    (MenuId::ProblemsPanelContext, None, "problems.action.copy", "Copy", "navigation", 0., Some("focusedView == 'workbench.panel.markers.view' && problemsVisibility && !relatedInformationFocus"), None),
+    (MenuId::ProblemsPanelContext, None, "problems.action.copyMessage", "Copy Message", "navigation", 0., Some("problemFocus"), None),
+    (MenuId::ProblemsPanelContext, None, "problems.action.copyRelatedInformationMessage", "Copy Message", "navigation", 0., Some("relatedInformationFocus"), None),
     // debugToolBar.ts `registerDebugToolBarItem`; Stop and Disconnect get their alts in `workbench_menus`.
     (MenuId::DebugToolBar, None, "workbench.action.debug.continue", "Continue", "navigation", 10., Some("debugState == 'stopped'"), None),
     (MenuId::DebugToolBar, None, "workbench.action.debug.pause", "Pause", "navigation", 10., Some("debugState != 'stopped'"), Some("debugState == 'running' && !focusedSessionIsNoDebug")),
@@ -979,6 +985,11 @@ const APPEARANCE_TOGGLES: [ToggleRow; 35] = [
     ),
 ];
 
+/// layoutActions.ts `ToggleMenubarAction`.
+pub const TOGGLE_MENU_BAR: &str = "workbench.action.toggleMenuBar";
+/// contextkeys.ts `CustomMenuBarVisibleContext`.
+const CUSTOM_MENU_BAR_VISIBLE: &str = "!isMacNative && config.window.menuBarVisibility != 'hidden' && config.window.menuBarVisibility != 'toggle' && config.window.menuBarVisibility != 'compact'";
+
 /// themes.contribution.ts: `ThemesSubMenu` items.
 const THEMES_SUBMENU: [(&str, &str, f64); 3] = [("workbench.action.selectTheme", "Color Theme", 1.), ("workbench.action.selectIconTheme", "File Icon Theme", 2.), ("workbench.action.selectProductIconTheme", "Product Icon Theme", 3.)];
 
@@ -1194,6 +1205,16 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
         let entry = Entry::Command { id: id.into(), precondition: None, toggled: Toggled::when(Expr::deserialize(toggled)), alt: None };
         items.push(MenuItem { menu, entry, title: title.into(), group: group.into(), order, when: Expr::deserialize(when) });
     }
+    // layoutActions.ts registers `ToggleMenubarAction` on Windows and Linux only, so the macOS dump has none of it: the
+    // Appearance item, and the title bar context menus' item with a title of its own.
+    if cfg!(not(target_os = "macos")) {
+        let entry = || Entry::Command { id: TOGGLE_MENU_BAR.into(), precondition: Expr::deserialize("!isSessionsWindow"), toggled: Toggled::when(Expr::deserialize(CUSTOM_MENU_BAR_VISIBLE)), alt: None };
+        items.push(MenuItem { menu: MenuId::MenubarAppearanceMenu, entry: entry(), title: "Menu &&Bar".into(), group: "2_workbench_layout".into(), order: 0., when: Expr::deserialize("!isSessionsWindow") });
+        for menu in [MenuId::TitleBarContext, MenuId::TitleBarTitleContext] {
+            let when = Expr::deserialize("!isAuxiliaryWindowFocusedContext && config.window.titleBarStyle != 'native' && !isFullscreen");
+            items.push(MenuItem { menu, entry: entry(), title: "Menu Bar".into(), group: "2_config".into(), order: 0., when });
+        }
+    }
     for (id, title, order) in THEMES_SUBMENU {
         let entry = Entry::Command { id: id.to_string(), precondition: None, toggled: None, alt: None };
         items.push(MenuItem { menu: MenuId::ThemesSubMenu, entry, title: title.to_string(), group: String::new(), order, when: None });
@@ -1247,6 +1268,8 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
             // Short titles and stable-only entries absent from the OSS reference's menu dump, and the menus it has
             // no scope for.
             let value = match (item.menu, title.as_str()) {
+                (MenuId::MenubarAppearanceMenu, "Menu &&Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBar"), title),
+                (MenuId::TitleBarContext | MenuId::TitleBarTitleContext, "Menu Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBarNoMnemonic"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Primary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#primary sidebar mnemonic"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Secondary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#miCloseSecondarySideBar"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Panel") => crate::nls::localize_key(Some("vs/workbench/browser/parts/panel/panelActions#miTogglePanelMnemonic"), title),
@@ -1274,6 +1297,8 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
                 (MenuId::CommentGlyphContext, "Toggle Editor Commenting") => crate::nls::localize_key(Some("vs/workbench/contrib/comments/browser/commentsEditorContribution#comments.toggleCommenting"), title),
                 (MenuId::TerminalTabEmptyAreaContext, "New Terminal") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/common/terminalStrings#terminal.new"), title),
                 (MenuId::TerminalTabEmptyAreaContext, "New Terminal With Profile...") => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/browser/terminalMenus#workbench.action.terminal.newWithProfile.short"), title),
+                (MenuId::ProblemsPanelContext, "Copy") => crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMarker"), title),
+                (MenuId::ProblemsPanelContext, "Copy Message") => crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#copyMessage"), title),
                 _ => crate::nls::localize_in(&scope, title),
             };
             if value != title.as_str() {

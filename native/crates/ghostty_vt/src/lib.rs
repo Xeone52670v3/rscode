@@ -325,17 +325,19 @@ pub enum Scroll {
     Bottom,
 }
 
-/// What xterm.js reads from its options: `scrollback`, `wordSeparators`, `cursorStyle` and `cursorBlink`.
+/// What xterm.js reads from its options: `scrollback`, `wordSeparators`, `cursorStyle`, `cursorBlink` and
+/// `vtExtensions.kittyKeyboard`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub scrolling_history: usize,
     pub semantic_escape_chars: String,
     pub default_cursor_style: CursorStyle,
+    pub kitty_keyboard: bool,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { scrolling_history: 10_000, semantic_escape_chars: ",│`|:\"' ()[]{}<>\t".into(), default_cursor_style: CursorStyle::default() }
+        Config { scrolling_history: 10_000, semantic_escape_chars: ",│`|:\"' ()[]{}<>\t".into(), default_cursor_style: CursorStyle::default(), kitty_keyboard: true }
     }
 }
 
@@ -413,10 +415,15 @@ struct Handler {
     render: RefCell<Render>,
     render_hold: bool,
     held_frame: Option<HeldFrame>,
+    kitty_keyboard: bool,
 }
 
 impl effect::OnPtyWrite for Handler {
     fn on_pty_write<'t>(&mut self, _: &'t Terminal<'_>, data: &'t [u8]) {
+        // InputHandler.ts `kittyKeyboardQuery`: no reply with the protocol off, so a program does not count on it.
+        if !self.kitty_keyboard && data.starts_with(b"\x1b[?") && data.ends_with(b"u") {
+            return;
+        }
         self.effects.pty_write.extend_from_slice(data);
     }
 }
@@ -495,7 +502,7 @@ impl Term {
         let mut raw = Terminal::new(cols.max(1), rows.max(1)).unwrap();
         let size = SizeReportSize { rows, columns: cols, cell_width: 0, cell_height: 0 };
         let render = Render { state: RenderState::new().unwrap(), rows: RowIterator::new().unwrap(), cells: CellIterator::new().unwrap() };
-        raw.register_effects(Handler { effects: Effects::default(), size, render: RefCell::new(render), render_hold: false, held_frame: None })
+        raw.register_effects(Handler { effects: Effects::default(), size, render: RefCell::new(render), render_hold: false, held_frame: None, kitty_keyboard: true })
             .and_then(|effects| effects.with_on_pty_write())
             .and_then(|effects| effects.with_on_bell())
             .and_then(|effects| effects.with_on_title_changed())
@@ -571,6 +578,12 @@ impl Term {
         };
         self.raw.set_default_cursor_style(Some(style)).unwrap();
         self.raw.set_default_cursor_blink(Some(config.default_cursor_style.blinking)).unwrap();
+        self.handler().kitty_keyboard = config.kitty_keyboard;
+    }
+
+    /// The kitty keyboard protocol flags of the active screen (`CSI > flags u`), 0 while the option is off.
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        if self.config.kitty_keyboard { self.raw.kitty_keyboard_flags().unwrap().bits() } else { 0 }
     }
 
     pub fn semantic_escape_chars(&self) -> &str {

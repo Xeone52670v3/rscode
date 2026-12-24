@@ -78,6 +78,15 @@ fn use_modal_off_opens_keybindings_json_in_the_active_group(cx: &mut TestAppCont
         let paths: Vec<_> = workbench.editors.group_tabs(0).0.iter().map(|editor| editor.document().path.to_string_lossy().into_owned()).collect();
         assert_eq!(paths, [keybindings.to_string_lossy().as_ref(), "/settingseditor", "/keybindingseditor", "/profileseditor", "/workspacetrusteditor"]);
     });
+    run(&workbench, "workbench.action.openSettings2", cx);
+    let json = cx.debug_bounds("settings.switchToJSON").expect("Open Settings (JSON) appears with workbench.editor.useModal off");
+    cx.simulate_click(json.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.active().unwrap().document().path, dir.join("settings.json"));
+        assert_eq!(workbench.editors.id, 0);
+        assert!(!workbench.modal_group_open());
+    });
 }
 
 /// preferencesEditorInput.ts `SettingsEditor2Input` is not a working copy: Ctrl+S in the Settings editor saves
@@ -310,7 +319,10 @@ fn a_wheel_over_the_settings_modal_scrolls_the_settings_list(cx: &mut TestAppCon
 fn open_modal_editor_in_main_window_moves_its_editors_to_the_main_part(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = preferences_window(cx, "move-to-main");
     run(&workbench, "workbench.action.openSettings2", cx);
-    run(&workbench, "workbench.action.openSettingsJson", cx);
+    run(&workbench, "workbench.action.toggleModalEditorMaximized", cx);
+    let json = cx.debug_bounds("workbench.action.openSettingsJson").expect("Open Settings (JSON) appears in the maximized modal");
+    cx.simulate_click(json.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
     assert!(cx.debug_bounds("modal-editor").is_some());
     assert!(cx.debug_bounds("workbench.action.moveModalEditorToMain").is_some());
     run(&workbench, "workbench.action.moveModalEditorToMain", cx);
@@ -329,7 +341,13 @@ fn open_modal_editor_in_main_window_moves_its_editors_to_the_main_part(cx: &mut 
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-sash").is_some(), "the Settings editor draws in the main part");
     assert!(cx.debug_bounds("modal-editor").is_none());
-    workbench.read_with(cx, |workbench, _| assert!(workbench.settings_editor.open && !workbench.modal_group_open()));
+    let json = cx.debug_bounds("settings.switchToJSON").expect("Open Settings (JSON) appears in the main editor title");
+    cx.simulate_click(json.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.active().unwrap().document().path, dir.join("settings.json"));
+        assert!(!workbench.modal_group_open());
+    });
 }
 
 /// workspaceTrustEditorInput.ts is `RequiresModal` and has no `canMoveToEditorArea: false`: it joins the modal group,

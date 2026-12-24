@@ -38,6 +38,8 @@ pub struct RepositoriesView {
     /// `NO_ROW` after `list.clear` took the focus.
     pub(super) focused: Option<String>,
     anchor: Option<String>,
+    /// The artifact row under the pointer, so its inline actions render only on hover (or selection with focus).
+    hovered: Option<String>,
     scroll: ScrollHandle,
 }
 
@@ -56,6 +58,7 @@ impl RepositoriesView {
             selected: Vec::new(),
             focused: None,
             anchor: None,
+            hovered: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -69,6 +72,7 @@ impl RepositoriesView {
         self.selected.clear();
         self.focused = None;
         self.anchor = None;
+        self.hovered = None;
     }
 }
 
@@ -475,7 +479,7 @@ impl Workbench {
                 workbench.toggle_scm_tree_row(handle, None, repository_id(handle), cx);
                 cx.notify();
             })))
-            .children(self.scm_repository_parts(provider, repositories, MenuId::ScmSourceControlInline, std::rc::Rc::new(Self::scm_context_from(base_context, provider, None, None)), gpui::FontWeight::NORMAL, foreground, cx))
+            .children(self.scm_repository_parts(provider, repositories, MenuId::ScmSourceControlInline, std::rc::Rc::new(Self::scm_repository_context_from(base_context, provider)), gpui::FontWeight::NORMAL, foreground, cx))
             .on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
                 window.focus(&workbench.scm.repositories.focus.clone(), cx);
                 workbench.click_scm_tree_row(&repository_id(handle), event.modifiers());
@@ -534,7 +538,11 @@ impl Workbench {
             RepositoryRow::Repository { .. } => unreachable!(),
         };
         let row_id = SharedString::from(format!("scm-repositories-{id}"));
-        let actions = menu.map(|menu| self.inline_actions(menu, None, &context, args.clone(), foreground, cx).flex_none().invisible().when(selected && list_focused, |actions| actions.visible()).group_hover(row_id.clone(), |actions| actions.visible()));
+        let hovered = self.scm.repositories.hovered.as_deref() == Some(id.as_str());
+        // scm.css `.actions` is `display: none` until the row is hovered or selected with the list focused; hidden
+        // actions take no width so the timestamp column stays aligned.
+        let actions = menu.filter(|_| hovered || (selected && list_focused)).map(|menu| self.inline_actions(menu, None, &context, args.clone(), foreground, cx).flex_none());
+        let hover_id = id.clone();
         let timestamp = timestamp.map(|(timestamp, duplicate)| {
             let container = div().flex_none().ml(px(2.)).mr(px(4.));
             match duplicate {
@@ -564,6 +572,7 @@ impl Workbench {
         div()
             .id(row_id.clone())
             .group(row_id.clone())
+            .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| workbench.scm_artifact_row_hover(hover_id.clone(), hovered, cx)))
             .relative()
             .h(px(ROW_HEIGHT))
             .rounded(px(4.))
@@ -592,7 +601,8 @@ impl Workbench {
             .on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
                 window.focus(&workbench.scm.repositories.focus.clone(), cx);
                 workbench.click_scm_tree_row(&select_id, event.modifiers());
-                if let Some(command) = &command {
+                // workbench.list.openMode: doubleClick opens the artifact only on the second click.
+                if let Some(command) = command.as_ref().filter(|_| workbench.setting("workbench.list.openMode").as_str() != Some("doubleClick") || event.click_count() >= 2) {
                     drop(workbench.execute_command(command, args.clone(), window, cx));
                 }
                 cx.notify();
@@ -604,6 +614,15 @@ impl Workbench {
                     workbench.show_context_menu_actions(actions, &menu_context, Bounds::new(event.position, Default::default()), menu_args.clone(), window, cx);
                 }))
             })
+    }
+
+    /// `on_hover` of an artifact row: remembers the row under the pointer so its inline actions render.
+    fn scm_artifact_row_hover(&mut self, id: String, hovered: &bool, cx: &mut Context<Self>) {
+        if !Self::set_row_hover(&mut self.scm.repositories.hovered, id, *hovered) {
+            return;
+        }
+        let part = self.scm_view_part(SCM_REPOSITORIES_VIEW, PaneContainer::Scm);
+        self.notify_parts(&[super::part_view::CachedPart::Grid(part)], cx);
     }
 
     pub(super) fn scm_tree_row_selected(&self, id: &str) -> bool {

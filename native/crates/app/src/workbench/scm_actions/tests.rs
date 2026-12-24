@@ -473,6 +473,88 @@ fn the_changes_tree_draws_indent_guides(cx: &mut TestAppContext) {
     assert_eq!(f32::from(group.origin.x - pane.origin.x), 4.);
 }
 
+/// scmViewPane.ts `shouldAlignSCMTreeIconsAndTwisties` and views.css `align-icons-and-twisties`: in tree mode a
+/// theme with folder icons keeps the twistie space on a file row, so a file's icon lines up with a folder's icon at
+/// the same depth. scm.css `/` modernUI padding.css: a folder's bubble dot (11px) and a file's status letters (a
+/// 16px box) end at the same edge, and iconlabel.css `.label-separator` halves the `/` between compressed folder names.
+#[gpui::test]
+fn the_changes_tree_aligns_a_files_icon_with_a_folders_icon(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-tree-icon-indent", cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let modern = exthost::scan::scan_extension(&app_root.join("extensions/theme-modern-icons"), true).unwrap();
+    let file_icons = crate::file_icons::FileIconTheme::load(&[modern], "vscode-modern-icons").unwrap();
+    request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
+    let raw = |handle: u64, path: &str| json!([handle, { "scheme": "file", "path": path }, [null, null], "Modified", false, false, "", null, null, null]);
+    let groups = json!([[2, "workingTree", "Changes", {}, false]]);
+    request(&workbench, cx, "$registerGroups", vec![json!(0), groups, json!([[2, [[0, 0, [raw(1, "/w/repo/lib/sub/a.ts"), raw(2, "/w/repo/b.ts")]]]]])]);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.file_icons = Some(file_icons);
+        let mut decorations = workbench.decorations.borrow_mut();
+        decorations.register(9);
+        let modified = crate::decorations::DecorationData { weight: 0, bubble: true, tooltip: Some("Modified".into()), letter: Some("M".into()), color: None };
+        decorations.set(9, &crate::uri::fs_path("file", "", "/w/repo/lib/sub/a.ts"), Some(modified.clone()));
+        decorations.set(9, &crate::uri::fs_path("file", "", "/w/repo/b.ts"), Some(modified));
+        drop(decorations);
+        // Git's folder and file menus carry different inline action counts; hidden actions take no width.
+        for (menu, count) in [(MenuId::ScmResourceFolderContext, 2usize), (MenuId::ScmResourceStateContext, 3usize)] {
+            for index in 0..count {
+                workbench.menus.push(crate::menus::MenuItem { menu, entry: crate::menus::Entry::Command { id: format!("git.case{index}").into(), precondition: None, toggled: None, alt: None }, title: "Stage".into(), group: "inline".into(), order: index as f64, when: None });
+            }
+        }
+        drop(workbench.execute_command("workbench.scm.action.setTreeViewMode", Vec::new(), window, cx));
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+    });
+    cx.run_until_parked();
+    // The folder row's selectors carry the path's display form, platform separator included.
+    let folder_icon = if cfg!(windows) { "scm-folder-0-2-lib\\sub-icon" } else { "scm-folder-0-2-lib/sub-icon" };
+    let folder = cx.debug_bounds(folder_icon).expect("the tree shows the lib folder's icon");
+    let file = cx.debug_bounds("scm-resource-icon-0-2-2").expect("the tree shows the root file's icon");
+    assert_eq!(f32::from(file.origin.x - folder.origin.x), 0., "a file's icon lines up with a folder's icon at the same depth");
+    let folder_badge = cx.debug_bounds(if cfg!(windows) { "scm-folder-badge-0-2-lib\\sub" } else { "scm-folder-badge-0-2-lib/sub" }).expect("the folder shows its bubbling children");
+    let file_badge = cx.debug_bounds("scm-resource-badge-0-2-2").expect("the file shows its status letter");
+    assert_eq!(folder_badge.right(), file_badge.right(), "the folder bubble ends where the file status box does");
+    assert_eq!((f32::from(folder_badge.size.width), f32::from(folder_badge.size.height)), (11., 11.), "the folder bubble is as wide as its glyph");
+    assert_eq!((f32::from(file_badge.size.width), f32::from(file_badge.size.height)), (16., 16.), "the file status box is 16px square");
+    let file_row = cx.debug_bounds("scm-resource-0-2-2").expect("the tree shows the root file row");
+    assert_eq!(f32::from(file_row.right() - file_badge.right()), 8., "the status box keeps the row's 8px trailing gap");
+    assert!(cx.debug_bounds("scm-folder-separator").is_some(), "the compressed folder label draws its separator");
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("workbench.tree.indent", Some(&json!(12))).unwrap();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let wider = cx.debug_bounds(folder_icon).expect("the folder icon redraws at the wider indent");
+    assert_eq!(f32::from(wider.origin.x - folder.origin.x), 4., "workbench.tree.indent sets the tree indent per level");
+}
+
+/// scmViewPane.ts `open` under workbench.list.openMode `doubleClick`: a single click only selects the resource;
+/// the double click runs `$executeResourceCommand` with the focus moved to the opened editor.
+#[gpui::test]
+fn a_changes_row_opens_on_double_click_in_double_click_open_mode(cx: &mut TestAppContext) {
+    let (workbench, receiver, cx) = workbench_in("scm-open-mode-double", cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
+    let raw = json!([1, { "scheme": "file", "path": "/w/repo/a.ts" }, [null, null], "Modified", false, false, "", null, null, null]);
+    request(&workbench, cx, "$registerGroups", vec![json!(0), json!([[2, "workingTree", "Changes", {}, false]]), json!([[2, [[0, 0, [raw]]]]])]);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("workbench.list.openMode", Some(&json!("doubleClick"))).unwrap();
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+    });
+    cx.run_until_parked();
+    let center = cx.debug_bounds("scm-resource-0-2-1").expect("the view shows the resource row").center();
+    cx.simulate_click(center, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(!receiver.try_iter().any(|message| message.method == "$executeResourceCommand"), "a single click only selects");
+    cx.simulate_event(gpui::MouseDownEvent { position: center, modifiers: gpui::Modifiers::none(), button: gpui::MouseButton::Left, click_count: 2, first_mouse: false });
+    cx.simulate_event(gpui::MouseUpEvent { position: center, modifiers: gpui::Modifiers::none(), button: gpui::MouseButton::Left, click_count: 2 });
+    cx.run_until_parked();
+    let call = receiver.try_iter().find(|message| message.method == "$executeResourceCommand").expect("the double click opens the resource");
+    assert_eq!(call.args, [json!(0), json!(2), json!(1), json!(false)]);
+}
+
 /// scmViewPane.ts `onListContextMenu` and util.ts `collectContextMenuActions`: a repository, resource group or
 /// resource row's menu drops the `inline` group its row shows as buttons.
 #[gpui::test]

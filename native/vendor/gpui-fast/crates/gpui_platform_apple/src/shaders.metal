@@ -1580,11 +1580,14 @@ fragment float4 backdrop_blur_fragment(
 
   // The blurred image covers only source_rect of the drawable, not the viewport.
   float2 uv = (input.position.xy - source_rect.xy) / source_rect.zw;
-  float4 color = float4(source_texture.sample(source_sampler, uv).rgb, 1.0);
+  float4 backdrop = source_texture.sample(source_sampler, uv);
   Bounds_DevicePixels tint_bits = sprite.tile.bounds;
   Hsla tint_hsla = {as_type<float>(tint_bits.origin.x), as_type<float>(tint_bits.origin.y),
                     as_type<float>(tint_bits.size.width), as_type<float>(tint_bits.size.height)};
   float4 tint = hsla_to_rgba(tint_hsla);
+  // shortcut: a native view shows through a transparent hole in the drawable, so its pixels cannot be blurred: the solid tint
+  // color stands in for them, where the hole's own rgb would read as black. The drawable is premultiplied.
+  float4 color = float4(backdrop.rgb + tint.rgb * (1.0 - backdrop.a), 1.0);
   if (tint.a > 0.0) {
     // The fill is rasterized into the element's 8-bit premultiplied layer first.
     color = over(color, tint.a < 1.0 ? premultiplied_8bit(tint) : tint);

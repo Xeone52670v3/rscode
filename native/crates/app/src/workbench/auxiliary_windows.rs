@@ -234,7 +234,7 @@ impl Workbench {
             self.insert_moved_editor(editor);
         }
         for (source, copy) in copied {
-            self.copy_custom_text_editor(source, copy);
+            self.copy_custom_text_editor(source, copy, cx);
         }
         if let (Transfer::CopyGroup | Transfer::MoveGroup, Some(active)) = (transfer, active) {
             self.editors.activate(active.min(self.editors.editors.len().saturating_sub(1)));
@@ -491,7 +491,7 @@ impl Workbench {
                 workbench.cancel_terminal_selection_on_press(event.button);
             }))
             .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, _, _| workbench.repeat_modifiers_changed(event.modifiers)))
-            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, _, cx| workbench.key_up(event, cx)))
+            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, window, cx| workbench.key_up(event, window, cx)))
             .on_key_down(cx.listener(Self::tab_key_down))
             .child(title_bar)
             .child(editor)

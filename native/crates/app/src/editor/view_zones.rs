@@ -1,6 +1,8 @@
 //! View zones: whitespace the view inserts below a model line, as viewZones.ts and linesLayout.ts lay them out for
 //! one line height. A zone widget (zoneWidget.ts) draws over the whitespace of its zone.
 
+use std::collections::HashSet;
+
 use super::{OpenEditor, Position, Viewport, end_of, folding::tracked};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,6 +16,25 @@ pub struct ViewZone {
     pub before: bool,
     /// `ordinal: 0`: the zone goes before the zones of the default ordinal after the same line.
     pub first: bool,
+}
+
+/// The height of the zones up to a line, for many lines: the zones, as (line, height), are summed once.
+pub struct ZoneHeights(Vec<(usize, f32)>);
+
+impl ZoneHeights {
+    pub fn new(mut zones: Vec<(usize, f32)>) -> ZoneHeights {
+        zones.sort_by_key(|zone| zone.0);
+        let mut sum = 0.;
+        for (_, height) in &mut zones {
+            sum += *height;
+            *height = sum;
+        }
+        ZoneHeights(zones)
+    }
+
+    pub fn up_to(&self, line: usize) -> f32 {
+        self.0.partition_point(|zone| zone.0 <= line).checked_sub(1).map_or(0., |last| self.0[last].1)
+    }
 }
 
 impl OpenEditor {
@@ -40,6 +61,11 @@ impl OpenEditor {
 
     pub fn remove_view_zone(&mut self, id: u32) {
         self.view_zones.retain(|zone| zone.id != id);
+    }
+
+    pub fn remove_view_zones(&mut self, ids: impl Iterator<Item = u32>) {
+        let ids: HashSet<u32> = ids.collect();
+        self.view_zones.retain(|zone| !ids.contains(&zone.id));
     }
 
     /// The zones as (1-based model line they follow, 0 above the first line, height): `getWhitespaces` in model lines.
@@ -74,6 +100,12 @@ impl OpenEditor {
     /// `getVerticalOffsetForLineNumber`: the whitespace above, the lines before and the zones before.
     pub fn line_top(&self, view_line: usize, viewport: Viewport) -> f32 {
         viewport.line_top(view_line) + self.zones_height_before(view_line)
+    }
+
+    /// `line_top` for many lines: the zones are placed once.
+    pub fn line_tops(&self, viewport: Viewport) -> impl Fn(usize) -> f32 + use<> {
+        let zones = ZoneHeights::new(self.shown_zones());
+        move |view_line| viewport.line_top(view_line) + zones.up_to(view_line)
     }
 
     /// The top of a zone's whitespace (`getVerticalOffsetForWhitespaceIndex`), `None` while it is folded away.
@@ -162,6 +194,19 @@ mod tests {
         let below = editor.add_view_zone_before(1, 10.);
         assert_eq!(editor.view_zone_top(below, VIEWPORT), Some(20. + LINE_HEIGHT));
         assert_eq!(editor.line_top(1, VIEWPORT), 30. + LINE_HEIGHT);
+    }
+
+    #[test]
+    fn many_lines_have_the_tops_each_has_alone() {
+        let mut editor = editor("a\nb\nc\nd\ne", "\n");
+        let ids: Vec<u32> = [(3, 7.), (1, 50.), (1, 5.), (4, 9.)].map(|(line, height)| editor.add_view_zone(Some(Position::new(line, 0)), height)).to_vec();
+        editor.add_view_zone(None, 20.);
+        let alone = |editor: &OpenEditor| (0..6).map(|line| editor.line_top(line, VIEWPORT)).collect::<Vec<_>>();
+        let together = |editor: &OpenEditor| (0..6).map(editor.line_tops(VIEWPORT)).collect::<Vec<_>>();
+        assert_eq!(together(&editor), alone(&editor));
+        editor.remove_view_zones(ids.into_iter().take(3));
+        assert_eq!(together(&editor), alone(&editor));
+        assert_eq!(editor.view_zones.iter().map(|zone| zone.height).collect::<Vec<_>>(), [9., 20.]);
     }
 
     #[test]

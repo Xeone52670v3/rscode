@@ -1,6 +1,7 @@
 //! The completion items of one suggest session and their filtering: suggest.ts `CompletionItem`,
 //! completionModel.ts `CompletionModel` and suggestMemory.ts `Memory.select`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use serde_json::Value;
@@ -269,49 +270,51 @@ impl CompletionModel {
     fn create_cached_state(&mut self) {
         let LineContext { leading_line_content, character_count_delta } = &self.line_context;
         let leading: Vec<char> = leading_line_content.chars().collect();
-        let source = match self.refilter {
-            Refilter::All => self.items.clone(),
-            _ => std::mem::take(&mut self.filtered),
+        // An item of the whole list is cloned only once it matched.
+        let source: Box<dyn ExactSizeIterator<Item = Cow<CompletionItem>>> = match self.refilter {
+            Refilter::All => Box::new(self.items.iter().map(Cow::Borrowed)),
+            _ => Box::new(std::mem::take(&mut self.filtered).into_iter().map(Cow::Owned)),
         };
         let graceful = self.filter_graceful && source.len() <= 2000;
         let mut target = Vec::new();
         let mut label_lengths = Vec::new();
-        for (index, mut item) in source.into_iter().enumerate() {
+        // Nearly every item replaces the same word.
+        let (mut word, mut word_low, mut last_word_len) = (String::new(), String::new(), 0);
+        for (index, item) in source.enumerate() {
             if item.is_invalid {
                 continue;
             }
             let overwrite_before = item.position.column as isize - item.edit_start.column as isize;
             let word_len = (overwrite_before + character_count_delta - (item.position.column as isize - self.column as isize)).max(0) as usize;
-            let word: String = leading[leading.len().saturating_sub(word_len)..].iter().collect();
-            let word_low = word.to_lowercase();
-            item.word = word.clone();
-            if word_len == 0 {
-                item.score = FuzzyScore::default_score();
+            if word_len != last_word_len {
+                word = leading[leading.len().saturating_sub(word_len)..].iter().collect();
+                word_low = word.to_lowercase();
+                last_word_len = word_len;
+            }
+            let item_score = if word_len == 0 {
+                FuzzyScore::default_score()
             } else {
-                let word_chars: Vec<char> = word.chars().collect();
-                let mut word_pos = 0;
-                while (word_pos as isize) < overwrite_before && word_chars.get(word_pos).is_some_and(|c| *c == ' ' || *c == '\t') {
-                    word_pos += 1;
-                }
+                let word_pos = word.chars().take(overwrite_before.max(0) as usize).take_while(|c| matches!(c, ' ' | '\t')).count();
                 let score = |pattern: &str, pattern_low: &str, target: &str, target_low: &str| match graceful {
                     true => fuzzy_score_graceful_aggressive(pattern, pattern_low, word_pos, target, target_low, 0, self.fuzzy_options),
                     false => fuzzy_score(pattern, pattern_low, word_pos, target, target_low, 0, self.fuzzy_options),
                 };
-                if word_pos >= word_chars.len() {
-                    item.score = FuzzyScore::default_score();
+                if word_pos >= word.chars().count() {
+                    FuzzyScore::default_score()
                 } else if let Some(filter_text) = &item.filter_text {
                     let Some(matched) = score(&word, &word_low, filter_text, item.filter_text_low.as_deref().unwrap_or_default()) else { continue };
-                    if filter_text.to_lowercase() == item.label_low {
-                        item.score = matched;
-                    } else {
-                        item.score = any_score(&word, &word_low, word_pos, &item.label, &item.label_low, 0);
-                        item.score.score = matched.score;
+                    match item.filter_text_low.as_ref() == Some(&item.label_low) {
+                        true => matched,
+                        false => FuzzyScore { score: matched.score, ..any_score(&word, &word_low, word_pos, &item.label, &item.label_low, 0) },
                     }
                 } else {
                     let Some(matched) = score(&word, &word_low, &item.label, &item.label_low) else { continue };
-                    item.score = matched;
+                    matched
                 }
-            }
+            };
+            let mut item = item.into_owned();
+            item.word = word.clone();
+            item.score = item_score;
             item.index = index;
             item.distance = self.word_distance.as_ref().map_or(0, |distance| distance.distance(leading.len(), item.position, &item));
             label_lengths.push(item.label.chars().count());

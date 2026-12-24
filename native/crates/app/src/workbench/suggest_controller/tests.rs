@@ -9,6 +9,7 @@ use exthost::scan::scan_extension;
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
+use crate::editor::{pattern_words, word_definition};
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -33,6 +34,62 @@ fn line_words_split_at_the_word_definition() {
     assert_eq!(words(word_definition(&languages, "plaintext"), "foo.bar(baz, 12)"), ["foo", "bar", "baz", "12"]);
     // `_wordenize` stops at the first empty match.
     assert_eq!(words(&onig::Regex::new("[a-z]*").unwrap(), "ab cd"), ["ab"]);
+}
+
+/// suggest.ts `provideSuggestionItems`: a group is asked only once every group before it came back empty, so the words
+/// are read when the language's own provider answered nothing, and never when it answered.
+#[gpui::test]
+fn the_words_are_read_only_after_the_language_provider_answered_nothing(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = crate::workbench::goto_symbol::tests::open(cx, "lazy-words", "one\n");
+    std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.language_features.register("$registerCompletionsProvider", vec![json!(5), json!([{ "language": "plaintext" }]), json!([]), json!(false)]);
+        workbench.open_file(dir.join("b.txt"), true, window, cx);
+        workbench.open_file(dir.join("a.txt"), true, window, cx);
+    });
+    run(&workbench, cx, "cursorBottom");
+    run(&workbench, cx, "editor.action.triggerSuggest");
+    workbench.update(cx, |workbench, _| workbench.editors.model_mut("file", &dir.join("b.txt")).unwrap().execute_edits(vec![(Position::new(1, 0), Position::new(1, 0), "three".into(), true)], None, EditReason::Unknown("test")));
+    crate::workbench::goto_symbol::tests::answer(&receiver, "$provideCompletionItems", json!({ "b": [] }), cx);
+    assert_eq!(shown(&workbench, cx), ["one", "three", "two"], "the words as they are when the provider answers");
+    run(&workbench, cx, "hideSuggestWidget");
+    run(&workbench, cx, "editor.action.triggerSuggest");
+    let at = json!({ "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 });
+    let own = json!({ "a": at, "b": [{ "a": "own", "b": crate::suggest::KIND_TEXT, "h": "own", "j": at }] });
+    crate::workbench::goto_symbol::tests::answer(&receiver, "$provideCompletionItems", own, cx);
+    assert_eq!(shown(&workbench, cx), ["own"]);
+}
+
+/// editorWebWorker.ts `$textualSuggest`: `isNaN(Number(word))` keeps `NaN` and `inf` and drops what JavaScript counts.
+#[test]
+fn textual_suggest_gives_each_word_once_without_the_leading_word_and_the_numbers() {
+    let texts = ["foo NaN inf foo 12 .5 0xFF 0b1 0xyz Infinity".to_owned(), "caf\u{e9} foo\nbar 1e3 1e".to_owned()];
+    assert_eq!(textual_suggest(&texts, Some("bar"), |line| pattern_word_bytes(&DEFAULT_WORD_REGEXP, line)), ["foo", "NaN", "inf", "0xyz", "caf\u{e9}", "1e"]);
+}
+
+/// The automaton gives the words Oniguruma gives for the word pattern of every built-in language, and leaves the
+/// patterns that mean something else to it.
+#[test]
+fn the_word_automaton_finds_what_the_word_pattern_finds() {
+    let root = Path::new(env!("VSCODE_SRC"));
+    let languages = Languages::new(&exthost::scan::scan_builtin_extensions(&root.join("extensions")).unwrap());
+    let text = std::fs::read_to_string(root.join("src/vs/base/common/strings.ts")).unwrap() + "\n.5 -1.5e3 #a.b $c <d>e</d> \u{105}\u{17c} 'x-y' \u{6f22}\u{5b57} _z_ f\u{301}g 1.5a\u{200c}b 1.5\u{200d} 2.5\u{b2}\u{b9}\u{bd}c";
+    let mut automata = 0;
+    for language in ["plaintext", "typescript", "javascript", "cpp", "xml", "php", "handlebars", "latex", "prompt", "css"] {
+        let (source, flags) = crate::editor::word_definition_source(&languages, language);
+        let Some(automaton) = word_automaton(source, flags) else {
+            assert_eq!(language, "css", "its lookahead has no automaton");
+            continue;
+        };
+        automata += 1;
+        for line in text.lines() {
+            let words = pattern_word_bytes(word_definition(&languages, language), line);
+            assert_eq!(automaton_words(&automaton, line), words, "{language}: {line}");
+        }
+    }
+    assert_eq!(automata, 9);
+    assert!(word_automaton("[a-z]+", "i").is_none() && word_automaton("[a--z]+", "").is_none());
+    assert_eq!(automaton_words(&word_automaton("[a-z]*", "").unwrap(), "ab cd"), [0..2], "`exec` stops at an empty match");
 }
 
 /// A folder with `a.txt` holding `text`, open and focused at its end.

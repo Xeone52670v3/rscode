@@ -68,6 +68,7 @@ pub enum VerticalReveal {
     Center,
     CenterIfOutsideViewport,
     Top,
+    Bottom,
     NearTop,
     NearTopIfOutsideViewport,
 }
@@ -92,6 +93,7 @@ impl OpenEditor {
     }
 
     /// `_computeContentWidth` without wrapping: the widest line drawn so far, 4 columns and the vertical scrollbar.
+    // shortcut: a view zone's `minWidthInPx` (renderLines.ts, the inline deleted lines of a diff) does not widen it (rscode#1297).
     pub fn scroll_width(&self, viewport: Viewport) -> f32 {
         // With viewport wrapping the lines fit, so only the widest drawn line counts.
         if self.word_wrap.options().is_some_and(|options| options.viewport_wrapping) {
@@ -349,8 +351,8 @@ fn scroll_top_to_reveal(viewport_top: f32, viewport: Viewport, (box_start, box_e
         padding_top = context * line_height;
         padding_bottom = (context - 1.).max(0.) * line_height;
     }
-    // Reveal one line more when the last line would be under the horizontal scrollbar.
-    if reveal == VerticalReveal::Simple {
+    // Reveal one line more when the last line would be under the horizontal scrollbar, or a line is revealed at the bottom.
+    if matches!(reveal, VerticalReveal::Simple | VerticalReveal::Bottom) {
         padding_bottom += line_height;
     }
     let (box_start, box_end) = (box_start - padding_top, box_end + padding_bottom);
@@ -363,6 +365,7 @@ fn scroll_top_to_reveal(viewport_top: f32, viewport: Viewport, (box_start, box_e
         // A gap of 20% of the viewport above the box, at least 5 lines, unless that pushes the box out.
         VerticalReveal::NearTop | VerticalReveal::NearTopIfOutsideViewport => (box_start - (5. * line_height).max(viewport_height * 0.2)).max(box_end - viewport_height),
         VerticalReveal::Center | VerticalReveal::CenterIfOutsideViewport => ((box_start + box_end) / 2. - viewport_height / 2.).max(0.),
+        VerticalReveal::Bottom => (box_end - viewport_height).max(0.),
         VerticalReveal::Simple | VerticalReveal::Top => minimum_scrolling(viewport_top, viewport_end, box_start, box_end, reveal == VerticalReveal::Top),
     })
 }

@@ -32,7 +32,7 @@ const FILTER_HISTORY_STORAGE_KEY: &str = "debug.repl.filterHistory";
 const FILTER_VALUE_STORAGE_KEY: &str = "debug.repl.filterValue";
 
 /// The console's texts in the window's `TextSelection` (repl.css `user-select: text`).
-const REPL_TEXTS: TextSurface = "repl";
+const REPL_TEXTS: TextSurface = TextSurface::Console;
 
 pub struct DebugConsole {
     pub focus: FocusHandle,

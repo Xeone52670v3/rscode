@@ -133,7 +133,8 @@ A release is made by hand; `port/notes.md` has the steps ("Update feed", "Publis
 - `release` in `port/product.json` is bumped, and `port/tools/build/build-exthost` ran after that.
 - One run of `port/tools/macos/package-app` per arch, with `IDENTITY` and `NOTARIZE=1`, on a machine with a GUI session. `PRERELEASE=1` makes an Insiders build; `TAG` must be the tag the files are uploaded to, because the feed entry's URL names it.
 - A stable release writes both feed entries, a pre-release only the pre-release one (`port/tools/package/app-files.ts::writeFeedEntries`). Both channels read fixed URLs, so an entry uploaded to the wrong release is an update nobody sees.
-- The release notes carry the `port/tools/perf/bench` table of this build against VS Code, Zed, Winc and Wu (AGENTS.md, "Benchmarks by release"); the README links to the latest release's notes for them.
+- The tag picks the channel: a version or tag ending in `-insider` (`v1.148.0.1-insider`) is published as a GitHub pre-release, one without it (`v1.148.0.1`) as GitHub's latest release.
+- The release notes carry the `port/tools/perf/bench` table of this build against VS Code, Zed, Winc and Wu, with the commit, the date and the machine load; the README links to the latest release's notes for them.
 - `.github/workflows/linux.yml` builds the Linux packages (`.tar.gz`, AppImage, `.AppImage.zsync`, `.deb`, `.rpm`, `.pacman`, `.flatpak`, `.snap`) as artifacts. The `appimage-x64` and `appimage-arm64` jobs use Ubuntu 22.04 and `LINUX_FORMAT=appimage` for the bundled build. The `linux-x64` and `linux-arm64` jobs keep Ubuntu 24.04 for the other formats. Local builds without `LINUX_FORMAT` still use system libraries. Upload each AppImage and its matching `.zsync` to the same GitHub release without renaming either file. Publishing a release starts `.github/workflows/update-flake.yml` and `.github/workflows/update-issue-release-options.yml`, which commit to the default branch.
 
 ### Release notes

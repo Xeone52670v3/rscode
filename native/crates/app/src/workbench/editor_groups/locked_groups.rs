@@ -38,7 +38,7 @@ impl Workbench {
     /// open, opens in the most recent unlocked group instead, else in a new group beside it.
     pub(in crate::workbench) fn leave_locked_group(&mut self, scheme: &str, path: &Path) {
         let active = self.editors.id;
-        if !self.editors.locked.contains(&active) || self.editors.editors.iter().any(|editor| editor.document().is(scheme, path)) {
+        if !self.editors.locked.contains(&active) || self.editors.editors.iter().any(|editor| editor.document().matches_tab_resource(scheme, path)) {
             return;
         }
         let unlocked = self.editors.group_ids_mru().into_iter().find(|group| self.part_of_group(*group).is_some() && !self.editors.locked.contains(group));

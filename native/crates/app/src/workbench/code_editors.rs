@@ -26,7 +26,9 @@ pub(super) struct CodeEditors {
     wanted: RefCell<HashSet<(u32, u32)>>,
     /// The ones drawn for the body that draws now, by model id.
     drawn: RefCell<HashMap<u32, AnyElement>>,
-    first_heights: RefCell<HashMap<(u32, u32), f32>>,
+    /// The heights the bodies gave their stacked code editors, by group and model id: the box of such an editor rounds
+    /// to whole device pixels, so at a fractional scale it can come out shorter than its lines.
+    heights: RefCell<HashMap<(u32, u32), f32>>,
     /// The code editor whose find widget is `Workbench::find`, and the other code editors' widgets (findController.ts:
     /// a controller and widget per editor).
     find_owner: Option<(u32, Instance)>,
@@ -192,17 +194,20 @@ impl Workbench {
 
     fn first_area(&mut self, group: u32, model_id: u32) -> Area {
         let mut area = self.new_area();
-        if let Some(height) = self.code_editors.first_heights.borrow_mut().remove(&(group, model_id)) {
+        if let Some(height) = self.code_editor_height(group, model_id) {
             area.viewport.height = height;
         }
         area
     }
 
-    pub(super) fn first_code_editor_height(&self, model_id: u32, height: f32) {
-        let key = (self.editors.id, model_id);
-        if !self.code_editors.parked.contains_key(&key) && self.code_editors.owners.get(&key.0) != Some(&model_id) {
-            self.code_editors.first_heights.borrow_mut().insert(key, height);
-        }
+    /// codeCell.ts `layoutEditor`: a body gives its stacked code editor a height to lay out at.
+    pub(super) fn set_code_editor_height(&self, model_id: u32, height: f32) {
+        self.code_editors.heights.borrow_mut().insert((self.editors.id, model_id), height);
+    }
+
+    /// The height a body gave code editor `model_id` of `group`, `None` for one that takes the height of its box.
+    pub(super) fn code_editor_height(&self, group: u32, model_id: u32) -> Option<f32> {
+        self.code_editors.heights.borrow().get(&(group, model_id)).copied()
     }
 
     fn swap_area(&mut self, area: Area) -> Area {
@@ -247,6 +252,8 @@ impl Workbench {
             self.code_editors.drawn.borrow_mut().insert(id, area);
         }
         self.editor_groups.drawing_inactive = was_inactive;
+        // The body that draws next gives the heights again, so those of closed cells go.
+        self.code_editors.heights.borrow_mut().retain(|&(owner, _), _| owner != group);
     }
 
     /// The body drew: what it did not place is dropped.

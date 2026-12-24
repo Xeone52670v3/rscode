@@ -821,7 +821,6 @@ impl Workbench {
                 let index = workbench.editors.editors.iter().position(|editor| editor.model_id == replaced).expect("not closed yet");
                 workbench.editors.close(index);
             }
-            workbench.update_diff_editor();
         });
     }
 

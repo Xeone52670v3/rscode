@@ -100,6 +100,91 @@ fn run(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, command:
 }
 
 #[test]
+fn startup_opens_each_folder_and_sends_files_only_to_the_first_window() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-startup-{}", std::process::id()));
+    for folder in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let development = Some(crate::ExtensionDevelopment { extension_path: dir.join("extension"), tests_path: Some(dir.join("tests")) });
+    for args in [&["--add", "a", "a", "b", "file.txt"][..], &["a", "b", "a", "file.txt"]] {
+        let args = [args, &["--wait", "--waitMarkerFilePath", "/tmp/marker", "--extensionEnvironment={\"MODE\":\"test\"}", "--inspect-brk-extensions=9333", "--debugId=session"]].concat();
+        let host_debug = exthost::extension_development::ExtensionHostDebug::from_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        let mut requests = crate::startup_requests(command_line(&args, &dir), crate::WindowRequest { development: development.clone(), host_debug: host_debug.clone(), ..Default::default() });
+        let first = requests.next().unwrap();
+        assert_eq!(first.workspace, Some(config::workspace::Workspace::folder(dir.join("a"))));
+        assert_eq!(first.development, development);
+        assert_eq!(first.host_debug, host_debug);
+        assert_eq!(first.host_debug.env, vec![("MODE".to_owned(), "test".to_owned())]);
+        assert_eq!(first.files.open[0].path, dir.join("file.txt"));
+        assert_eq!(first.files.wait_marker, Some(PathBuf::from("/tmp/marker")));
+        let second = requests.next().unwrap();
+        assert_eq!(second.workspace, Some(config::workspace::Workspace::folder(dir.join("b"))));
+        assert_eq!(second.development, development);
+        assert_eq!(second.host_debug, exthost::extension_development::ExtensionHostDebug { env: first.host_debug.env.clone(), ..Default::default() });
+        assert_eq!(second.files, super::FilesToOpen::default());
+        assert!(requests.next().is_none());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn startup_continues_after_a_failed_window_and_returns_the_files_window_for_focus() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-focus-{}", std::process::id()));
+    for folder in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let requests = crate::startup_requests(command_line(&["a", "b", "c", "file.txt"], &dir), crate::WindowRequest::default());
+    let mut attempts = 0;
+    let result = crate::open_startup_windows(requests, |_| {
+        attempts += 1;
+        if attempts == 2 {
+            anyhow::bail!("workspace storage unavailable");
+        }
+        Ok(attempts)
+    });
+    assert_eq!(attempts, 3);
+    assert_eq!(result, (2, Some(1)));
+
+    let requests = crate::startup_requests(command_line(&["a", "b"], &dir), crate::WindowRequest::default());
+    assert_eq!(crate::open_startup_windows(requests, |_| Ok(())), (2, None));
+    assert_eq!(crate::open_startup_windows(std::iter::once(crate::WindowRequest::default()), |_| Err::<(), _>(anyhow::anyhow!("storage unavailable"))), (0, None));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_failed_files_window_releases_the_waiting_command_line() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-wait-{}", std::process::id()));
+    for folder in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let marker = dir.join("marker");
+    let marker_kept = |fails: usize| {
+        std::fs::write(&marker, "").unwrap();
+        let requests = crate::startup_requests(command_line(&["a", "b", "file.txt", "--wait", "--waitMarkerFilePath", &marker.to_string_lossy()], &dir), crate::WindowRequest::default());
+        let mut attempts = 0;
+        crate::open_startup_windows(requests, |_| {
+            attempts += 1;
+            anyhow::ensure!(attempts != fails, "workspace storage unavailable");
+            Ok(())
+        });
+        marker.exists()
+    };
+    assert!(!marker_kept(1), "no window waits for the files");
+    assert!(marker_kept(2), "the first window still waits for its files");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn add_without_a_window_opens_a_directory_with_a_workspace_extension_as_a_folder() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-extension-{}", std::process::id()));
+    let folder = dir.join("a.code-workspace");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut requests = crate::startup_requests(command_line(&["--add", "a.code-workspace"], &dir), crate::WindowRequest::default());
+    assert_eq!(requests.next().unwrap().workspace, Some(config::workspace::Workspace::folder(folder)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_command_line_sorts_folders_files_and_the_wait_marker() {
     let dir = std::env::temp_dir().join(format!("code-gpui-cli-sort-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("folder")).unwrap();
@@ -116,6 +201,11 @@ fn the_command_line_sorts_folders_files_and_the_wait_marker() {
 
     let added = command_line(&["-a", "folder"], &dir);
     assert_eq!((added.workspaces, added.folders_to_add), (Vec::new(), vec![dir.join("folder")]));
+
+    // No window to add to (first start, or the last one closed): the folders open as workspaces, none are added.
+    let mut add_first_start = command_line(&["-a", "folder"], &dir);
+    add_first_start.without_window();
+    assert_eq!((add_first_start.workspaces, add_first_start.folders_to_add), (vec![dir.join("folder")], Vec::new()));
 
     let removed = command_line(&["--remove", "folder"], &dir);
     assert_eq!((removed.workspaces, removed.folders_to_add, removed.folders_to_remove), (Vec::new(), Vec::new(), vec![dir.join("folder")]));

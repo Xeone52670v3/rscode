@@ -57,6 +57,19 @@ fn text_typed_at_a_color_goes_before_its_box(cx: &mut TestAppContext) {
         [0, 1].map(|line| editor.injected_text_on(line).iter().map(|injection| injection.position).collect::<Vec<_>>())
     });
     assert_eq!(positions, [vec![Position::new(0, 1)], vec![Position::new(1, 9), Position::new(1, 9)]]);
+
+    // The lines at the end of a color are deleted before the colors are computed again.
+    workbench.update(cx, |workbench, cx| {
+        let model_id = workbench.editors.active().unwrap().model_id;
+        workbench.update_color_decorators(model_id, vec![ColorData { start: Position::new(0, 0), end: Position::new(1, 3), color: [1., 0., 0., 1.], handle: None }]);
+        let editor = workbench.editors.code_editor_mut(model_id).unwrap();
+        editor.set_selections(vec![crate::editor::Selection { anchor: Position::new(0, 0), head: Position::new(1, 9) }]);
+        editor.type_text("ab");
+        let editor = workbench.editors.active().unwrap();
+        let color = workbench.color_data_at(editor, Position::new(0, 1)).unwrap();
+        assert_eq!((color.start, color.end), (Position::new(0, 0), Position::new(0, 2)));
+        drop(workbench.create_color_hover(editor, &color, cx));
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -96,5 +109,32 @@ fn the_delay_follows_the_providers_answer_time(cx: &mut TestAppContext) {
     cx.executor().advance_clock(answer_time - Duration::from_millis(1));
     assert!(!answer_colors(&receiver, Duration::ZERO, cx), "the answers took 3000ms, so the debounce is 3000ms, not RECOMPUTE_TIME");
     cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| workbench.color_detector_content_changed(cx));
     assert!(answer_colors(&receiver, Duration::ZERO, cx));
+    cx.executor().advance_clock(answer_time);
+    assert!(answer_colors(&receiver, Duration::ZERO, cx), "an edit before the answer computes the colors again");
+
+    let ask = |cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| workbench.color_detector_content_changed(cx));
+        cx.executor().advance_clock(answer_time);
+        cx.run_until_parked();
+        let request = receiver.try_iter().find(|message| message.method == "$provideDocumentColors");
+        request.expect("asked though an earlier request has no answer").reply.expect("a call")
+    };
+    let shown_after = |reply: oneshot::Sender<Result<Value, Value>>, count: usize, cx: &mut VisualTestContext| {
+        let red = json!({ "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 4 }, "color": [1, 0, 0, 1] });
+        let _ = reply.send(Ok(json!(vec![red; count])));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| workbench.editor_colors(workbench.editors.active().unwrap()).len())
+    };
+    let (first, second) = (ask(cx), ask(cx));
+    assert_eq!(shown_after(first, 1, cx), 1, "the first answer shows while the second is awaited");
+    assert_eq!(shown_after(second, 2, cx), 2);
+    let (first, second) = (ask(cx), ask(cx));
+    assert_eq!(shown_after(second, 3, cx), 3);
+    assert_eq!(shown_after(first, 1, cx), 3, "an older answer does not replace a newer one");
+    let (first, _second) = (ask(cx), ask(cx));
+    workbench.update(cx, |workbench, cx| workbench.color_providers_changed(cx));
+    assert_eq!(shown_after(first, 1, cx), 0, "nor does it come back after the colors were reset");
 }

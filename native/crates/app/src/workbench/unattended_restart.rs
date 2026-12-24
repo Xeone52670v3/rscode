@@ -30,7 +30,7 @@ pub struct Readiness {
 }
 
 /// `LifecyclePhase.Eventually` comes 2.5 s after `Restored` (lifecycleService.ts).
-const EVENTUALLY: Duration = Duration::from_millis(2500);
+pub(super) const EVENTUALLY: Duration = Duration::from_millis(2500);
 
 impl Workbench {
     /// `canRestartUnattended`: logs the blockers when they change, since the main process asks every minute.

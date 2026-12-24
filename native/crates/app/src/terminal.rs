@@ -8,6 +8,7 @@ pub mod completion_item;
 pub mod completion_model;
 pub mod completion_service;
 pub mod keys;
+pub mod kitty_keyboard;
 pub mod label;
 pub mod link_parsing;
 pub mod mouse;
@@ -759,7 +760,7 @@ impl TerminalInstance {
         self.term.clear_selection();
     }
 
-    /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`) changed.
+    /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`, `vtExtensions`) changed.
     pub fn configure(&mut self, config: Config) {
         self.term.set_options(config);
     }

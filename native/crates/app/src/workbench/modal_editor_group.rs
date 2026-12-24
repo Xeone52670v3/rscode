@@ -311,8 +311,8 @@ impl Workbench {
         let focus = self.editor_focus.clone();
         Some(self.modal_editor_part(header, &focus, window, cx, |workbench, _, _, window, cx| {
             let body = |workbench: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                if let Some(custom) = workbench.editors.active_diff().and_then(|diff| diff.custom.as_ref()) {
-                    return div().flex_1().min_h_0().flex().flex_col().child(workbench.custom_editor_diff_body(custom.inline, cx));
+                if let Some(inline) = workbench.editors.active_diff().and_then(|diff| diff.custom.as_ref()).map(|custom| custom.inline) {
+                    return div().flex_1().min_h_0().flex().flex_col().child(workbench.custom_editor_diff_body(inline, window, cx));
                 }
                 if let Some(scheme) = &notebook_scheme {
                     let tab = workbench.editors.active_tab().expect("a notebook tab");

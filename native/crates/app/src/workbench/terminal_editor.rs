@@ -124,8 +124,14 @@ impl Workbench {
 
     /// `createTerminal({ location: { viewColumn } })`: the instance joins no group and opens as an editor.
     pub(super) fn create_terminal_editor(&mut self, profile: Option<Profile>, target: EditorTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_terminal_editor_in(profile, None, target, window, cx);
+    }
+
+    /// `create_terminal_editor` started in `cwd`, or in the initial cwd without one.
+    pub(super) fn create_terminal_editor_in(&mut self, profile: Option<Profile>, cwd: Option<PathBuf>, target: EditorTarget, window: &mut Window, cx: &mut Context<Self>) {
         let profile = profile.unwrap_or_else(|| self.default_terminal_profile());
-        let launch = self.shell_launch_config(&profile, self.terminal_initial_cwd());
+        let cwd = cwd.unwrap_or_else(|| self.terminal_initial_cwd());
+        let launch = self.shell_launch_config(&profile, cwd);
         let id = self.add_terminal_at(launch, TerminalLocation::Editor, window, cx);
         self.open_terminal_editor(id, target, window, cx);
     }

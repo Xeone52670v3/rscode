@@ -1,10 +1,10 @@
 //! diffEditorViewModel.ts `UnchangedRegion` and `updateUnchangedRegions`: the unchanged stretches between changes
 //! that `diffEditor.hideUnchangedRegions.enabled` collapses, each with the lines revealed at its top and bottom.
 
-use diff::{LineRange, LineRangeMapping};
+use diff::{DiffOptions, LineRange, LineRangeMapping};
 
-use crate::editor::folding::tracked;
-use crate::editor::{Position, TextModel};
+use super::{ComputedDiff, moved_lines};
+use crate::editor::TextModel;
 
 /// diffEditorViewModel.ts `RevealPreference`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,40 +169,62 @@ pub fn flatten_symbols(symbols: &serde_json::Value, into: &mut Vec<OutlineSymbol
     }
 }
 
+/// What regions were computed for, a diff's versions and options and the minimum and context line counts, and the
+/// models' versions they were moved to since.
+#[derive(Clone, Copy)]
+pub struct UnchangedKey {
+    computed: ((u32, u32), DiffOptions, (usize, usize)),
+    shown: (u32, u32),
+}
+
+/// `updateUnchangedRegions` for a new `diff` of the models (`None` for a missing side) or new `counts` (minimum and
+/// context lines). Until the diff of their text is there, the regions move with the models' edits.
+pub fn update(regions: &mut Vec<UnchangedRegion>, key: &mut Option<UnchangedKey>, diff: &ComputedDiff, original: Option<&TextModel>, modified: Option<&TextModel>, counts: (usize, usize)) {
+    let of = |model: Option<&TextModel>| model.map_or((0, 1), |model| (model.version_id, model.document.lines.len()));
+    let ((original_version, original_count), (modified_version, modified_count)) = (of(original), of(modified));
+    let versions = (original_version, modified_version);
+    if let Some(key) = key.as_mut().filter(|key| key.shown != versions) {
+        *regions = track(regions, key.shown, original, modified);
+        // A model whose edit log no longer reaches back moved none of them.
+        regions.retain(|region| region.original_range().end <= original_count + 1 && region.modified_range().end <= modified_count + 1);
+        key.shown = versions;
+    }
+    let computed = (diff.versions, diff.options, counts);
+    if diff.versions != versions || key.is_some_and(|key| key.computed == computed) {
+        return;
+    }
+    let new = UnchangedRegion::from_diffs(&diff.diff.changes, original_count, modified_count, counts.0, counts.1);
+    *regions = transfer(new, regions, original_count, modified_count);
+    // hideUnchangedRegionsFeature.ts: one region covering the whole modified model (no change) shows nothing.
+    if let [only] = regions[..]
+        && only.modified_line == 1
+        && only.line_count == modified_count
+    {
+        regions.clear();
+    }
+    *key = Some(UnchangedKey { computed, shown: versions });
+}
+
 /// `updateUnchangedRegions`: the last regions where their `unchanged` decorations (`AlwaysGrowsWhenTypingAtEdges`)
-/// went through the models' edits since the versions `seen`, their visible lines clipped, each overlapping the one
-/// before dropped (`filterWithPrevious`). The regions stay where they were when the edit log no longer reaches back.
-pub fn track(last: &[UnchangedRegion], seen: (u32, u32), original: &TextModel, modified: &TextModel) -> Vec<UnchangedRegion> {
-    let mut tracked = Vec::new();
-    let mut previous: Option<UnchangedRegion> = None;
+/// went through the models' edits since the versions `seen`, their visible lines clipped, each overlapping the last one
+/// kept dropped. `filterWithPrevious` compares with the region before, kept or not, which lets overlapping regions
+/// through (port/notes.md). The regions stay where they were when the edit log no longer reaches back.
+fn track(last: &[UnchangedRegion], seen: (u32, u32), original: Option<&TextModel>, modified: Option<&TextModel>) -> Vec<UnchangedRegion> {
+    let tracked_lines = |range: LineRange, model: Option<&TextModel>, seen: u32| model.and_then(|model| model.edits_since(seen)).map_or(range, |edits| edits.fold(range, moved_lines));
+    let mut tracked: Vec<UnchangedRegion> = Vec::new();
     for region in last {
         let original_range = tracked_lines(region.original_range(), original, seen.0);
         let modified_range = tracked_lines(region.modified_range(), modified, seen.1);
-        let length = original_range.end - original_range.start;
+        // Shown before the next diff, a region hides no line past its own on the side that lost some.
+        let length = original_range.len().min(modified_range.len());
         let visible_top = region.visible_top.min(length);
         let visible_bottom = region.visible_bottom.min(length - visible_top);
         let current = UnchangedRegion { original_line: original_range.start, modified_line: modified_range.start, line_count: length, visible_top, visible_bottom };
-        let keep = previous.is_none_or(|previous| current.modified_line >= previous.modified_line + previous.line_count && current.original_line >= previous.original_line + previous.line_count);
-        previous = Some(current);
-        if keep {
+        if tracked.last().is_none_or(|kept| current.modified_line >= kept.modified_line + kept.line_count && current.original_line >= kept.original_line + kept.line_count) {
             tracked.push(current);
         }
     }
     tracked
-}
-
-/// `LineRange.fromRangeInclusive` of a `toInclusiveRange` decoration after the edits since `seen`.
-fn tracked_lines(range: LineRange, model: &TextModel, seen: u32) -> LineRange {
-    if !model.edits.first().is_some_and(|(version, ..)| *version <= seen) {
-        return range;
-    }
-    // The end column stands for `Number.MAX_SAFE_INTEGER` clamped to the line's end: past every edit on that line.
-    let (mut start, mut end) = (Position::new(range.start - 1, 0), Position::new(range.end - 2, u32::MAX as usize));
-    for &(_, edit_start, edit_end, new_end, _) in model.edits.iter().filter(|(version, ..)| *version >= seen) {
-        start = tracked(start, edit_start, edit_end, new_end, true);
-        end = tracked(end, edit_start, edit_end, new_end, false);
-    }
-    LineRange::new(start.line + 1, end.line + 2)
 }
 
 /// `updateUnchangedRegions`: the regions of a new diff, keeping the lines the last regions showed.
@@ -313,7 +335,7 @@ mod tests {
         let seen = (original.text_model().version_id, modified.text_model().version_id);
         modified.type_text("0\n");
         let new = UnchangedRegion::from_diffs(&[change((50, 51), (51, 52))], 100, 101, 3, 3);
-        let tracked = track(&last, seen, &original.text_model(), &modified.text_model());
+        let tracked = track(&last, seen, Some(&original.text_model()), Some(&modified.text_model()));
         assert_eq!((tracked[1].original_line, tracked[1].modified_line), (54, 55));
         let kept = transfer(new, &tracked, 100, 101);
         assert!(!kept[0].is_fully_revealed());

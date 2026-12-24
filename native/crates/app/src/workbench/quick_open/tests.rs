@@ -177,6 +177,87 @@ fn quick_open_lists_history_and_files_and_opens_at_the_line(cx: &mut TestAppCont
     assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().is_none()), "the button closes the picker");
 }
 
+/// A window with docs/guide.md, then src/main.ts opened, showing the picker of Quick Open Previous Editor.
+fn previous_editor_picker<'a>(cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext, std::path::PathBuf) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/workspace");
+    let (workbench, cx) = cx.add_window_view(|window, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), Some(Workspace::folder(folder.clone())), Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), app_root.join("keybindings-unused.json"));
+        workbench.open_file(folder.join("docs/guide.md"), true, window, cx);
+        workbench.open_file(folder.join("src/main.ts"), true, window, cx);
+        workbench
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.quickOpenPreviousEditor", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, labels), ["--recently opened--main.ts", "guide.md"]);
+    (workbench, cx, folder)
+}
+
+/// The picker's value and the label of its focused pick.
+fn focused_pick(workbench: &Workbench, _: &gpui::App) -> (String, String) {
+    let input = workbench.quick_inputs.current().expect("the picker");
+    let row = input.focused.expect("a focused pick");
+    (input.input_box.value.clone(), input.rows[row].item.label.clone())
+}
+
+/// quickAccessActions.ts: `workbench.action.quickOpenPreviousEditor` opens Quick Open with the second pick active, so
+/// Enter switches to the previous editor.
+#[gpui::test]
+fn quick_open_previous_editor_activates_the_second_pick(cx: &mut TestAppContext) {
+    let (workbench, cx, folder) = previous_editor_picker(cx);
+    let focused = workbench.read_with(cx, focused_pick);
+    assert_eq!(focused, (String::new(), "guide.md".to_string()), "the previous editor, not the active one");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().is_none()), "Enter closes the picker");
+    let active = workbench.read_with(cx, |workbench, _| workbench.editors.active().expect("an editor").document().path.clone());
+    assert_eq!(active, folder.join("docs/guide.md"), "Enter opens the previous editor");
+}
+
+/// pickerQuickAccess.ts `applyPicks`: the picks of another filter are new items, so the first one is active.
+#[gpui::test]
+fn typing_after_quick_open_previous_editor_activates_the_first_pick(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = previous_editor_picker(cx);
+    cx.simulate_input("ts");
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, labels), ["--recently opened--main.ts", "--file results--util.ts", "notes.txt"]);
+    assert_eq!(workbench.read_with(cx, focused_pick), ("ts".to_string(), "main.ts".to_string()));
+}
+
+/// pickerQuickAccess.ts cancels a provider's picks once the value goes to another provider.
+#[gpui::test]
+fn a_late_file_result_leaves_the_command_picks_alone(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = previous_editor_picker(cx);
+    cx.simulate_input(">");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.quick_inputs.current().unwrap().id;
+        let input = workbench.quick_inputs.get_mut(id).unwrap();
+        let focused = input.focused.expect("a focused command");
+        input.rows[focused].item.label = "marked".into();
+        workbench.file_query_cache_progress(id, None, window, cx);
+    });
+    assert_eq!(workbench.read_with(cx, focused_pick), (">".to_string(), "marked".to_string()));
+}
+
+/// pickerQuickAccess.ts `fallbackActivePick` is the pick itself, not its place in the list.
+#[gpui::test]
+fn the_active_pick_stays_active_when_the_same_filter_lists_it_elsewhere(cx: &mut TestAppContext) {
+    let (workbench, cx, folder) = previous_editor_picker(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.quick_access.editor_history.add(&folder.join("README.md"));
+        let id = workbench.quick_inputs.current().unwrap().id;
+        workbench.file_query_cache_progress(id, None, window, cx);
+    });
+    assert_eq!(workbench.read_with(cx, labels), ["--recently opened--README.md", "main.ts", "guide.md"]);
+    assert_eq!(workbench.read_with(cx, focused_pick), (String::new(), "guide.md".to_string()));
+}
+
 /// iconlabel.css: the description sits 0.5em of its 11.7px after the highlighted name's exact width.
 #[gpui::test]
 fn the_description_follows_the_highlighted_name_s_exact_width(cx: &mut TestAppContext) {

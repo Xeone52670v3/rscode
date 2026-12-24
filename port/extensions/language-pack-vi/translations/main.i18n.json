@@ -660,6 +660,9 @@
 			"TypeParameter": "tham số kiểu",
 			"Variable": "biến"
 		},
+		"vs/editor/common/languages/modesRegistry": {
+			"plainText.alias": "Văn bản thuần"
+		},
 		"vs/editor/common/standaloneStrings": {
 			"acceptSuggestAction": "Dùng Chấp nhận gợi ý{0} để chấp nhận gợi ý đang chọn.",
 			"announceCursorPosition": "Chạy lệnh Đọc vị trí con trỏ{0} để nghe số dòng và cột hiện tại.",
@@ -4984,6 +4987,8 @@
 			"openLogsFolder": "Mở thư mục nhật ký"
 		},
 		"vs/workbench/contrib/markers/browser/markers.contribution": {
+			"copyMarker": "Sao chép",
+			"copyMessage": "Sao chép thông báo",
 			"miMarker": "&&Vấn đề",
 			"noProblems": "Không có vấn đề",
 			"problems": "Vấn đề",
@@ -7925,6 +7930,9 @@
 			"newFileTitle": "Tệp mới...",
 			"notebook": "Notebook",
 			"welcome.newFile": "Tệp mới..."
+		},
+		"vs/workbench/contrib/welcomeViews/common/viewsWelcomeContribution": {
+			"ViewsWelcomeExtensionPoint.proposedAPI": "Đóng góp viewsWelcome trong '{0}' yêu cầu 'enabledApiProposals: [\"contribViewsWelcome\"]' để sử dụng thuộc tính đề xuất 'group'."
 		},
 		"vs/workbench/contrib/welcomeWalkthrough/browser/editor/editorWalkThrough": {
 			"editorWalkThrough": "Sân chơi trình soạn thảo tương tác",

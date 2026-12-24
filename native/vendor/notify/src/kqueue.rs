@@ -194,7 +194,7 @@ impl EventLoop {
                             .filter(|(_path, watch)| watch.is_user_watch)
                             .map(|(_path, watch)| {
                                 WatchedPath::new(
-                                    watch.reported_path.clone(),
+                                    watch.reported_path.to_path_buf(),
                                     if watch.user_is_recursive {
                                         RecursiveMode::Recursive
                                     } else {
@@ -231,7 +231,7 @@ impl EventLoop {
                     let path = PathBuf::from(path);
                     let watch = self.watches.get(&path);
                     let event_path = watch
-                        .map(|watch| watch.reported_path.clone())
+                        .map(|watch| watch.reported_path.to_path_buf())
                         .unwrap_or_else(|| path.clone());
                     let event = match data {
                         // kqueue does not report the deleted entry's type, and watches
@@ -537,7 +537,7 @@ impl EventLoop {
                 .filter(|watch| watch.is_user_watch)
         {
             if watch.user_is_recursive == requested_is_recursive
-                && watch.reported_path == path.requested
+                && *watch.reported_path == path.requested
             {
                 // The same request again keeps the watches, and the walk below adds the
                 // entries that an earlier walk could not watch.
@@ -1125,7 +1125,7 @@ mod tests {
         event_loop.handle_kqueue();
         assert_eq!(event_loop.watches[&deep].user_data, Some(3));
         assert_eq!(
-            event_loop.watches[&deep].reported_path,
+            event_loop.watches[&deep].reported_path.as_ref(),
             Path::new("flat-spelling/new/deep")
         );
         rx.try_iter().for_each(drop);
@@ -1914,7 +1914,7 @@ mod tests {
         assert!(child_watch.is_user_watch);
         assert!(!child_watch.user_is_recursive);
         assert!(child_watch.is_recursive);
-        assert_eq!(child_watch.reported_path, PathBuf::from("reported-child"));
+        assert_eq!(*child_watch.reported_path, PathBuf::from("reported-child"));
 
         let grandchild_watch = event_loop
             .watches
@@ -1966,7 +1966,7 @@ mod tests {
             let watch = &event_loop.watches[path];
             (
                 watch.is_user_watch,
-                watch.reported_path.clone(),
+                watch.reported_path.to_path_buf(),
                 watch.user_data,
             )
         };
@@ -2184,7 +2184,7 @@ mod tests {
 
         let reported = |event_loop: &EventLoop, path: &Path| {
             let watch = event_loop.watches.get(path).expect("watch");
-            watch.reported_path.clone()
+            watch.reported_path.to_path_buf()
         };
         assert_eq!(reported(&event_loop, dir.path()), dir.path());
         assert_eq!(reported(&event_loop, &child), Path::new("reported-child"));
@@ -2226,7 +2226,7 @@ mod tests {
         assert!(child_watch.is_user_watch);
         assert!(!child_watch.user_is_recursive);
         assert!(!child_watch.is_recursive);
-        assert_eq!(child_watch.reported_path, PathBuf::from("reported-child"));
+        assert_eq!(*child_watch.reported_path, PathBuf::from("reported-child"));
         assert!(!event_loop.watches.contains_key(&grandchild));
 
         Ok(())

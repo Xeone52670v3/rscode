@@ -736,6 +736,10 @@ impl ExtensionHost {
         let mut listener = Listener::bind(&socket_path)?;
 
         let mut command = background_command(runtime.executable());
+        match std::env::current_exe() {
+            Ok(path) => command.env("VSCODE_EXEC_PATH", path),
+            Err(_) => command.env_remove("VSCODE_EXEC_PATH"),
+        };
         command
             .args(runtime.runtime_args())
             .args(options.extra_args)
@@ -991,14 +995,16 @@ mod linux_tests {
         parent.kill().unwrap();
         parent.wait().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while matches!(process_state(host), Some(state) if state != 'Z') && Instant::now() < deadline {
+        // 'X': the process is dead and its /proc entry about to go.
+        let running = |state: Option<char>| state.is_some_and(|state| !matches!(state, 'Z' | 'X'));
+        while running(process_state(host)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         let state = process_state(host);
-        if matches!(state, Some(state) if state != 'Z') {
+        if running(state) {
             let _ = Command::new("kill").args(["-9", &host.to_string()]).status();
         }
-        assert!(matches!(state, None | Some('Z')), "the host outlived its killed parent (state {state:?})");
+        assert!(!running(state), "the host outlived its killed parent (state {state:?})");
     }
 }
 

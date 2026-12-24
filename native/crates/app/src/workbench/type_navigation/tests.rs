@@ -24,6 +24,6 @@ fn typed_words_focus_the_next_row_with_that_prefix() {
 #[test]
 fn typed_words_match_a_compact_rows_folders() {
     let compressed = vec![(PathBuf::from("a"), "a".into()), (PathBuf::from("a/b"), "b".into()), (PathBuf::from("a/b/c"), "c".into())];
-    let row = Row { path: PathBuf::from("a/b/c"), name: "c".into(), depth: 1, is_dir: true, has_nests: false, expanded: false, is_new: false, compressed };
+    let row = Row { path: PathBuf::from("a/b/c"), name: "c".into(), depth: 1, is_dir: true, has_nests: false, is_nested: false, expanded: false, is_new: false, compressed };
     assert_eq!(type_navigation_target(&[explorer_label(&row)], None, "a/b", true), Some(0));
 }

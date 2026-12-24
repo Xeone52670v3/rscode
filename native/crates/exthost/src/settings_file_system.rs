@@ -123,6 +123,20 @@ mod tests {
         assert!(schema["properties"]["unwantedRecommendations"].is_object());
     }
 
+    /// desktop.contribution.ts `registerJSONSchemas`: argv.json's schema, which its language server stats before reading;
+    /// unserved, the editor warned on argv.json's first line (rscode#1294).
+    #[test]
+    fn the_argv_file_schema_is_stated_and_read_with_the_platform_s_flags() {
+        let settings = Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None);
+        let resource = Resource { scheme: "vscode".into(), authority: "schemas".into(), path: "/argv".into(), query: String::new() };
+        assert_eq!(stat(&settings, &resource, None).unwrap().file_type, FILE);
+        let schema: serde_json::Value = serde_json::from_slice(&read_file(&settings, &resource, None).unwrap()).unwrap();
+        assert_eq!((&schema["id"], &schema["additionalProperties"]), (&serde_json::json!("vscode://schemas/argv"), &serde_json::json!(false)));
+        assert_eq!(schema["properties"]["locale"]["type"], "string");
+        assert_eq!(schema["properties"]["password-store"].is_object(), cfg!(target_os = "linux"));
+        assert_eq!(schema["properties"]["enable-rdp-display-tracking"].is_object(), cfg!(windows));
+    }
+
     #[test]
     fn an_extension_s_contributions_change_the_schemas_it_extends() {
         let mut settings = Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None);

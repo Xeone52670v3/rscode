@@ -34,6 +34,8 @@ mod windows;
 use windows::Native;
 #[cfg(target_os = "windows")]
 pub use windows::{ClipView, Retained, View, place, supported};
+#[cfg(target_os = "linux")]
+pub use linux::set_popup_theme;
 
 thread_local! {
     /// Set during `did-keydown` dispatch. A forwarded key cannot repeat a chord or go back to the page on Linux.
@@ -658,6 +660,11 @@ fn font_ligatures(value: &Value) -> String {
         _ => "\"liga\" off, \"calt\" off".into(),
     }
 }
+
+/// Styles the views' own popups after the workbench's theme (linux.rs). A native view's tooltip and `<select>` list
+/// here are the OS's (WKWebView, WebView2), as a browser's are.
+#[cfg(not(target_os = "linux"))]
+pub fn set_popup_theme(_theme: &Theme) {}
 
 /// color.ts `Color.Format.CSS.format`: `#rrggbb` when opaque, else `rgba(…)` with the alpha to 2 decimals.
 pub fn css_color(color: gpui::Rgba) -> String {

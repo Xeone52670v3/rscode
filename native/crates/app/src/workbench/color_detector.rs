@@ -2,7 +2,7 @@
 //! extension providers (or the worker's default ones), each drawn as a small color box injected before its range;
 //! `_executeDocumentColorProvider` and `_executeColorPresentationProvider`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use futures::channel::oneshot;
@@ -13,7 +13,7 @@ use super::Workbench;
 use crate::commands::Outcome;
 use crate::default_document_colors::{compute_default_document_colors, default_color_presentations};
 use crate::editor::injected_text::{InjectedText, InjectionOwner, WrapWidth};
-use crate::editor::{OpenEditor, Position, char_column, utf16_column};
+use crate::editor::{OpenEditor, Position, char_column, utf16_column, valid_position};
 use crate::language_feature_debounce::FeatureDebounce;
 use crate::language_features::Candidate;
 
@@ -42,7 +42,10 @@ pub(super) struct EditorColors {
     pub(super) colors: Vec<ColorData>,
     /// `DecoratorLimitReporter.limited`: `editor.colorDecoratorsLimit` when the model has more colors.
     pub(super) limited: Option<usize>,
-    compute: Option<Task<()>>,
+    /// `_timeoutTimer`: the next computation, which has not read the text yet.
+    timer: Option<Task<()>>,
+    /// `_computePromise` of each computation that still runs, in the order they started.
+    computes: BTreeMap<u64, Task<()>>,
 }
 
 /// `IColorData`: a color, its range, and the provider that found it (`None`: the default provider).
@@ -52,6 +55,13 @@ pub(super) struct ColorData {
     pub end: Position,
     pub color: [f64; 4],
     pub handle: Option<u64>,
+}
+
+impl ColorData {
+    /// `getValueInRange` validates the range: lines deleted since the colors were found can hold its end.
+    pub(super) fn within(&self, lines: &[String]) -> ColorData {
+        ColorData { start: valid_position(lines, self.start), end: valid_position(lines, self.end), ..self.clone() }
+    }
 }
 
 impl Workbench {
@@ -94,12 +104,12 @@ impl Workbench {
     pub(super) fn color_detector_content_changed(&mut self, cx: &mut Context<Self>) {
         let Some(active) = self.editors.active() else { return };
         let model = active.model.clone();
-        let ids: Vec<u32> = self.color_detector.editors.iter().filter(|(_, detector)| detector.compute.is_none()).map(|(id, _)| *id).collect();
+        let ids: Vec<u32> = self.color_detector.editors.iter().filter(|(_, detector)| detector.timer.is_none()).map(|(id, _)| *id).collect();
         for model_id in ids {
             let Some(editor) = self.editors.editor_by_id(model_id) else { continue };
             if std::rc::Rc::ptr_eq(&editor.model, &model) && self.color_decorators_enabled(editor) {
                 let delay = self.color_detector.debounce.get(&self.color_debounce_key(editor));
-                self.begin_compute_colors(model_id, delay, cx);
+                self.compute_colors_after(delay, model_id, cx);
             }
         }
     }
@@ -110,10 +120,11 @@ impl Workbench {
         let Some(editor) = self.editors.editor_by_id(model_id) else { return };
         let enabled = self.color_decorators_enabled(editor);
         let detector = self.color_detector.editors.entry(model_id).or_default();
-        detector.compute = None;
+        detector.timer = None;
+        detector.computes.clear();
         detector.limited = None;
         if enabled {
-            self.begin_compute_colors(model_id, Duration::ZERO, cx);
+            self.compute_colors_after(Duration::ZERO, model_id, cx);
         }
     }
 
@@ -126,28 +137,35 @@ impl Workbench {
         self.suggest_setting(editor, "editor.colorDecorators") != json!(false)
     }
 
-    fn begin_compute_colors(&mut self, model_id: u32, delay: Duration, cx: &mut Context<Self>) {
-        let compute = cx.spawn(async move |workbench, cx| {
+    fn compute_colors_after(&mut self, delay: Duration, model_id: u32, cx: &mut Context<Self>) {
+        let timer = cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
-            let Ok(pending) = workbench.update(cx, |workbench, cx| {
-                let editor = workbench.editors.editor_by_id(model_id)?;
-                Some((workbench.find_color_data(editor, cx), workbench.color_debounce_key(editor)))
-            }) else {
-                return;
-            };
-            let Some((pending, key)) = pending else { return };
-            let started = cx.background_executor().now();
+            let _ = workbench.update(cx, |workbench, cx| workbench.begin_compute_colors(model_id, cx));
+        });
+        self.color_detector.editors.entry(model_id).or_default().timer = Some(timer);
+    }
+
+    fn begin_compute_colors(&mut self, model_id: u32, cx: &mut Context<Self>) {
+        let detector = self.color_detector.editors.entry(model_id).or_default();
+        detector.timer = None;
+        let serial = detector.computes.last_key_value().map_or(0, |(last, _)| last + 1);
+        let Some(editor) = self.editors.editor_by_id(model_id) else { return };
+        let (pending, key) = (self.find_color_data(editor, cx), self.color_debounce_key(editor));
+        let started = cx.background_executor().now();
+        let compute = cx.spawn(async move |workbench, cx| {
             let colors = pending.await.unwrap_or_default();
             let _ = workbench.update(cx, |workbench, cx| {
                 workbench.color_detector.debounce.update(&key, cx.background_executor().now() - started);
                 let Some(detector) = workbench.color_detector.editors.get_mut(&model_id) else { return };
-                detector.compute = None;
+                // An older computation that still runs would replace these colors with those of an older text.
+                detector.computes = detector.computes.split_off(&(serial + 1));
                 workbench.update_color_decorators(model_id, colors);
                 workbench.refresh_language_status(cx);
                 workbench.notify_editor_parts(Some(model_id), cx);
             });
         });
-        self.color_detector.editors.entry(model_id).or_default().compute = Some(compute);
+        // `beginCompute` lets an earlier computation end: a provider slower than the typing still shows its colors.
+        self.color_detector.editors.entry(model_id).or_default().computes.insert(serial, compute);
     }
 
     /// The debounce's key: the model with the providers for it.
@@ -160,7 +178,7 @@ impl Workbench {
 
     /// `_findColorData` with `ColorDataCollector`: every extension provider in reverse score order; the default
     /// provider with `editor.defaultColorDecorators` `always`, with `auto` only when none of them answered an array.
-    fn find_color_data(&self, editor: &OpenEditor, cx: &mut Context<Self>) -> oneshot::Receiver<Vec<ColorData>> {
+    fn find_color_data(&self, editor: &OpenEditor, cx: &Context<Self>) -> oneshot::Receiver<Vec<ColorData>> {
         let uri = editor.document().uri();
         let language = editor.document().language_id.clone();
         let candidate = Candidate { uri: &uri, language: &language };
@@ -169,7 +187,7 @@ impl Workbench {
         let enablement = enablement.as_str().unwrap_or("auto").to_owned();
         let lines = editor.document().lines.clone();
         let (sender, receiver) = oneshot::channel();
-        cx.spawn(async move |_, _| {
+        cx.background_spawn(async move {
             let mut colors = Vec::new();
             let mut found = false;
             if enablement == "always" {
@@ -257,8 +275,8 @@ impl Workbench {
     }
 
     /// `ColorDetector.getColorData`: the color whose range holds `position`.
-    pub(super) fn color_data_at(&self, editor: &OpenEditor, position: Position) -> Option<&ColorData> {
-        self.editor_colors(editor).iter().find(|color| color.start <= position && position <= color.end)
+    pub(super) fn color_data_at(&self, editor: &OpenEditor, position: Position) -> Option<ColorData> {
+        self.editor_colors(editor).iter().find(|color| color.start <= position && position <= color.end).map(|color| color.within(&editor.document().lines))
     }
 
     /// `_executeDocumentColorProvider`: `{ range, color: [r, g, b, a] }` of every color of a model.

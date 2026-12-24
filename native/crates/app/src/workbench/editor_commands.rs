@@ -17,7 +17,7 @@ use crate::commands::Outcome;
 use crate::editor::auto_closing::{self, AutoClose};
 use crate::editor::auto_indent::{AutoIndent, Strategy};
 use crate::editor::word_operations::{self, AutoClosing, WordClassifier, WordDelete};
-use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Selection, clipboard, commands, smart_select};
+use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Position, Selection, VerticalReveal, clipboard, commands, smart_select};
 
 type EditorCommand = fn(&mut OpenEditor) -> Option<ContentChanged>;
 
@@ -128,6 +128,38 @@ impl Workbench {
                 Outcome::done()
             });
         }
+        // coreCommands.ts `RevealLine`: scrolls the active editor to a 0-based `lineNumber` (number or numeric string)
+        // at `"top"`, `"center"`, `"bottom"`, or minimally (`Simple`), leaving cursors untouched (rscode#1227).
+        self.commands.register_with_constraints("revealLine", &[reveal_line_arguments], |workbench, args, _, cx| {
+            let Some(arg) = args.first() else {
+                return Outcome::error("revealLine requires an argument");
+            };
+            let Some(editor) = workbench.editors.active() else {
+                return Outcome::done();
+            };
+            let line = match arg.get("lineNumber") {
+                Some(Value::Number(number)) => number.as_f64().map_or(0, |n| n as i64),
+                Some(Value::String(text)) => parse_int_prefix(text),
+                _ => 0,
+            };
+            let last_line = editor.document().lines.len().saturating_sub(1);
+            let line = line.clamp(0, last_line as i64) as usize;
+            let last_col = crate::editor::cursor::line_len(&editor.document().lines, line);
+            let reveal = match arg.get("at").and_then(Value::as_str) {
+                Some("top") => VerticalReveal::Top,
+                Some("center") => VerticalReveal::Center,
+                Some("bottom") => VerticalReveal::Bottom,
+                _ => VerticalReveal::Simple,
+            };
+            if workbench.scroll_smoothly(cx, |editor, viewport| {
+                let left = editor.scroll.left;
+                editor.reveal_range(Position::new(line, 0), Position::new(line, last_col), reveal, viewport);
+                editor.scroll.left = left;
+            }) {
+                workbench.editor_scrolled(cx);
+            }
+            Outcome::done()
+        });
         for (id, command) in INDENTING_EDITOR_COMMANDS {
             self.commands.register(id, move |workbench, _, _, cx| {
                 if workbench.edit_blocked(false, cx) {
@@ -769,6 +801,32 @@ fn folding_arguments(args: &Value) -> bool {
     let Some(args) = args.as_object() else { return false };
     let wrong = |key: &str, right: fn(&Value) -> bool| args.get(key).is_some_and(|value| !right(value));
     !wrong("levels", Value::is_number) && !wrong("direction", Value::is_string) && !wrong("selectionLines", |lines| lines.as_array().is_some_and(|lines| lines.iter().all(Value::is_number)))
+}
+
+/// coreCommands.ts `isRevealLineArgs`: an object with a number or string `lineNumber`, and an optional string `at`.
+fn reveal_line_arguments(args: &Value) -> bool {
+    let Some(args) = args.as_object() else { return false };
+    args.get("lineNumber").is_some_and(|line| line.is_number() || line.is_string()) && args.get("at").is_none_or(Value::is_string)
+}
+
+/// Leading integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine` (base 16
+/// after `0x`/`0X`, else base 10) with saturating overflow so large positive prefixes still clamp to the last line.
+fn parse_int_prefix(text: &str) -> i64 {
+    let trimmed = text.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}');
+    let negative = trimmed.starts_with('-');
+    let sign = (negative || trimmed.starts_with('+')) as usize;
+    let body = &trimmed[sign..];
+    let (radix, rest) = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) if hex.starts_with(|c: char| c.is_ascii_hexdigit()) => (16, hex),
+        _ => (10, body),
+    };
+    let digits = rest.find(|c: char| !c.is_digit(radix)).unwrap_or(rest.len());
+    if digits == 0 {
+        return 0;
+    }
+    let prefix = &rest[..digits];
+    let parsed = if negative { format!("-{prefix}") } else { prefix.to_owned() };
+    i64::from_str_radix(&parsed, radix).unwrap_or(if negative { i64::MIN } else { i64::MAX })
 }
 
 #[cfg(test)]

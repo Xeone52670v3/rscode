@@ -327,7 +327,7 @@ impl Workbench {
         let &(_, change) = widget.deleted_zones.iter().find(|(zone, _)| *zone == id)?;
         let original = self.quick_diff_original(widget)?;
         let mapping = &widget.diff.changes[change];
-        Some(self.deleted_lines(original, mapping.original, mapping, false, self.editors.viewport.line_height, content_left))
+        Some(self.deleted_lines(original, mapping.original, mapping, false, self.editors.viewport.line_height, content_left, editor.scroll.left))
     }
 
     /// The original model of the shown quick diff.
@@ -728,11 +728,74 @@ mod tests {
                 quick_diffs.push(QuickDiff { id: id.into(), label: "Git".into(), kind, original: crate::diff_editor::Side { scheme, path } });
             }
             let generation = Some(workbench.quick_diffs.generation);
-            let entry = super::super::quick_diff::Entry { quick_diffs, generation, ..Default::default() };
+            let model = std::rc::Rc::downgrade(&workbench.editors.active().unwrap().model);
+            let entry = super::super::quick_diff::Entry { model, quick_diffs, generation, ..Default::default() };
             workbench.quick_diffs.entries.insert(("file".into(), file.clone()), entry);
             workbench.update_quick_diff(cx);
         });
+        cx.run_until_parked();
         (workbench, cx)
+    }
+
+    /// quickDiffModel.ts `_diffDelayer`: a diff waits 200 ms after the last edit; until then the changes move with the
+    /// text, and formatting the modified lines diffs the text as it is.
+    #[gpui::test]
+    fn an_edit_is_diffed_once_the_typing_rests(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "rests", "one\nTWO\nthree", &[("", "one\ntwo\nthree", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let lines = |changes: &[QuickDiffChange]| changes.iter().map(|change| (change.start, change.end)).collect::<Vec<_>>();
+        let drawn = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| lines(workbench.quick_diff_changes(workbench.editors.active().unwrap())));
+        assert_eq!(drawn(cx), [(2, 2)]);
+        for text in ["ze", "ro\n"] {
+            workbench.update(cx, |workbench, cx| {
+                workbench.editors.active_mut().unwrap().type_text(text).unwrap();
+                workbench.update_quick_diff(cx);
+            });
+            cx.executor().advance_clock(std::time::Duration::from_millis(150));
+            cx.run_until_parked();
+        }
+        assert_eq!(drawn(cx), [(3, 3)], "the second edit started the wait again");
+        assert_eq!(workbench.read_with(cx, |workbench, _| lines(&workbench.quick_diff_line_changes(workbench.editors.active().unwrap()).unwrap())), [(1, 1), (3, 3)]);
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(drawn(cx), [(1, 1), (3, 3)]);
+    }
+
+    #[gpui::test]
+    fn an_action_with_more_edits_than_the_log_holds_is_diffed_at_once(cx: &mut gpui::TestAppContext) {
+        let text = |changed: &str| format!("{}{changed}\n{}", "a\n".repeat(2200), "b\n".repeat(500));
+        let (workbench, cx) = quick_diff_window(cx, "log", &text("TWO"), &[("", &text("two"), QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let last = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diff_changes(workbench.editors.active().unwrap()).last().map(|change| (change.start, change.end)));
+        assert_eq!(last(cx), Some((2201, 2201)));
+        workbench.update(cx, |workbench, cx| {
+            let every_other_line = (0..1100).map(|line| (Position::new(line * 2, 0), Position::new(line * 2 + 1, 0), String::new(), false)).collect();
+            workbench.editors.active_mut().unwrap().execute_edits(every_other_line, None, crate::editor::EditReason::Unknown("test")).unwrap();
+            workbench.update_quick_diff(cx);
+        });
+        assert_eq!(last(cx), Some((1602, 1602)), "until then the change stays on the lines there are");
+        cx.run_until_parked();
+        assert_eq!(last(cx), Some((1101, 1101)));
+    }
+
+    /// quickDiffModelService: each text model has its own quick diff model, so a file that closed and opened again with
+    /// other text has none of the old marks, though an extension follows it and its version is 1 again.
+    #[gpui::test]
+    fn a_file_opened_again_has_no_marks_of_its_old_text(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "again", "one\nTWO\nthree", &[("", "one\ntwo\nthree", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let drawn = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diff_changes(workbench.editors.active().unwrap()).len());
+        assert_eq!(drawn(cx), 1);
+        let file = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.handle_quick_diff_request("$createSourceControlDiffInformation", &[json!(3), exthost::scan::file_uri(&file)], cx));
+            drop(workbench.execute_command("workbench.action.closeActiveEditor", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        std::fs::write(&file, "one\ntwo\nthree").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.editors.active().is_none());
+            workbench.open_file(file.clone(), true, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn(cx), 0);
     }
 
     #[gpui::test]

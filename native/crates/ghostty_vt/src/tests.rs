@@ -96,6 +96,30 @@ fn queries_get_xterm_js_replies() {
     assert_eq!(reply, "\x1b[?1;2c\x1b[>0;276;0c\x1bP>|xterm.js(6.1.0-beta.337)\x1b\\\x1b[1;1R\x1b[4;384;640t");
 }
 
+/// InputHandler.ts `kittyKeyboardPush`, `kittyKeyboardQuery` and `kittyKeyboardPop`, and the flags per screen.
+#[test]
+fn kitty_keyboard_flags_follow_the_program_and_the_option() {
+    let mut term = term(80, 24);
+    assert_eq!(term.kitty_keyboard_flags(), 0);
+    term.advance(b"\x1b[>5u\x1b[?u");
+    assert_eq!((term.kitty_keyboard_flags(), term.take_effects().pty_write), (5, b"\x1b[?5u".to_vec()));
+    term.advance(b"\x1b[?1049h");
+    assert_eq!(term.kitty_keyboard_flags(), 0, "the alternate screen has its own flags");
+    term.advance(b"\x1b[?1049l");
+    assert_eq!(term.kitty_keyboard_flags(), 5);
+    term.set_options(Config { kitty_keyboard: false, ..Config::default() });
+    term.advance(b"\x1b[?u\x1b[?25$p");
+    assert_eq!((term.kitty_keyboard_flags(), term.take_effects().pty_write), (0, b"\x1b[?25;1$y".to_vec()), "only the kitty query goes unanswered");
+    term.set_options(Config::default());
+    term.advance(b"\x1b[<u");
+    assert_eq!(term.kitty_keyboard_flags(), 0);
+    term.set_options(Config { kitty_keyboard: false, ..Config::default() });
+    term.advance(b"\x1b[>1u");
+    assert_eq!(term.kitty_keyboard_flags(), 0);
+    term.set_options(Config::default());
+    assert_eq!(term.kitty_keyboard_flags(), 1, "turned on, what the running program asked for applies");
+}
+
 #[test]
 fn bell_title_and_modes_are_reported() {
     let mut term = term(10, 2);

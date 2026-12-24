@@ -540,9 +540,10 @@ impl Workbench {
     }
 
     /// keybindingService.ts's window `KEY_UP` listener.
-    pub(super) fn key_up(&mut self, event: &gpui::KeyUpEvent, cx: &mut Context<Self>) {
+    pub(super) fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &Window, cx: &mut Context<Self>) {
         self.reset_keybinding_hold_mode(cx);
         self.single_modifier_key_up(&event.keystroke);
+        self.terminal_key_up(&event.keystroke, window, cx);
     }
 
     /// `_resetKeybindingHoldMode`, on every key up.

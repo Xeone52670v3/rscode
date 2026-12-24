@@ -4984,6 +4984,8 @@
 			"openLogsFolder": "Buka Folder Log"
 		},
 		"vs/workbench/contrib/markers/browser/markers.contribution": {
+			"copyMarker": "Salin",
+			"copyMessage": "Salin Pesan",
 			"miMarker": "&&Masalah",
 			"noProblems": "Tidak Ada Masalah",
 			"problems": "Masalah",

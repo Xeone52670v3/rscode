@@ -467,7 +467,7 @@ impl Workbench {
     /// with the other selected repositories after it.
     pub(super) fn show_scm_source_control_menu(&mut self, provider: u64, selection: Vec<u64>, position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(provider) = self.scm.model.provider(provider) else { return };
-        let mut context = self.scm_context(provider, None, None, window);
+        let mut context = Self::scm_repository_context_from(&self.key_context(window), provider);
         let kind = self.setting("terminal.sourceControlRepositoriesKind");
         context.insert("config.terminal.sourceControlRepositoriesKind".into(), json!(kind.as_str().unwrap_or("integrated")));
         context.insert_if_absent("remoteName".into(), json!(""));

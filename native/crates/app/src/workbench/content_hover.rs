@@ -326,6 +326,12 @@ impl Workbench {
             }
             return;
         };
+        // The listener the editor's last frame saved runs until the next frame: an editor closed since then has no
+        // listeners upstream, so its move does nothing (#1501). Checked before `with_code_editor`, which would park
+        // an area for it.
+        if self.editors.editor_by_id(model_id).is_none() {
+            return;
+        }
         self.with_code_editor(model_id, |workbench| {
             let target = match workbench.active_editor_text_at(origin, event.position, window) {
                 (line, visible, true) => MouseTarget::Text { line, visible },
@@ -343,7 +349,8 @@ impl Workbench {
         self.content_hover.reschedule = None;
         self.content_hover.last_move = None;
         let mouse = mouse.map(f32::from);
-        let on_widget = self.content_hover.widget_bounds.get().is_some_and(|bounds| self.content_hover.shown.is_some() && bounds.contains(&mouse));
+        // The measuring canvas fills the padding box; the widget also receives events on its 1px border.
+        let on_widget = self.content_hover.widget_bounds.get().is_some_and(|bounds| self.content_hover.shown.is_some() && bounds.dilate(1.).contains(&mouse));
         if on_widget || self.content_hover.resize.is_some() || self.content_hover_focused(window) {
             return;
         }
@@ -856,7 +863,7 @@ impl Workbench {
             // hoverColorPickerParticipant.ts `computeAsync`: the color decoration at the anchor.
             let position = Position::new(anchor.line, anchor.start);
             if self.color_hover_allowed(editor, source)
-                && let Some(data) = self.color_data_at(editor, position).cloned()
+                && let Some(data) = self.color_data_at(editor, position)
             {
                 color_hover = Some((data.start, data.end, self.create_color_hover(editor, &data, cx)));
             }
@@ -1073,7 +1080,7 @@ pub(super) fn markdown_link_targets(contents: &[Value]) -> Vec<String> {
     let mut targets = Vec::new();
     for content in contents.iter().filter(|content| !crate::markdown::is_empty(content)) {
         let mut blocks = crate::markdown::parse(&crate::markdown::MarkdownString::from_value(content));
-        targets.extend(super::hover::link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.clone()));
+        targets.extend(super::hover::link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.as_deref().map(str::to_owned)));
     }
     targets
 }

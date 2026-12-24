@@ -131,6 +131,7 @@ fn quit_reaps_hosts_paused_during_startup() {
         let entry = dir.join("paused.cjs");
         std::fs::write(&entry, r#"
             require('fs').writeFileSync(process.env.MARKER + '.editor', process.env.VSCODE_PID ?? '');
+            require('fs').writeFileSync(process.env.MARKER + '.exec', process.env.VSCODE_EXEC_PATH ?? '');
             const paused = () => require('fs').writeFileSync(process.env.MARKER, String(process.pid));
             if (process.env.PHASE === 'connect') {
                 paused();
@@ -173,6 +174,7 @@ fn quit_reaps_hosts_paused_during_startup() {
         assert!(start.join().unwrap().is_err(), "shutdown cancels the startup");
         assert!(!alive(pid), "the session reaped its paused host");
         assert_eq!(read(&dir, "pid.editor"), std::process::id().to_string());
+        assert_eq!(read(&dir, "pid.exec"), std::env::current_exe().unwrap().to_string_lossy());
         std::fs::remove_dir_all(&dir).unwrap();
         return;
     }
@@ -180,6 +182,7 @@ fn quit_reaps_hosts_paused_during_startup() {
     for phase in ["connect", "ready", "initialized"] {
         for closing_window in [false, true] {
             let mut command = Command::new(std::env::current_exe().unwrap());
+            command.env("VSCODE_EXEC_PATH", "stale-editor");
             if closing_window {
                 command.env("RSCODE_TEST_CLOSE_WINDOW", "1");
             }

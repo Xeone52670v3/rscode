@@ -164,6 +164,15 @@ fn includes_with_tilde() {
 }
 
 #[test]
+fn home_path_glob_characters_stay_literal() {
+    let home = fix_path("/users/sam[1]");
+    let workspace = Workspace { folders: &[], single_folder: false, home: Some(&home) };
+    let project = fix_path("/users/sam[1]/project");
+    assert_eq!(parse_search_paths("~/project", &workspace).unwrap(), paths(vec![search_path(&project, &[])]));
+    assert_eq!(parse_search_paths("~/project/**/*.rs", &workspace).unwrap(), paths(vec![search_path(&project, &["**/*.rs", "**/*.rs/**"])]));
+}
+
+#[test]
 fn a_missing_folder_names_the_folder() {
     let folders = [WorkspaceFolder { path: Path::new(ROOT_1), name: "root1" }, WorkspaceFolder { path: Path::new("/project/root2"), name: "root2" }];
     let workspace = Workspace { folders: &folders, single_folder: false, home: None };

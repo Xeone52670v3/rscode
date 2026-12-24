@@ -59,9 +59,11 @@ pub(crate) struct CommandLine {
 }
 
 impl CommandLine {
-    /// windowsMainService.ts `doOpen`: `--remove` needs a window to remove from (none on the first start, or after the
-    /// last one closed); without one the folders open as workspaces.
+    /// windowsMainService.ts `open`: `--add` and `--remove` need a window to add to or remove from (none on the first
+    /// start, or after the last one closed); without one the folders open as workspaces.
     pub fn without_window(&mut self) {
+        let added = std::mem::take(&mut self.folders_to_add);
+        self.workspaces.extend(added);
         let removed = std::mem::take(&mut self.folders_to_remove);
         self.workspaces.extend(removed);
         let removed = std::mem::take(&mut self.folder_uris_to_remove);

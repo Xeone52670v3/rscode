@@ -374,6 +374,8 @@ impl Workbench {
     /// `getCodeActionProviders` and the `$provideCodeActions` calls of the model's providers that may answer the
     /// filter's kinds; an automatic request leaves out notebook providers.
     fn code_action_calls(&self, editor: &OpenEditor, range: Value, trigger: &Trigger) -> Vec<(u64, oneshot::Receiver<Result<Value, Value>>, Value)> {
+        // An extension's range (`_executeCodeActionProvider`) or a stale marker's can end past the model.
+        let range = validate_range(&editor.document().lines, &range);
         let uri = editor.document().uri();
         let language = editor.document().language_id.clone();
         let candidate = Candidate { uri: &uri, language: &language };
@@ -1302,6 +1304,37 @@ fn selection_unless_whitespace_enclosed(editor: &OpenEditor, trigger: &Trigger, 
     let before = if column == 0 { None } else { chars.next() };
     let enclosed = before.is_none_or(char::is_whitespace) && chars.next().is_none_or(char::is_whitespace);
     (!enclosed).then_some(selection)
+}
+
+/// textModel.ts `validateRange`, as codeAction.ts `_executeCodeActionProvider` applies it: each 1-based line and
+/// UTF-16 column of `range`, and of a selection's anchor and head, kept inside the model.
+fn validate_range(lines: &[String], range: &Value) -> Value {
+    let mut range = range.clone();
+    for (line, column) in [("startLineNumber", "startColumn"), ("endLineNumber", "endColumn"), ("selectionStartLineNumber", "selectionStartColumn"), ("positionLineNumber", "positionColumn")] {
+        if range.get(line).is_none() {
+            continue;
+        }
+        let (line_number, column_number) = validate_position(lines, range[line].as_f64().unwrap_or(1.), range[column].as_f64().unwrap_or(1.));
+        range[line] = json!(line_number);
+        range[column] = json!(column_number);
+    }
+    range
+}
+
+/// textModel.ts `_validatePosition`: a line before the first is the model's start, after the last its end; a
+/// column stays between 1 and the line's max column.
+fn validate_position(lines: &[String], line: f64, column: f64) -> (usize, usize) {
+    let max_column = |line: usize| lines.get(line - 1).map_or(0, |text| text.encode_utf16().count()) + 1;
+    let line_count = lines.len().max(1);
+    if !(line >= 1.) {
+        return (1, 1);
+    }
+    if line > line_count as f64 {
+        return (line_count, max_column(line_count));
+    }
+    let line = line.floor() as usize;
+    let column = if column >= 1. { (column.floor() as usize).min(max_column(line)) } else { 1 };
+    (line, column)
 }
 
 /// `ISelection` with 1-based UTF-16 columns.

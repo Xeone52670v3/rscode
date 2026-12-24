@@ -239,7 +239,7 @@ impl FolderOptions {
             use_ignore_files_parent: !folder_query.disregard_parent_ignore_files,
             use_ignore_files_global: !folder_query.disregard_global_ignore_files,
             follow_symlinks: !folder_query.ignore_symlinks,
-            encoding: folder_query.file_encoding.clone().unwrap_or_default(),
+            encoding: folder_query.file_encoding.as_deref().map(files::encoding::to_canonical_name).unwrap_or_default(),
             ignore_glob_case: query.ignore_glob_case,
             exclude_exceptions,
             nested_folders,
@@ -1009,6 +1009,29 @@ mod tests {
             ignore_glob_case: false,
             exclude_exceptions: Vec::new(),
             nested_folders: Vec::new(),
+        }
+    }
+
+    /// NativeTextSearchManager passes canonical encoding names to ripgrep, leaving UTF-8 implicit.
+    #[test]
+    fn rg_args_use_canonical_folder_encodings() {
+        let pattern = PatternInfo { pattern: "test".into(), ..Default::default() };
+        let cases = [
+            ("windows1252", Some("windows-1252")),
+            ("windows-1252", Some("windows-1252")),
+            ("utf16le", Some("utf-16le")),
+            ("utf16be", Some("utf-16be")),
+            ("euckr", Some("euc-kr")),
+            ("shiftjis", Some("shift-jis")),
+            ("utf8bom", None),
+            ("utf8", None),
+        ];
+        for (encoding, expected) in cases {
+            let folder = FolderQuery { file_encoding: Some(encoding.into()), ..Default::default() };
+            let options = FolderOptions::new(&Query::default(), &folder);
+            let args = rg_args(&pattern, &options, None, 0, None);
+            let label = args.windows(2).find(|pair| pair[0] == "--encoding").map(|pair| pair[1].as_str());
+            assert_eq!(label, expected, "{encoding}");
         }
     }
 

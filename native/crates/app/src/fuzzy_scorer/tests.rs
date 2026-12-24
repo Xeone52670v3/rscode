@@ -147,6 +147,93 @@ fn score_non_fuzzy() {
         assert_eq!(do_score(target, "eo", Some(false)).0, 0);
 }
 
+/// `score_fuzzy` without its shortcuts: no early return, new buffers, every cell of the matrix.
+fn score_fuzzy_whole_matrix(target: &str, query: &str, query_lower: &str, allow_non_contiguous_matches: bool) -> FuzzyScore {
+    let target: Vec<char> = target.chars().collect();
+    let query: Vec<char> = query.chars().collect();
+    let query_lower: Vec<char> = query_lower.chars().collect();
+    if query.is_empty() || target.len() < query.len() {
+        return (NO_MATCH, vec![]);
+    }
+    let target_lower: Vec<char> = target.iter().copied().map(lower_char).collect();
+    let query_length = query.len();
+    let target_length = target.len();
+    let mut scores = vec![0i32; query_length * target_length];
+    let mut matches = vec![0i32; query_length * target_length];
+    for query_index in 0..query_length {
+        let query_index_offset = query_index * target_length;
+        for target_index in 0..target_length {
+            let current_index = query_index_offset + target_index;
+            let left_score = if target_index > 0 { scores[current_index - 1] } else { 0 };
+            let diag_index = (query_index > 0 && target_index > 0).then(|| current_index - target_length - 1);
+            let diag_score = diag_index.map_or(0, |index| scores[index]);
+            let matches_sequence_length = diag_index.map_or(0, |index| matches[index]);
+            let score = if diag_score == 0 && query_index > 0 {
+                0
+            } else {
+                compute_char_score(query[query_index], query_lower[query_index], &target, &target_lower, target_index, matches_sequence_length)
+            };
+            let is_valid_score = score != 0 && diag_score + score >= left_score;
+            if is_valid_score && (allow_non_contiguous_matches || query_index > 0 || target_lower[target_index..].starts_with(&query_lower)) {
+                matches[current_index] = matches_sequence_length + 1;
+                scores[current_index] = diag_score + score;
+            } else {
+                matches[current_index] = NO_MATCH;
+                scores[current_index] = left_score;
+            }
+        }
+    }
+    let mut positions = vec![];
+    let mut query_index = query_length as isize - 1;
+    let mut target_index = target_length as isize - 1;
+    while query_index >= 0 && target_index >= 0 {
+        let current_index = query_index as usize * target_length + target_index as usize;
+        if matches[current_index] == NO_MATCH {
+            target_index -= 1;
+        } else {
+            positions.push(target_index as usize);
+            query_index -= 1;
+            target_index -= 1;
+        }
+    }
+    positions.reverse();
+    (scores[query_length * target_length - 1], positions)
+}
+
+#[test]
+fn score_fuzzy_gives_the_scores_and_positions_of_the_whole_matrix() {
+    // The long targets come first: a shorter one after them must not read what they left in the kept buffers.
+    let targets = [
+        "src/vs/workbench/contrib/search/browser/anythingQuickAccess.ts",
+        "src\\vs\\HelLo-World_Test File.TS",
+        "docs/İstanbul/straße_STRASSE.ẞ.md",
+        "\u{212a}elvin/ΣΊΣΥΦΟΣ/日本語/É.é.ts",
+        "NullPointerException.java",
+        "ede",
+        "aaaa",
+        "É",
+        "a",
+        "",
+    ];
+    let queries = [
+        "", "a", "aa", "aaaaa", "de", "ede", "ed", "ts", "TS", "/", "\\", "src/vs", "s\\v", "vs/ts", "sch/brow", "anythingquickaccess", "NPE", "npe", "HW", "hello-world", "_t", " f", "zz", "sz",
+        "İ", "i", "İs", "i\u{307}", "ß", "ẞ", "ss", "ße_s", "k", "\u{212a}", "kelvin", "Σ", "σ", "ς", "σφ", "日", "日語", "é", "É", "é.t", "tsÉ",
+        "a query longer than every one of the targets above, so there is no room for it in any of them",
+    ];
+    for target in targets {
+        for query in queries {
+            let query_lower = query.to_lowercase();
+            for allow_non_contiguous_matches in [true, false] {
+                assert_eq!(
+                    score_fuzzy(target, query, &query_lower, allow_non_contiguous_matches),
+                    score_fuzzy_whole_matrix(target, query, &query_lower, allow_non_contiguous_matches),
+                    "{query:?} in {target:?}, non contiguous matches: {allow_non_contiguous_matches}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn scoreitem_matches_are_proper() {
         let mut res = score_item(None, "something", true, RESOURCE);

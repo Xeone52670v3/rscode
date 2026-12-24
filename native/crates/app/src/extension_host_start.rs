@@ -221,7 +221,9 @@ fn run_extension_host(
                 Some(port) => (Runtime::Node, host_debug.node_args(port)),
                 None => (runtime, Vec::new()),
             };
-            ExtensionHost::start(HostOptions { runtime, entry: &entry, extra_env: host_debug.env.into_iter().chain(files::unc::utility_process_env()).collect(), extra_args, inbox }, &init)?
+            let nls = crate::nls::extension_host_env(exthost::language_packs::nls());
+            let extra_env = std::iter::once(nls).chain(host_debug.env).chain(files::unc::utility_process_env()).collect();
+            ExtensionHost::start(HostOptions { runtime, entry: &entry, extra_env, extra_args, inbox }, &init)?
         }
         #[cfg(test)]
         HostProcess::Silent(opened) => {

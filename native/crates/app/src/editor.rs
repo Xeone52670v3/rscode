@@ -72,7 +72,7 @@ pub use comment::LineCommentKind;
 pub use lines_operations::CaseTransform;
 pub use cursor::{Position, Selection, column_from_visible};
 use folding::{FoldingMarkers, FoldingModel};
-pub use edit::{ContentChange, ContentChanged, CursorEdit, EditReason, History, Pasted, Replace, char_column, end_of, selections_after, text_between, utf16_column};
+pub use edit::{ContentChange, ContentChanged, CursorEdit, EditReason, History, Pasted, Replace, char_column, end_of, selections_after, text_between, utf16_column, valid_position};
 pub use multicursor::{ANNOUNCES_CURSOR_CHANGE, ColumnSelectData, Reveal};
 pub use snippet::{SnippetText, expand as expand_snippet};
 pub use view::{LINE_HEIGHT, Scrollbar, VERTICAL_SCROLLBAR_WIDTH, VerticalReveal, Viewport};
@@ -211,6 +211,13 @@ impl TextDocument {
 
     pub fn is(&self, scheme: &str, path: &Path) -> bool {
         self.scheme == scheme && self.path == path
+    }
+
+    /// For a Windows file tab, URI.toString folds the UNC host but preserves the share and file path.
+    pub fn matches_tab_resource(&self, scheme: &str, path: &Path) -> bool {
+        self.is(scheme, path) || cfg!(windows) && scheme == "file" && self.scheme == scheme
+            && matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::UNC(..)))
+            && self.uri_string() == uri_string(scheme, path)
     }
 
     /// uriIdentityService.ts `extUri.isEqual` for the disk, which has no PathCaseSensitive: a path in any case.
@@ -559,16 +566,21 @@ pub fn word_definition_source<'a>(languages: &'a Languages, language: &str) -> (
     languages.rules(language).and_then(|rules| rules.word_pattern_source.as_ref()).map_or((in_place_replace::DEFAULT_WORD_REGEXP_SOURCE, ""), |(pattern, flags)| (pattern, flags))
 }
 
-/// `_wordenize` (textModelSync.impl.ts): the char ranges of the matches of `pattern` in `line`, up to the first
-/// empty one.
+/// `pattern_word_bytes` in chars.
 pub fn pattern_words(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>> {
+    pattern_word_bytes(pattern, line).into_iter().map(|word| line[..word.start].chars().count()..line[..word.end].chars().count()).collect()
+}
+
+/// `_wordenize` (textModelSync.impl.ts): the byte ranges of the matches of `pattern` in `line`, up to the first
+/// empty one.
+pub fn pattern_word_bytes(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>> {
     // Not `find_iter`: it skips the empty match right after a word, where `exec` returns it.
     let mut words = Vec::new();
     let mut region = onig::Region::new();
     let mut from = 0;
     while pattern.search_with_options(line, from, line.len(), onig::SearchOptions::SEARCH_OPTION_NONE, Some(&mut region)).is_some() {
         let Some((start, end)) = region.pos(0).filter(|(start, end)| start < end) else { break };
-        words.push(line[..start].chars().count()..line[..end].chars().count());
+        words.push(start..end);
         from = end;
     }
     words
@@ -895,6 +907,8 @@ pub struct OpenEditor {
     pub sticky_outline: Option<(sticky_scroll::StickyElement, Option<String>)>,
     /// The editor's scroll position in pixels, kept with the editor like its view state.
     pub scroll: Scroll,
+    /// A line to center once the editor has a size, when it opened in a group without one.
+    pub reveal_after_layout: Option<Position>,
     /// The widest line drawn so far, in pixels: the content width grows with it and never shrinks.
     max_line_width: f32,
     pub view_zones: Vec<view_zones::ViewZone>,
@@ -951,7 +965,8 @@ impl TextModel {
 
     /// The replaces made since `version`, as (start, end, new end), or `None` when the log no longer reaches back.
     pub(crate) fn edits_since(&self, version: u32) -> Option<impl Iterator<Item = (Position, Position, Position)> + '_> {
-        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first <= version);
+        // A full log can have lost the first edits of its oldest version: one action makes all its edits in one version.
+        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first < version || *first == version && self.edits.len() < edit::MAX_LOGGED_EDITS);
         logged.then(|| self.edits.iter().filter(move |(edit_version, ..)| *edit_version >= version).map(|&(_, start, end, new_end, _)| (start, end, new_end)))
     }
 }
@@ -971,7 +986,7 @@ impl OpenEditor {
             let model = model.borrow();
             (model.version_id, word_wrap::WordWrap::new(&model.document.lines, model.document.too_large_for_tokenization))
         };
-        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
+        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), reveal_after_layout: None, max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
         editor.refresh_highlights();
         editor.refresh_folding_ranges();
         editor
@@ -1023,6 +1038,7 @@ pub struct GroupState {
     pub viewport: Viewport,
     unicode_banner_closed: bool,
     diff_part_width: Rc<Cell<f32>>,
+    diff_split_ratio: Rc<Cell<Option<f32>>>,
 }
 
 impl GroupState {
@@ -1103,8 +1119,8 @@ pub struct EditorGroup {
     pub viewport: Viewport,
     /// The width of the group's diff or multi diff editor, as last laid out.
     pub diff_part_width: Rc<Cell<f32>>,
-    /// A line to center once the code editor has its first size: a diff opened before any editor showed (`revealFirstDiff`).
-    pub reveal_after_layout: Option<Position>,
+    /// diffEditorSash.ts `SashLayout.sashRatio` of the group's diff editor: the split the user dragged it to.
+    pub diff_split_ratio: Rc<Cell<Option<f32>>>,
     /// unicodeHighlighter.ts `_bannerClosed`: the banner was closed for the model the code editor shows.
     pub unicode_banner_closed: bool,
     /// The diff editors among `editors`, by their entry's model id: each shows two models found with `model`.
@@ -1476,6 +1492,15 @@ impl EditorGroup {
         self.activate(index);
     }
 
+    /// The file of an editor placeholder, read again: its editors in every group show `document` where they are.
+    pub fn resolve_placeholder(&mut self, document: TextDocument) {
+        let resolved = OpenEditor::new(document, false, 0, self.undo_redo.clone());
+        let is_placeholder = |editor: &OpenEditor| editor.document().is(&resolved.document().scheme, &resolved.document().path);
+        for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {
+            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(resolved.model.clone(), editor.preview, editor.model_id) };
+        }
+    }
+
     /// `replaceEditors`: the editor at `index` shows `model`, in the old editor's place in the tabs and the recency order.
     pub fn replace_model(&mut self, index: usize, model: SharedModel) {
         self.next_model_id += 1;
@@ -1578,7 +1603,11 @@ impl EditorGroup {
     /// The group whose side by side editor shows the secondary group `side`.
     pub fn side_group_owner(&self, side: u32) -> Option<u32> {
         let (entry, _) = self.side_by_sides.iter().find(|(_, group)| **group == side)?;
-        let owns = |editors: &[OpenEditor]| editors.iter().any(|editor| editor.model_id == *entry);
+        self.group_of_tab(*entry)
+    }
+
+    pub fn group_of_tab(&self, tab: u32) -> Option<u32> {
+        let owns = |editors: &[OpenEditor]| editors.iter().any(|editor| editor.model_id == tab);
         if owns(&self.editors) {
             return Some(self.id);
         }
@@ -1589,7 +1618,7 @@ impl EditorGroup {
     pub fn add_side_group(&mut self, entry: u32) -> u32 {
         self.next_group_id += 1;
         let id = self.next_group_id;
-        self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default() });
+        self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() });
         self.side_by_sides.insert(entry, id);
         id
     }
@@ -1641,6 +1670,7 @@ impl EditorGroup {
         std::mem::swap(&mut self.viewport, &mut group.viewport);
         std::mem::swap(&mut self.unicode_banner_closed, &mut group.unicode_banner_closed);
         std::mem::swap(&mut self.diff_part_width, &mut group.diff_part_width);
+        std::mem::swap(&mut self.diff_split_ratio, &mut group.diff_split_ratio);
         self.other_groups.push(group);
         self.group_mru.retain(|group| *group != id);
         self.group_mru.insert(0, previous);
@@ -1662,7 +1692,7 @@ impl EditorGroup {
     /// A group outside the grid (the panel's or the modal part's), made on first use.
     pub fn ensure_detached_group(&mut self, id: u32) {
         if self.id != id && self.group(id).is_none() {
-            self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default() });
+            self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() });
         }
     }
 
@@ -1671,7 +1701,7 @@ impl EditorGroup {
     pub fn add_group(&mut self, copy_active: bool) -> u32 {
         self.next_group_id += 1;
         let id = self.next_group_id;
-        let mut group = GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default() };
+        let mut group = GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() };
         if let Some(mut copy) = copy_active.then(|| self.copy_active()).flatten() {
             let source = self.active_tab().expect("copied from the active tab").model_id;
             self.copy_side_by_side(source, copy.model_id);

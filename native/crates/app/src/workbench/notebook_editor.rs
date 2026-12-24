@@ -1051,6 +1051,7 @@ impl Workbench {
     pub(super) fn restore_notebook_view_state(&mut self, tab: u32) {
         let Some(editor) = self.host.notebooks.editor(tab) else { return };
         let Some(model) = self.host.notebooks.model(&editor.notebook) else { return };
+        let view = self.notebook_views.views.entry(tab).or_default();
         let Some(state) = self.notebook_views.view_states.load(&model.uri_string()) else { return };
         let cells: Vec<(u64, Value)> = model.cells.iter().map(|cell| (cell.handle, cell.uri.clone())).collect();
         let focus = state["focus"].as_u64().map(|focus| focus as usize).filter(|focus| *focus < cells.len()).unwrap_or(0);
@@ -1058,7 +1059,6 @@ impl Workbench {
             editor.focus = focus;
             editor.selections = vec![(focus, focus + 1)];
         }
-        let view = self.notebook_views.views.entry(tab).or_default();
         view.scroll_top = state["scrollPosition"]["top"].as_f64().unwrap_or(0.) as f32;
         view.editing = cells.iter().filter(|(handle, _)| state["editingCells"][handle.to_string()] == true).map(|(handle, _)| *handle).collect();
         view.restore_editor_focus = state["editorFocused"] == true;
@@ -1500,7 +1500,7 @@ impl Workbench {
         let handle = cell.handle;
         let inactive = !self.editors.active().is_some_and(|active| std::ptr::eq(active, editor));
         let text_height = height - layout::EDITOR_TOP_PADDING - layout::EDITOR_BOTTOM_PADDING;
-        self.first_code_editor_height(editor.model_id, text_height);
+        self.set_code_editor_height(editor.model_id, text_height);
         // The box's 1px border takes layout space here and none upstream (an outline), so the text starts 1px higher and
         // 1px further left.
         div().absolute().left(px(-1.)).right_0().top(px(layout::EDITOR_TOP_PADDING - 1.)).h(px(text_height)).flex().overflow_hidden()

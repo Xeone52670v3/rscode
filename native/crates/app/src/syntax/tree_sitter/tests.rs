@@ -324,8 +324,8 @@ fn a_theme_change_recolors_without_parsing_again() {
     run_jobs(&document);
     let dark = load_theme(&extensions, "Dark Modern").unwrap();
     let light = load_theme(&extensions, "Light Modern").unwrap();
-    let dark_runs = document.tokens.highlights(&dark, &languages, &document.lines, 0, 4);
-    let light_runs = document.tokens.highlights(&light, &languages, &document.lines, 0, 4);
+    let dark_runs = document.tokens.highlights(&dark, &languages, &document.lines, 0, 4, crate::syntax::BracketPairColorization::default());
+    let light_runs = document.tokens.highlights(&light, &languages, &document.lines, 0, 4, crate::syntax::BracketPairColorization::default());
     assert_ne!(dark_runs, light_runs);
     assert!(document.tokens.next_tree_sitter_job().is_none());
     let keyword = &scoped_tokens(&document, 0)[0].2;

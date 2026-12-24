@@ -316,7 +316,7 @@ impl Workbench {
         }
         let range = location.selection();
         let selection = json!({ "startLineNumber": range.start.0, "startColumn": range.start.1, "endLineNumber": range.end.0, "endColumn": range.end.1 });
-        let mut options = json!({ "selection": selection, "pinned": pinned });
+        let mut options = json!({ "selection": selection, "selectionSource": "code.jump", "pinned": pinned });
         if side_by_side {
             options["position"] = json!(super::webview_panels::SIDE_GROUP);
         }
@@ -332,7 +332,7 @@ impl Workbench {
         self.drop_peek_editor(PeekOwner::References);
         let range = location.selection();
         let selection = json!({ "startLineNumber": range.start.0, "startColumn": range.start.1, "endLineNumber": range.start.0, "endColumn": range.start.1 });
-        if self.try_show_text_document(&location.resource, &json!({ "selection": selection, "pinned": pinned }), window, cx).is_err() {
+        if self.try_show_text_document(&location.resource, &json!({ "selection": selection, "selectionSource": "code.jump", "pinned": pinned }), window, cx).is_err() {
             return;
         }
         let head = self.editors.active().expect("just shown").selection().head;

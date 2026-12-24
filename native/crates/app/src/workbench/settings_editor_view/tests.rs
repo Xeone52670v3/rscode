@@ -9,11 +9,15 @@ use config::service::Settings;
 use exthost::scan::scan_extension;
 use gpui::{TestAppContext, VisualTestContext};
 
-use crate::host_sync::HostSync;
+use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
 
 fn settings_editor_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
+    settings_editor_window_with_host(cx, std::sync::mpsc::channel().0)
+}
+
+fn settings_editor_window_with_host(cx: &mut TestAppContext, host: std::sync::mpsc::Sender<HostMessage>) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
@@ -22,13 +26,168 @@ fn settings_editor_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, 
     std::fs::create_dir_all(dir.join("User")).unwrap();
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
     let (workbench, cx) = cx.add_window_view(|_, cx| {
-        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(host), cx);
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("User/keybindings.json"));
         workbench
     });
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.openSettings2", Vec::new(), window, cx)));
     cx.run_until_parked();
     (workbench, cx)
+}
+
+fn contribute_custom_settings_editor(workbench: &mut Workbench) {
+    workbench.extensions.push(exthost::scan::ScannedExtension {
+        id: "port.settings-test".into(),
+        location: workbench.app_root.clone(),
+        description: json!({ "contributes": { "customEditors": [
+            { "viewType": "port.settings-test", "displayName": "Fixture JSON", "selector": [{ "filenamePattern": "settings.json" }], "priority": "default" }
+        ] } }).into(),
+    });
+}
+
+#[gpui::test]
+fn switch_to_json_routes_a_late_custom_editor_to_its_original_group(cx: &mut TestAppContext) {
+    let (sender, host) = std::sync::mpsc::channel();
+    let (workbench, cx) = settings_editor_window_with_host(cx, sender);
+    let (left, source) = workbench.update_in(cx, |w, window, cx| {
+        w.close_modal_editor(window, cx);
+        let left = w.editors.id;
+        let source = w.add_group_beside(crate::editor_grid::Direction::Right);
+        w.focus_group(source, window, cx);
+        drop(w.execute_command("workbench.action.openSettings2", Vec::new(), window, cx));
+        w.move_modal_editor_to_main(window, cx);
+        contribute_custom_settings_editor(w);
+        (left, source)
+    });
+    cx.run_until_parked();
+    let action = cx.debug_bounds("settings.switchToJSON").expect("Open Settings (JSON) in the source group");
+    cx.simulate_click(action.center(), gpui::Modifiers::default());
+    let activation = host.try_iter().find(|message| message.method == "$activateByEvent" && message.args[0] == "onCustomEditor:port.settings-test").unwrap();
+    activation.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, window, cx| {
+        let has_json = |w: &Workbench, group| w.editors.group_tabs(group).0.iter().any(|tab| tab.document().scheme == files::user_data::SCHEME && tab.document().path.ends_with("settings.json"));
+        assert!(!has_json(w, source), "wait for the registered resolver");
+        w.add_group_beside(crate::editor_grid::Direction::Left);
+        w.focus_group(left, window, cx);
+        let args = [json!({"id": "port.settings-test"}), json!("port.settings-test"), json!({}), json!({})];
+        drop(w.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        assert!(has_json(w, source));
+        assert!(!has_json(w, left));
+        assert_eq!(w.editors.id, left, "the later focus change stands");
+    });
+}
+
+#[gpui::test]
+fn switch_to_json_activation_error_settles_the_pending_group_open(cx: &mut TestAppContext) {
+    let (sender, host) = std::sync::mpsc::channel();
+    let (workbench, cx) = settings_editor_window_with_host(cx, sender);
+    let outcome = workbench.update_in(cx, |w, window, cx| {
+        w.move_modal_editor_to_main(window, cx);
+        contribute_custom_settings_editor(w);
+        w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx)
+    });
+    let crate::commands::Outcome::Pending(mut reply) = outcome else { panic!("pending custom group open") };
+    let activation = host.try_iter().find(|message| message.method == "$activateByEvent" && message.args[0] == "onCustomEditor:port.settings-test").unwrap();
+    let error = json!({"message": "fixture activation failed"});
+    activation.reply.unwrap().send(Err(error.clone())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(error)));
+    workbench.update_in(cx, |w, window, cx| {
+        let args = [json!({"id": "port.settings-test"}), json!("port.settings-test"), json!({}), json!({})];
+        drop(w.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        assert!(w.webview_panels.panels.iter().all(|panel| panel.view_type != "port.settings-test"));
+    });
+}
+
+#[gpui::test]
+fn switch_to_json_does_not_redirect_a_late_document_editor_from_a_locked_source(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    let outcome = workbench.update_in(cx, |w, window, cx| {
+        w.move_modal_editor_to_main(window, cx);
+        contribute_custom_settings_editor(w);
+        let tab = w.editors.active_tab().unwrap().model_id;
+        let groups = w.groups_in_grid_order();
+        let outcome = w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx);
+        w.editors.locked.insert(w.editors.id);
+        let args = [json!({"id": "port.settings-test"}), json!("port.settings-test"), json!({}), json!({})];
+        drop(w.handle_custom_editors_request("$registerCustomEditorProvider", &args, window, cx));
+        assert_eq!(w.groups_in_grid_order(), groups);
+        assert_eq!(w.editors.active_tab().unwrap().model_id, tab);
+        assert!(w.webview_panels.panels.iter().all(|panel| panel.view_type != "port.settings-test"));
+        outcome
+    });
+    let crate::commands::Outcome::Pending(mut reply) = outcome else { panic!("expected the delayed open's result") };
+    let Some(Err(error)) = reply.try_recv().unwrap() else { panic!("expected refusal when the source group became locked") };
+    assert_eq!(error["message"], "The source editor group is locked");
+}
+
+#[gpui::test]
+fn oversized_settings_custom_editor_falls_back_in_place_with_use_modal_all(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    let folder = std::env::temp_dir().join(format!("rscode-large-settings-{}", std::process::id()));
+    let path = folder.join(".vscode/settings.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{ \"editor.fontSize\": 16 }").unwrap();
+    workbench.update_in(cx, |w, window, cx| {
+        w.update_user_setting("workbench.editor.useModal", json!("all"));
+        w.move_modal_editor_to_main(window, cx);
+        drop(w.settings.lock().unwrap().set_workspace(config::workspace::Workspace::folder(folder.clone())));
+        w.set_settings_target(Target::Workspace, None, cx);
+        contribute_custom_settings_editor(w);
+        std::sync::Arc::make_mut(&mut w.extensions.last_mut().unwrap().description)["contributes"]["customEditors"][0]["maxFileSize"] = json!(1);
+        let source = w.editors.id;
+        assert!(w.custom_editor_for("file", &path).is_some());
+        drop(w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx));
+        assert_eq!(w.editors.id, source);
+        assert!(w.editors.active().unwrap().document().is("file", &path));
+        assert!(!w.modal_group_open());
+    });
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[gpui::test]
+fn queued_settings_singleton_does_not_remove_the_later_focused_editor_group(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    workbench.update_in(cx, |w, window, cx| {
+        w.move_modal_editor_to_main(window, cx);
+        let source = w.editors.id;
+        w.update_user_setting("workbench.editor.closeEmptyGroups", json!(true));
+        let other = w.add_group_beside(crate::editor_grid::Direction::Right);
+        let target = w.settings.lock().unwrap().create_settings_if_not_exists(Target::UserLocal, None).unwrap().unwrap();
+        let resource = crate::editor::uri_value(files::user_data::SCHEME, &target);
+        let args = [json!({"id": "port.settings-test"}), json!("port.settings-test"), json!({}), json!({}), json!(false)];
+        w.focus_group(other, window, cx);
+        drop(w.handle_custom_editors_request("$registerCustomEditorProvider", &args, window, cx));
+        drop(w.open_with_resolver(&resource, Some("port.settings-test"), json!({ "position": 1, "pinned": true }), window, cx));
+        assert_eq!(w.editors.group_tabs(other).0.len(), 1);
+        drop(w.handle_custom_editors_request("$unregisterEditorProvider", &[json!("port.settings-test")], window, cx));
+        contribute_custom_settings_editor(w);
+        w.focus_group(source, window, cx);
+        drop(w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx));
+        w.focus_group(other, window, cx);
+        drop(w.handle_custom_editors_request("$registerCustomEditorProvider", &args, window, cx));
+        assert_eq!(w.editors.id, other);
+        assert!(w.editors.group_tabs(other).0.is_empty());
+        assert_eq!(w.editors.group_tabs(source).0.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn split_settings_json_uses_the_file_not_the_settings_ui_with_a_custom_association(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    workbench.update_in(cx, |w, window, cx| {
+        w.move_modal_editor_to_main(window, cx);
+        w.update_user_setting("workbench.settings.useSplitJSON", json!(true));
+        contribute_custom_settings_editor(w);
+        let old = w.editors.active_tab().unwrap().model_id;
+        drop(w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx));
+        let json = w.editors.active_tab().unwrap();
+        assert_ne!(json.model_id, old);
+        assert_eq!(json.document().scheme, files::user_data::SCHEME);
+        assert!(w.editors.side_by_sides.contains_key(&json.model_id));
+        assert!(!w.editors.side_by_sides.contains_key(&old));
+    });
 }
 
 /// terminalActions.ts `ConfigureTerminalSettings` forces the UI even with the JSON editor preference.
@@ -441,6 +600,51 @@ fn layout_settings_json_saves_and_reverts_the_original_resource(cx: &mut TestApp
         assert_eq!(layouts["debug"], "{}");
         assert!(!layouts.contains_key("review"));
     });
+
+    let group = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.close_modal_editor(window, cx);
+        let group = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+        workbench.focus_group(group, window, cx);
+        drop(workbench.execute_command("workbench.action.openSettings2", Vec::new(), window, cx));
+        workbench.move_modal_editor_to_main(window, cx);
+        assert_eq!(workbench.groups_in_grid_order().get(1), Some(&group));
+        assert_eq!(workbench.editors.id, group);
+        workbench.set_settings_target(Target::Layout, None, cx);
+        group
+    });
+    cx.run_until_parked();
+    let action = cx.debug_bounds("settings.switchToJSON").expect("Open Settings (JSON) in the second group");
+    cx.simulate_click(action.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.id, group);
+        assert!(workbench.editors.active().unwrap().document().is(SCHEME, Path::new("/review/settings.json")));
+        assert!(!workbench.modal_group_open());
+    });
+}
+
+/// settingsEditor2.ts `switchToSettingsFile` passes the query without its filters: the setting it names is revealed.
+#[gpui::test]
+fn switch_to_json_reveals_the_searched_setting(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    let store = Arc::new(LayoutStore::default());
+    store.0.lock().unwrap().insert("debug".into(), "{\n  \"editor.fontSize\": 83\n}".into());
+    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().set_layout_settings_store(store));
+    set_active_layout(&workbench, Some("Debug"), cx);
+    let revealed = [Target::UserLocal, Target::Layout].map(|target| workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_user_setting("editor.fontSize", json!(16));
+        drop(workbench.execute_command("workbench.action.openSettings2", Vec::new(), window, cx));
+        workbench.set_settings_target(target, None, cx);
+        workbench.set_settings_search("@modified editor.fontSize".into(), window, cx);
+        drop(workbench.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx));
+        let editor = workbench.editors.active().unwrap();
+        let document = editor.document();
+        (document.scheme.clone(), document.lines[editor.selection().head.line].trim_start().to_owned())
+    }));
+    assert_eq!(revealed, [
+        (files::user_data::SCHEME.to_owned(), "\"editor.fontSize\": 16".to_owned()),
+        (config::service::layout::LAYOUT_SETTINGS_SCHEME.to_owned(), "\"editor.fontSize\": 83".to_owned()),
+    ]);
 }
 
 #[gpui::test]

@@ -2,7 +2,7 @@
 //! multi-cursor modifier's opposite (Cmd, Ctrl off macOS, with `editor.multiCursorModifier` alt) a link under the pointer turns
 //! `editorLink.activeForeground` with a pointer cursor and a click opens it (`ClickLinkGesture`).
 
-use gpui::{Context, HighlightStyle, Hsla, Modifiers, Task, UnderlineStyle, Window, px};
+use gpui::{AppContext, Context, HighlightStyle, Hsla, Modifiers, Task, UnderlineStyle, Window, px};
 use serde_json::{Value, json};
 use std::ops::Range;
 use std::time::Duration;
@@ -92,7 +92,7 @@ impl Workbench {
     fn schedule_links(&mut self, delay: Duration, cx: &mut Context<Self>) {
         self.links.compute = Some(cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
-            let Ok(request) = workbench.update(cx, |workbench, _| workbench.request_links()) else { return };
+            let Ok(request) = workbench.update(cx, |workbench, cx| workbench.request_links(cx)) else { return };
             let Some((model_id, version_id, calls)) = request else { return };
             let mut lists = Vec::new();
             for (handle, call) in calls {
@@ -107,7 +107,7 @@ impl Workbench {
     }
 
     /// `computeLinksNow`: every provider of the model, newest first (`ordered(model).reverse()`).
-    fn request_links(&mut self) -> Option<(u32, u32, Vec<(u64, futures::channel::oneshot::Receiver<Result<Value, Value>>)>)> {
+    fn request_links(&self, cx: &Context<Self>) -> Option<(u32, u32, Vec<(u64, futures::channel::oneshot::Receiver<Result<Value, Value>>)>)> {
         let editor = self.editors.active()?;
         if !self.links_enabled(editor) {
             return None;
@@ -125,19 +125,18 @@ impl Workbench {
             .map(|registration| registration.handle)
             .filter(|handle| synchronized || matches!(*handle, WORKER_LINK_PROVIDER | OUTPUT_LINK_PROVIDER))
             .collect();
-        let lines = editor.document().lines.clone();
-        let folders = self.workspace_folders();
         let calls = handles
             .into_iter()
             .map(|handle| match handle {
-                WORKER_LINK_PROVIDER => {
+                WORKER_LINK_PROVIDER | OUTPUT_LINK_PROVIDER => {
                     let (sender, receiver) = futures::channel::oneshot::channel();
-                    let _ = sender.send(Ok(worker_links(&lines)));
-                    (handle, receiver)
-                }
-                OUTPUT_LINK_PROVIDER => {
-                    let (sender, receiver) = futures::channel::oneshot::channel();
-                    let _ = sender.send(Ok(crate::output::links::compute_links(&lines, &folders)));
+                    let lines = editor.document().lines.clone();
+                    let folders = self.workspace_folders();
+                    cx.background_spawn(async move {
+                        let links = if handle == WORKER_LINK_PROVIDER { worker_links(&lines) } else { crate::output::links::compute_links(&lines, &folders) };
+                        let _ = sender.send(Ok(links));
+                    })
+                    .detach();
                     (handle, receiver)
                 }
                 _ => (handle, self.host.call_cancellable("ExtHostLanguageFeatures", "$provideDocumentLinks", vec![json!(handle), uri.clone()])),
@@ -359,7 +358,7 @@ impl Workbench {
         let registrations: Vec<(u64, bool)> = self.language_features.ordered(REGISTER, &candidate).iter().rev().map(|registration| (registration.handle, registration.supports_resolve)).collect();
         let call = self.host.caller();
         let (sender, receiver) = futures::channel::oneshot::channel();
-        cx.spawn(async move |_, _| {
+        cx.background_spawn(async move {
             let mut links: Vec<Link> = Vec::new();
             let mut caches = Vec::new();
             for (handle, _) in &registrations {

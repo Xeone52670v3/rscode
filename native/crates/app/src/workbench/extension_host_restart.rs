@@ -157,7 +157,7 @@ impl Workbench {
         self.sync_scm_repository_menus();
         self.refresh_scm_status_entries();
         self.update_scm_graph(cx);
-        self.webview_views = Default::default();
+        self.dispose_webview_views();
         self.urls.handlers.clear();
         self.urls.openers.clear();
         // MainThreadDiagnostics: `changeAll(owner, [])` for each owner the host used.

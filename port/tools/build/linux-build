@@ -1,5 +1,5 @@
 #!/bin/bash
 # Syncs this checkout to its Mac Studio mirror (port/tools/infra/studio) and runs a command in the Linux container there.
-# Usage: port/tools/build/linux-build 'cd native && timeout 1500 cargo gc check -p app'
+# Usage: port/tools/build/linux-build [--read-only] 'cd native && timeout 1500 cargo gc check -p app'
 set -euo pipefail
-exec "$(dirname "$0")/../infra/studio" "port/tools/linux/run $(printf '%q' "$1")"
+exec "$(dirname "$0")/../infra/studio" "port/tools/linux/run $(printf '%q ' "$@")"

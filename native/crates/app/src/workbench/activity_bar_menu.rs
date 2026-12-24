@@ -286,7 +286,15 @@ impl Workbench {
     }
 
     pub(super) fn show_activity_bar_context_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_bar_context_menu(Part::SideBar, position, window, cx);
+        self.show_activity_bar_context_menu_on(false, position, window, cx);
+    }
+
+    /// The activity bar's context menu; `on_compact_menu`: the right click is on its compact menu.
+    pub(super) fn show_activity_bar_context_menu_on(&mut self, on_compact_menu: bool, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let context = self.key_context(window);
+        let (mut actions, keybinding_commands) = self.bar_menu_actions(Part::SideBar, &context);
+        actions.splice(0..0, self.activity_bar_menu_toggles(on_compact_menu));
+        self.show_context_menu_with_keybindings(actions, &keybinding_commands, &context, Bounds::new(position, Default::default()), Vec::new(), window, cx);
     }
 
     /// compositeBar.ts's own `contextmenu` listener on the bar.

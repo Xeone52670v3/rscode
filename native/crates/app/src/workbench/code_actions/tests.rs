@@ -260,19 +260,29 @@ fn the_marker_hover_asks_for_the_markers_quick_fixes(cx: &mut TestAppContext) {
     let path = test_dir().join("a.ts");
     let uri = json!({ "scheme": "file", "path": path.to_string_lossy() });
     let marker = json!({ "severity": 8, "message": "bad", "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 4 });
-    workbench.update_in(cx, |workbench, window, cx| {
+    let origin = workbench.update_in(cx, |workbench, window, cx| {
         workbench.change_many_markers("test", &json!([[uri, [marker]]]), cx);
-        _ = workbench.execute_command("editor.action.showHover", vec![], window, cx);
+        let editor = workbench.editors.active().unwrap();
+        let metrics = workbench.editor_metrics(editor, window);
+        workbench.text_area_bounds.get().origin.map(gpui::px) + gpui::point(gpui::px(metrics.content_left() + metrics.char_width), gpui::px(metrics.line_height / 2.))
     });
+    cx.simulate_mouse_move(origin, None, gpui::Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     let contexts = answer(&receiver, json!([edit_action("Fix", "f")]), cx);
     assert!(contexts.contains(&json!({ "only": "quickfix", "trigger": INVOKE })), "{contexts:?}");
-    workbench.update_in(cx, |workbench, _, cx| {
-        let marker = workbench.code_actions.marker_fixes.marker.clone().expect("the hover shows the marker");
-        assert!(matches!(workbench.marker_quick_fix_status(&marker), QuickFixStatus::QuickFix));
-        workbench.show_marker_quick_fixes(cx);
-        assert_eq!(workbench.action_widget_labels(), ["Quick Fix", "Fix"]);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let (padding, target) = workbench.read_with(cx, |workbench, _| {
+        (workbench.content_hover.widget_bounds.get().expect("diagnostic hover draws").map(gpui::px), workbench.code_actions.marker_fixes.label_bounds.get().center().map(gpui::px))
     });
+    let edge = if origin.y < padding.center().y { padding.top() - gpui::px(0.5) } else { padding.bottom() + gpui::px(0.5) };
+    cx.simulate_mouse_move(gpui::point(target.x, edge), None, gpui::Modifiers::none());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.content_hover_visible()), "crossing the hover border must not dismiss it");
+    cx.simulate_mouse_move(target, None, gpui::Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.simulate_click(target, gpui::Modifiers::none());
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.action_widget_labels(), ["Quick Fix", "Fix"]));
 }
 
 /// markersTreeViewer.ts `getModel(waitForModel)`: a Problems row of a file without a model gets its fixes once the
@@ -492,4 +502,31 @@ fn on_code_skips_an_empty_selection_between_whitespace() {
     assert!(requested("\u{e9}\u{e9} ", 1), "columns count chars, not bytes");
     let long = format!("{} x", "a".repeat(200_000));
     assert!(requested(&long, 200_000) && !requested(&format!("{long} "), long.chars().count() + 1));
+}
+
+/// codeAction.ts `_executeCodeActionProvider`: an extension's range past the model's end is validated before the
+/// providers get it, so the snippet provider never reads a line past the last one (rscode#1631).
+#[gpui::test]
+fn an_extension_range_past_the_end_is_validated_before_the_providers(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver) = open("let x\n", cx);
+    answer(&receiver, json!([]), cx);
+    let uri = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri());
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 3, "endColumn": 4 });
+    workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("_executeCodeActionProvider", vec![uri, range], window, cx));
+    let ranges: Vec<Value> = receiver.try_iter().filter(|message| message.method == "$provideCodeActions").map(|message| message.args[2].clone()).collect();
+    assert_eq!(ranges, [json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 })]);
+}
+
+/// textModel.ts `_validatePosition`: a line before the first is its start, after the last the model's end, and a
+/// column is kept between 1 and the line's UTF-16 length plus 1; a selection's anchor and head are validated too.
+#[test]
+fn validate_range_keeps_lines_and_columns_inside_the_model() {
+    let lines = ["ab".to_owned(), "\u{1f600}".to_owned()];
+    let range = json!({ "startLineNumber": 0, "startColumn": 5, "endLineNumber": 2, "endColumn": 9 });
+    assert_eq!(validate_range(&lines, &range), json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 2, "endColumn": 3 }));
+    let past = json!({ "startLineNumber": 1, "startColumn": 0, "endLineNumber": 16, "endColumn": 1 });
+    assert_eq!(validate_range(&lines, &past), json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 2, "endColumn": 3 }));
+    let selection = json!({ "selectionStartLineNumber": 7, "selectionStartColumn": 1, "positionLineNumber": 7, "positionColumn": 1, "startLineNumber": 7, "startColumn": 1, "endLineNumber": 7, "endColumn": 1 });
+    let end = json!({ "selectionStartLineNumber": 2, "selectionStartColumn": 3, "positionLineNumber": 2, "positionColumn": 3, "startLineNumber": 2, "startColumn": 3, "endLineNumber": 2, "endColumn": 3 });
+    assert_eq!(validate_range(&lines, &selection), end);
 }

@@ -157,7 +157,7 @@ fn evaluate_character(keystroke: &Keystroke, key: &str, mac_option_is_meta: bool
 }
 
 /// `KEYCODE_KEY_MAPPINGS`: the US layout's shifted character of a digit or punctuation key.
-fn shifted(character: char) -> char {
+pub(super) fn shifted(character: char) -> char {
     let (plain, shift) = ("0123456789;=,-./`[\\]'", ")!@#$%^&*(:+<_>?~{|}\"");
     plain.chars().position(|c| c == character).and_then(|index| shift.chars().nth(index)).unwrap_or(character)
 }

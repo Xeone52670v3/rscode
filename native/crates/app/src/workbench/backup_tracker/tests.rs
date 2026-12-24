@@ -346,6 +346,77 @@ fn notebook_data(source: &str) -> Value {
     json!({ "metadata": {}, "cells": [{ "cellKind": 2, "language": "python", "source": source, "outputs": [], "metadata": {} }] })
 }
 
+#[gpui::test]
+fn a_resolving_notebook_keeps_its_source_after_focus_and_column_change(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let (source, other) = workbench.update_in(cx, |w, window, cx| {
+        let source = w.editors.id;
+        let tab = w.editors.active_tab().unwrap().model_id;
+        let other = w.add_group_beside(crate::editor_grid::Direction::Right);
+        w.focus_group(source, window, cx);
+        let uri = crate::editor::uri_value("file", &path);
+        drop(w.open_with_resolver_in_group(&uri, Some(NOTEBOOK), json!({ "pinned": true }), Some((source, tab)), window, cx));
+        (source, other)
+    });
+    cx.run_until_parked();
+    answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    workbench.update_in(cx, |w, window, cx| {
+        w.add_group_beside(crate::editor_grid::Direction::Left);
+        w.focus_group(other, window, cx);
+    });
+    answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
+    workbench.read_with(cx, |w, _| {
+        let shown = |group| w.editors.group_tabs(group).0.iter().any(|tab| tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME);
+        assert!(shown(source));
+        assert!(!shown(other));
+        assert_eq!(w.editors.id, other);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn closing_the_notebooks_source_does_not_publish_it_or_detach_the_existing_view(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let resource = crate::editor::uri_value("file", &path);
+    let key = crate::notebook::uri_string(&resource);
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let source = workbench.update_in(cx, |w, window, cx| {
+        let origin = (w.editors.id, w.editors.active_tab().unwrap().model_id);
+        let args = [json!({"id": "port.old-notebook-view"}), json!("port.old-notebook-view"), json!({}), json!({})];
+        drop(w.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        drop(w.open_custom_editor("port.old-notebook-view".into(), resource.clone(), None, json!({"position": 0, "pinned": true}), window, cx));
+        origin
+    });
+    cx.run_until_parked();
+    answer(next_message(&receiver, "$resolveCustomEditor"), Value::Null, cx);
+    let outcome = workbench.update_in(cx, |w, window, cx| {
+        assert!(w.webview_panels.panels.iter().any(|panel| panel.view_type == "port.old-notebook-view"));
+        w.open_with_resolver_in_group(&resource, Some(NOTEBOOK), json!({"pinned": true}), Some(source), window, cx)
+    });
+    let crate::commands::Outcome::Pending(mut reply) = outcome else { panic!("pending notebook open") };
+    cx.run_until_parked();
+    answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    workbench.update_in(cx, |w, _, cx| {
+        let origin = w.editors.editors.iter().position(|editor| editor.model_id == source.1).unwrap();
+        w.editors.close(origin);
+        w.editors_changed(cx);
+    });
+    answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
+    let Some(Err(error)) = reply.try_recv().unwrap() else { panic!("closed origin must refuse the change") };
+    assert_eq!(error["message"], "The source editor was closed");
+    workbench.read_with(cx, |w, _| {
+        assert!(w.host.notebooks.model(&key).is_none() && !w.host.notebooks.held.contains(&key));
+        assert!(w.webview_panels.panels.iter().any(|panel| panel.view_type == "port.old-notebook-view"));
+    });
+    assert!(!receiver.try_iter().any(|message| message.method == "$acceptDocumentAndEditorsDelta"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// notebookEditorModel.ts with workingCopyBackupTracker.ts: a dirty notebook backs up the serializer's bytes as a
 /// `notebook/<type>/<type>` working copy, a quit keeps it, the next window opens the notebook in the background
 /// from it (`$dataToNotebook` of the backed up bytes) and dirty, and a revert drops the backup.

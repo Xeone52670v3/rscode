@@ -30,7 +30,10 @@ pub struct SearchData {
     pub ignore_case: bool,
     pub word_separators: Option<String>,
     /// The search string when a plain substring search finds the same matches.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the parseSearchRequest tests read it"))]
     pub simple_search: Option<String>,
+    /// A search string that is no regex, in any case it may match: the engine looks for its bytes many at a time.
+    literal: Option<regex::Regex>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,8 +66,13 @@ impl SearchParams<'_> {
         if can_use_simple_search && self.search_string.to_lowercase() != self.search_string.to_uppercase() {
             can_use_simple_search = self.match_case;
         }
+        let literal = match self.is_regex || multiline {
+            true => None,
+            false => regex::RegexBuilder::new(&regex::escape(self.search_string)).case_insensitive(!self.match_case).build().ok(),
+        };
         Some(SearchData {
             regex,
+            literal,
             source,
             multiline,
             ignore_case: !self.match_case,
@@ -186,13 +194,11 @@ fn find_matches_multiline(lines: &[String], search_range: Range<Position>, data:
 
 /// `_findMatchesInLine`: `text` is the part of `line` from char column `delta`.
 fn find_matches_in_line(data: &SearchData, text: &str, line: usize, delta: usize, capture_matches: bool, limit: usize, result: &mut Vec<FindMatch>) {
-    if let Some(search) = data.simple_search.as_deref().filter(|_| !capture_matches) {
-        let mut from = 0;
-        while let Some(found) = text[from..].find(search).map(|index| index + from) {
-            from = found + search.len();
-            if data.word_separators.as_deref().is_none_or(|separators| is_valid_match(separators, text, found, from)) {
-                let start = delta + text[..found].chars().count();
-                let range = Position::new(line, start)..Position::new(line, start + search.chars().count());
+    if let Some(literal) = data.literal.as_ref().filter(|_| !capture_matches) {
+        for found in literal.find_iter(text) {
+            if data.word_separators.as_deref().is_none_or(|separators| is_valid_match(separators, text, found.start(), found.end())) {
+                let start = delta + text[..found.start()].chars().count();
+                let range = Position::new(line, start)..Position::new(line, start + found.as_str().chars().count());
                 result.push(FindMatch { range, matches: None });
                 if result.len() >= limit {
                     return;

@@ -235,11 +235,15 @@ fn cmd_click_on_a_word_in_a_frame_opens_its_file_there(cx: &mut TestAppContext) 
 fn an_opened_diffable_message_shows_expected_and_actual_in_a_diff_editor(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_tests("test-results-diff", TESTS, cx);
     workbench.update(cx, |workbench, _| workbench.pin_editor_font());
-    workbench.update_in(cx, |workbench, window, _| {
+    workbench.update(cx, |workbench, cx| {
         add_results(workbench);
         workbench.settings.lock().unwrap().update_value_derived("diffEditor.diffAlgorithm", Some(&json!("advanced"))).unwrap();
         workbench.testing.results[0].append_message("c\0f\0b", "t1", json!({ "type": 0, "message": "not equal", "expected": "1\n2", "actual": "1\n3", "contextValue": null, "location": null }));
         workbench.open_results_element(&ResultsElement::Message { result: "r1".into(), task: 0, test: "c\0f\0b".into(), message: 1 });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, _| {
         let tab = workbench.message_editor().expect("the message's diff editor").model_id;
         workbench.with_group(crate::editor::TEST_RESULTS_GROUP, |workbench| {
             let diff = workbench.editors.diffs.get(&tab).expect("a diff editor");

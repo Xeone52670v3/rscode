@@ -96,6 +96,8 @@ pub struct Row {
     pub is_dir: bool,
     /// A file other files are nested under; it has a twistie as a folder does.
     pub has_nests: bool,
+    /// A child of a file nest (explorerViewer.ts `nestedParent`).
+    pub is_nested: bool,
     pub expanded: bool,
     /// The new item's row: no name yet, `path` is its parent.
     pub is_new: bool,
@@ -733,7 +735,7 @@ impl FileTree {
             let folder = &self.workspace.folders[0];
             // explorerViewer.ts `getChildren`: a single folder that fails to resolve shows a file item of its own resource.
             if self.root_error(folder.fs_path()).is_some() {
-                rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: false, has_nests: false, expanded: false, is_new: false, compressed: Vec::new() });
+                rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: false, has_nests: false, is_nested: false, expanded: false, is_new: false, compressed: Vec::new() });
                 return rows;
             }
             self.push_children(folder.fs_path(), 1, toward, &mut rows);
@@ -744,7 +746,7 @@ impl FileTree {
                 continue;
             }
             let expanded = self.expanded.contains(folder.fs_path());
-            rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: true, has_nests: false, expanded, is_new: false, compressed: Vec::new() });
+            rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: true, has_nests: false, is_nested: false, expanded, is_new: false, compressed: Vec::new() });
             if expanded && toward.is_none_or(|path| path.starts_with(folder.fs_path())) {
                 self.push_children(folder.fs_path(), 2, toward, &mut rows);
             }
@@ -765,7 +767,7 @@ impl FileTree {
             }
             let Entry { child: Child { path, name, is_dir, .. }, nested, is_new } = entry.clone();
             if is_new {
-                rows.push(Row { path, name, depth, is_dir, has_nests: false, expanded: false, is_new: true, compressed: Vec::new() });
+                rows.push(Row { path, name, depth, is_dir, has_nests: false, is_nested: false, expanded: false, is_new: true, compressed: Vec::new() });
                 continue;
             }
             if self.is_filtered_out(&path) {
@@ -781,12 +783,12 @@ impl FileTree {
                 true => self.expanded.contains(&path),
                 false => has_nests && self.nest_expanded(&path),
             };
-            rows.push(Row { path: path.clone(), name, depth, is_dir, has_nests, expanded, is_new: false, compressed });
+            rows.push(Row { path: path.clone(), name, depth, is_dir, has_nests, is_nested: false, expanded, is_new: false, compressed });
             if expanded && is_dir && toward.is_none_or(|toward| toward.starts_with(&path)) {
                 self.push_children(&path, depth + 1, toward, rows);
             }
             if expanded && has_nests {
-                rows.extend(nested.into_iter().filter(|child| !self.is_filtered_out(&child.path)).map(|Child { path, name, .. }| Row { path, name, depth: depth + 1, is_dir: false, has_nests: false, expanded: false, is_new: false, compressed: Vec::new() }));
+                rows.extend(nested.into_iter().filter(|child| !self.is_filtered_out(&child.path)).map(|Child { path, name, .. }| Row { path, name, depth: depth + 1, is_dir: false, has_nests: false, is_nested: true, expanded: false, is_new: false, compressed: Vec::new() }));
             }
         }
     }
@@ -1502,6 +1504,7 @@ mod tests {
             "the default patterns nest a.js and, through it, a.js.map under a.ts; names match without case"
         );
         assert!(rows[1].expanded, "explorer.fileNesting.expand defaults to true");
+        assert_eq!(rows.iter().filter(|row| row.is_nested).map(|row| row.name.as_str()).collect::<Vec<_>>(), ["a.js", "a.js.map", "Package-Lock.json"]);
 
         tree.set_expanded(&root.join("a.ts"), false);
         assert_eq!(names(&tree).len(), 5);

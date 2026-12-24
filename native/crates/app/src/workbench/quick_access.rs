@@ -101,7 +101,7 @@ const PROVIDER_HELP: [(&str, &str, &str, Option<&str>); 13] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Provider {
+pub(super) enum Provider {
     Commands,
     Files,
     GotoLine,
@@ -118,7 +118,7 @@ enum Provider {
 
 impl Provider {
     /// `QuickAccessRegistry.getQuickAccessProvider`: the provider whose prefix starts the value.
-    fn for_value(value: &str) -> Provider {
+    pub(super) fn for_value(value: &str) -> Provider {
         // The registry tries the longest prefix first.
         match value {
             _ if value.starts_with(goto_line::GO_TO_OFFSET_PREFIX) => Provider::GotoOffset,
@@ -190,6 +190,11 @@ impl Workbench {
         // `QuickAccessAction` with AI features off: Quick Open with the help picks, the command center's click.
         self.commands.register("workbench.action.quickOpenWithModes", |workbench, _, window, cx| {
             workbench.show_quick_access("", true, true, window, cx);
+            Outcome::done()
+        });
+        // quickAccessActions.ts: Quick Open with the second pick active, so Enter opens the previous editor.
+        self.commands.register("workbench.action.quickOpenPreviousEditor", |workbench, _, window, cx| {
+            workbench.show_quick_access_activating("", false, false, crate::quick_input::ItemActivation::Second, window, cx);
             Outcome::done()
         });
         self.commands.register("workbench.action.gotoLine", |workbench, _, window, cx| {

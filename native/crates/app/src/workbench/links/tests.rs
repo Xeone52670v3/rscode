@@ -83,7 +83,7 @@ fn an_extension_link_provider_is_not_asked_for_a_webview_panel(cx: &mut gpui::Te
         workbench
     });
     cx.run_until_parked();
-    let asked = |cx: &mut gpui::VisualTestContext| workbench.update(cx, |workbench, _| workbench.request_links().map(|(_, _, calls)| calls.into_iter().map(|(handle, _)| handle).collect::<Vec<_>>()));
+    let asked = |cx: &mut gpui::VisualTestContext| workbench.update(cx, |workbench, cx| workbench.request_links(cx).map(|(_, _, calls)| calls.into_iter().map(|(handle, _)| handle).collect::<Vec<_>>()));
     assert!(asked(cx).unwrap().contains(&42), "the text file asks the extension");
     let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": 0 })], window, cx)));

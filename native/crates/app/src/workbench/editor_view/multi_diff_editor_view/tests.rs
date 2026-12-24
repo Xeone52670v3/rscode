@@ -139,6 +139,149 @@ fn a_file_that_does_not_load_shows_the_binary_placeholder_and_reveal_scrolls_to_
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Opens a.txt against b.txt and c.txt against d.txt as one source, revealing `range` of d.txt.
+fn open_revealing_the_second_file(dir: &Path, workbench: &gpui::Entity<Workbench>, range: Value, cx: &mut VisualTestContext) {
+    let uri = |name: &str| file_uri(&dir.join(name));
+    let options = json!({
+        "multiDiffSourceUri": { "scheme": "test", "path": "/source" },
+        "title": "Changes",
+        "resources": [{ "originalUri": uri("a.txt"), "modifiedUri": uri("b.txt") }, { "originalUri": uri("c.txt"), "modifiedUri": uri("d.txt") }],
+        "reveal": { "modifiedUri": uri("d.txt"), "range": range },
+    });
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![options], window, cx)));
+}
+
+fn line_2() -> Value {
+    json!({ "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 })
+}
+
+/// Lets the diff of file `index` take longer than the second the editor waits for its diffs, and that second pass.
+fn hold_the_diff(workbench: &gpui::Entity<Workbench>, index: usize, cx: &mut VisualTestContext) -> (super::DiffOwner, diff::DiffOptions) {
+    let pending = |workbench: &Workbench| workbench.editors.active_multi_diff().is_some_and(|input| input.files.iter().all(|file| file.pending_diff.is_some()));
+    while !workbench.read_with(cx, |workbench, _| pending(workbench)) {
+        assert!(cx.executor().tick(), "the diffs start at once");
+    }
+    let held = workbench.update(cx, |workbench, _| {
+        let id = workbench.editors.active_tab().unwrap().model_id;
+        let file = &mut workbench.active_multi_diff_mut().unwrap().files[index];
+        let pending = file.pending_diff.as_mut().unwrap();
+        pending._task = gpui::Task::ready(());
+        (super::DiffOwner { id, key: pending.key.clone(), original: file.original.clone(), modified: file.modified.clone() }, pending.options)
+    });
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    held
+}
+
+/// multiDiffEditorWidgetImpl.ts `reveal` waits for a diff only to show a range.
+#[gpui::test]
+fn a_reveal_of_a_file_does_not_wait_for_its_diff(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-reveal-file", cx);
+    std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
+    open_revealing_the_second_file(&dir, &workbench, Value::Null, cx);
+    hold_the_diff(&workbench, 1, cx);
+    workbench.read_with(cx, |workbench, _| {
+        let input = workbench.editors.active_multi_diff().unwrap();
+        assert!(input.files[1].pending_diff.is_some());
+        assert_eq!(input.cursor.unwrap().0, 1);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A file without a diff has no height yet: a reveal below it waits for one, and a scroll meanwhile ends it.
+#[gpui::test]
+fn a_reveal_waits_for_the_diffs_above_unless_the_list_scrolls(cx: &mut TestAppContext) {
+    for scrolls in [false, true] {
+        let (dir, workbench, _receiver, cx) = workbench_in(&format!("multi-diff-reveal-below-{scrolls}"), cx);
+        let text = numbered(200).join("\n");
+        std::fs::write(dir.join("b.txt"), &text).unwrap();
+        std::fs::write(dir.join("d.txt"), &text).unwrap();
+        open_revealing_the_second_file(&dir, &workbench, Value::Null, cx);
+        let (owner, options) = hold_the_diff(&workbench, 0, cx);
+        if scrolls {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let list = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().view_bounds.get());
+            cx.simulate_event(gpui::ScrollEvent { position: list.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))), ..Default::default() });
+        }
+        let scrolled = workbench.update(cx, |workbench, cx| {
+            let input = workbench.active_multi_diff_mut().unwrap();
+            assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
+            let scrolled = input.scroll_top;
+            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", &text, (1, 1), options), cx);
+            scrolled
+        });
+        assert_eq!(scrolled > 0., scrolls);
+        let (cursor, scroll_top) = workbench.read_with(cx, |workbench, _| {
+            let input = workbench.editors.active_multi_diff().unwrap();
+            (input.cursor, input.scroll_top)
+        });
+        match scrolls {
+            true => assert_eq!((cursor, scroll_top), (None, scrolled)),
+            false => assert!(cursor.unwrap().0 == 1 && scroll_top > 1000., "{cursor:?} at {scroll_top}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A list can name the same two files twice: each row gets its own diff.
+#[gpui::test]
+fn a_pair_listed_twice_gets_both_diffs(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-twice", cx);
+    let pair = json!({ "originalUri": file_uri(&dir.join("a.txt")), "modifiedUri": file_uri(&dir.join("b.txt")) });
+    let options = json!({ "title": "Changes", "resources": [pair, pair] });
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![options], window, cx)));
+    cx.run_until_parked();
+    let done = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().files.iter().map(|file| file.diff.is_some() && file.pending_diff.is_none()).collect::<Vec<_>>());
+    assert_eq!(done, [true, true]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// multiDiffEditorWidgetImpl.ts `reveal` cancels the pending one: a file made active meanwhile stays the active one.
+#[gpui::test]
+fn a_late_diff_does_not_reveal_over_a_newer_navigation(cx: &mut TestAppContext) {
+    for navigates in [false, true] {
+        let (dir, workbench, _receiver, cx) = workbench_in(&format!("multi-diff-late-{navigates}"), cx);
+        std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
+        open_revealing_the_second_file(&dir, &workbench, line_2(), cx);
+        let (owner, options) = hold_the_diff(&workbench, 1, cx);
+        workbench.update(cx, |workbench, cx| {
+            let input = workbench.active_multi_diff_mut().unwrap();
+            assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
+            if navigates {
+                input.focus(0, ZoneSide::Modified);
+            }
+            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("alpha\nbeta", "alpha\nBETA", (1, 1), options), cx);
+        });
+        let active = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().cursor.unwrap().0);
+        assert_eq!(active, usize::from(!navigates));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// multiDiffEditorWidgetImpl.ts `_revealRangeOnceDiffIsComputed` waits for `isDiffUpToDate`, not for any diff.
+#[gpui::test]
+fn a_reveal_in_an_open_editor_waits_for_the_diff_of_an_edited_file(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-reveal-edited", cx);
+    std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
+    open_revealing_the_second_file(&dir, &workbench, line_2(), cx);
+    cx.run_until_parked();
+    let revealed = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().opening.is_none())
+    };
+    assert!(revealed(cx));
+    workbench.update(cx, |workbench, cx| {
+        workbench.active_multi_diff_mut().unwrap().files[1].modified_editor.as_mut().unwrap().type_text("zero\n");
+        cx.notify();
+    });
+    open_revealing_the_second_file(&dir, &workbench, line_2(), cx);
+    assert!(!revealed(cx));
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    assert!(revealed(cx));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// multiDiffEditorWidget.test.ts `showFileBelowAnother`: a.txt against b.txt above `long` (original, modified),
 /// side by side or inline.
 fn show_file_below_another<'a>(name: &str, long: (&[String], &[String]), side_by_side: bool, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, &'a mut VisualTestContext) {
@@ -497,8 +640,8 @@ fn revert_block_in_a_file_reverts_its_change(cx: &mut TestAppContext) {
     let (width, context) = workbench.read_with(cx, |workbench, _| {
         let file = &workbench.editors.active_multi_diff().unwrap().files[0];
         let width = workbench.multi_diff_split(file, true).1;
-        let change = &file.diff.as_ref().unwrap().diff.changes[0];
-        (width, super::super::diff_gutter::hunk_context(workbench, file.original.as_ref(), file.modified.as_ref().unwrap(), change))
+        let computed = file.diff.as_ref().unwrap();
+        (width, super::super::diff_gutter::hunk_context(workbench, file.original.as_ref(), file.modified.as_ref().unwrap(), &computed.diff.changes[0], computed.versions).unwrap())
     });
     assert_eq!(width, 35.);
     // Extensions pass the arguments: ranges past the model and resources no diff editor shows change nothing.
@@ -640,6 +783,8 @@ fn a_file_side_is_a_code_editor_that_takes_the_press_typing_and_find(cx: &mut Te
     assert_eq!(tab(cx), (false, false));
     run("cursorHomeSelect", cx);
     cx.simulate_input("two");
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
     cx.run_until_parked();
     assert_eq!((line("b.txt", cx), changes(cx)), ("two".to_string(), 1), "the edit recomputes the file's diff");
     // The frame after an undo that drops a line lays out the floating widgets with the diff of the new line count.
@@ -1057,5 +1202,36 @@ fn the_sash_resizes_a_files_split_and_every_files_while_synced(cx: &mut TestAppC
     cx.simulate_mouse_up(sash, MouseButton::Left, Modifiers::none());
     assert_eq!(ratios(cx), [left_again, left_again, None, left_again], "a double click resets the file's split");
     assert_eq!(split(cx).0 + gutter, half);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// viewZones.ts puts a zone's `domNode` in the lines content, which viewLines.ts moves by the scroll left
+/// (`_linesContent.setLeft`): inline, a file's deleted lines scroll sideways with its modified editor's lines.
+#[gpui::test]
+fn the_inline_deleted_lines_scroll_sideways_with_the_modified_editor(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-deleted-scroll-left", cx);
+    std::fs::write(dir.join("a.txt"), format!("one\n{}\nthree\n", "d".repeat(300))).unwrap();
+    std::fs::write(dir.join("b.txt"), format!("one\nthree\n{}\n", "x".repeat(300))).unwrap();
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value_derived("diffEditor.renderSideBySide", Some(&json!(false))).unwrap());
+    let options = json!({ "title": "Changes", "resources": [{ "originalUri": a, "modifiedUri": b }] });
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![options], window, cx)));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let before = cx.debug_bounds("multi-diff-deleted-line-0-2").expect("the deleted line 2 of the first file is drawn");
+
+    workbench.update(cx, |workbench, cx| {
+        let modified = workbench.editors.active_multi_diff().unwrap().files[0].modified_editor.as_ref().unwrap().model_id;
+        workbench.with_code_editor(modified, |workbench| {
+            let viewport = workbench.editors.viewport;
+            assert!(workbench.editors.active_mut().unwrap().set_scroll(0., 200., viewport), "the modified line is wider than the viewport");
+            workbench.editor_scrolled(cx);
+        });
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let after = cx.debug_bounds("multi-diff-deleted-line-0-2").expect("the deleted line 2 of the first file is drawn");
+    assert_eq!(after.left(), before.left() - px(200.), "the deleted line moves left by the scroll left");
     std::fs::remove_dir_all(dir).unwrap();
 }

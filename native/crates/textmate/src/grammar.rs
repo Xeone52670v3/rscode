@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::matcher::{Matcher, create_matchers};
 use crate::raw::{RawCaptures, RawGrammar, RawRule, Repository};
-use crate::rule::{Captures, END_RULE_ID, RegExpSource, RegExpSourceList, Rule, RuleKind, Scanner, WHILE_RULE_ID, escape_regexp};
+use crate::rule::{Captures, END_RULE_ID, Line, PatternPool, RegExpSource, RegExpSourceList, Rule, RuleKind, Scanner, WHILE_RULE_ID, escape_regexp};
 
 /// textMateTokenizationSupport.ts `tokenizeEncoded`: `this._grammar.tokenizeLine2(line, state, 500)`.
 const TOKENIZE_LINE_TIME_LIMIT: Duration = Duration::from_millis(500);
@@ -108,6 +108,8 @@ pub struct Grammar {
     balanced_brackets: Vec<Matcher>,
     unbalanced_brackets: Vec<Matcher>,
     balanced_allow_any: bool,
+    /// Per grammar, as the line ids that validate a pattern's last search are.
+    patterns: PatternPool,
     next_line_id: Cell<u64>,
     /// The root scope and each scope pushed on a scope once: the tokens of every line share them, where a scope per
     /// token held 190 bytes a token (issue 116). Keyed by the parent's address, which the child keeps alive.
@@ -264,6 +266,7 @@ impl Grammar {
             balanced_brackets: matchers(&configuration.balanced_bracket_selectors),
             unbalanced_brackets: matchers(&configuration.unbalanced_bracket_selectors),
             balanced_allow_any,
+            patterns: PatternPool::default(),
             next_line_id: Cell::new(0),
             root_scopes: OnceCell::new(),
             child_scopes: RefCell::default(),
@@ -287,7 +290,7 @@ impl Grammar {
         };
         let text = format!("{line}\n");
         let mut tokens = LineTokens { tokens: Vec::new(), last_end: 0 };
-        let mut line = Line { text: &text, id: self.new_line_id() };
+        let mut line = Line::new(&text, self.new_line_id());
         let start_state = state.clone();
         let (state, stopped_early) = self.tokenize_string(&mut line, is_first_line, 0, state, &mut tokens, true, Some(TOKENIZE_LINE_TIME_LIMIT))?;
         let line_length = text.len();
@@ -446,7 +449,7 @@ impl Grammar {
         }
         while let Some(while_stack) = while_rules.pop() {
             let scanner = self.compile_while(while_stack.rule_id, while_stack.end_rule.as_deref(), is_first_line, line_pos as isize == anchor_position)?;
-            match scanner.find_next_match(line.text, line.id, line_pos) {
+            match scanner.find_next_match(line, line_pos) {
                 Some((rule_id, captures)) if rule_id == WHILE_RULE_ID => {
                     let RuleKind::BeginWhile { while_captures, .. } = &self.rule(while_stack.rule_id).kind else { unreachable!() };
                     tokens.produce(self, &while_stack.content_name_scopes, captures[0].0);
@@ -470,7 +473,7 @@ impl Grammar {
     fn match_rule_or_injections(&self, line: &Line, is_first_line: bool, line_pos: usize, stack: &State, anchor_position: isize) -> Result<Option<(i64, Captures)>, onig::Error> {
         let allow_g = line_pos as isize == anchor_position;
         let scanner = self.compile_ag(stack.rule_id, stack.end_rule.as_deref(), is_first_line, allow_g)?;
-        let match_result = scanner.find_next_match(line.text, line.id, line_pos);
+        let match_result = scanner.find_next_match(line, line_pos);
         if self.injections.is_empty() {
             return Ok(match_result);
         }
@@ -481,7 +484,7 @@ impl Grammar {
                 continue;
             }
             let scanner = self.compile_ag(injection.rule_id, None, is_first_line, allow_g)?;
-            let Some((rule_id, captures)) = scanner.find_next_match(line.text, line.id, line_pos) else { continue };
+            let Some((rule_id, captures)) = scanner.find_next_match(line, line_pos) else { continue };
             // Injections are sorted by priority, so an earlier one at the same position wins.
             if best.as_ref().is_some_and(|(_, best, _)| captures[0].0 >= best[0].0) {
                 continue;
@@ -529,7 +532,7 @@ impl Grammar {
             let index = if *apply_end_pattern_last { list.items.len() - 1 } else { 0 };
             list.set_source(index, end_source.unwrap_or(&end.source));
         }
-        list.compile_ag(allow_a, allow_g)
+        list.compile_ag(allow_a, allow_g, &self.patterns)
     }
 
     fn compile_while(&self, rule_id: usize, end_source: Option<&str>, allow_a: bool, allow_g: bool) -> Result<Rc<Scanner>, onig::Error> {
@@ -544,7 +547,7 @@ impl Grammar {
         if while_.has_back_references {
             list.set_source(0, end_source.unwrap_or("\u{FFFF}"));
         }
-        list.compile_ag(allow_a, allow_g)
+        list.compile_ag(allow_a, allow_g, &self.patterns)
     }
 
     /// `collectPatterns`: a match pattern, a begin pattern, or an include's patterns, recursively.
@@ -585,7 +588,7 @@ impl Grammar {
                 let name_scopes = self.push_scopes(&stack.content_name_scopes, capture_rule.name(Some(line.text), Some(indices)));
                 let content_scopes = self.push_scopes(&name_scopes, capture_rule.content_name(line.text, indices));
                 let stack_clone = stack.push(retokenize_rule, start as isize, -1, false, None, name_scopes, content_scopes);
-                let mut sub_line = Line { text: &line.text[..end], id: self.new_line_id() };
+                let mut sub_line = line.up_to(end, self.new_line_id());
                 self.tokenize_string(&mut sub_line, is_first_line && start == 0, start, stack_clone, tokens, false, None)?;
                 continue;
             }
@@ -623,12 +626,6 @@ impl Grammar {
         };
         (token_type, balanced)
     }
-}
-
-/// The text being scanned; `id` is fresh per text so scanners can cache searches on it.
-struct Line<'a> {
-    text: &'a str,
-    id: u64,
 }
 
 struct LineTokens {

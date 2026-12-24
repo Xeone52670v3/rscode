@@ -142,6 +142,11 @@ impl QuickInputs {
         self.get(self.visible?)
     }
 
+    /// A deferred picker may open only if no intervening picker was shown.
+    pub(super) fn idle_generation(&self) -> Option<usize> {
+        self.visible.is_none().then_some(self.opened)
+    }
+
     pub(super) fn current_mut(&mut self) -> Option<&mut QuickInput> {
         self.get_mut(self.visible?)
     }

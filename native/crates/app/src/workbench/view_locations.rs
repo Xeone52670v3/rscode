@@ -418,7 +418,7 @@ impl Workbench {
         }
     }
 
-    fn side_bar_visible_container(&self) -> Option<&'static str> {
+    pub(super) fn side_bar_visible_container(&self) -> Option<&'static str> {
         self.side_bar_container().filter(|_| self.is_part_visible(Part::SideBar))
     }
 

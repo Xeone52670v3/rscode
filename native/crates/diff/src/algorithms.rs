@@ -137,43 +137,41 @@ impl DiffResult {
 }
 
 /// `DynamicProgrammingDiffing.compute`: the LCS that prefers long runs of matches (`equalityScore` weights them).
+/// Upstream keeps three `Array2D`s: a cell reads its own and the last row only, so just the directions stay whole.
 pub(crate) fn dynamic_programming(seq1: &impl Sequence, seq2: &impl Sequence, timeout: &Timeout, equality_score: Option<&dyn Fn(usize, usize) -> f64>) -> DiffResult {
     if seq1.len() == 0 || seq2.len() == 0 {
         return DiffResult::trivial(seq1, seq2, false);
     }
     let (w, h) = (seq1.len(), seq2.len());
-    let at = |s1: usize, s2: usize| s1 + s2 * w;
-    let mut lcs = vec![0f64; w * h];
+    let at = |s1: usize, s2: usize| s1 * h + s2;
     let mut directions = vec![0u8; w * h];
-    let mut lengths = vec![0usize; w * h];
+    let (mut lcs, mut last_lcs) = (vec![0f64; h], vec![0f64; h]);
+    // The run of matches that ends in a cell, 0 where it does not end in a match.
+    let (mut lengths, mut last_lengths) = (vec![0usize; h], vec![0usize; h]);
     for s1 in 0..w {
-        for s2 in 0..h {
-            if !timeout.is_valid() {
-                return DiffResult::trivial(seq1, seq2, true);
-            }
-            let horizontal = if s1 == 0 { 0. } else { lcs[at(s1 - 1, s2)] };
-            let vertical = if s2 == 0 { 0. } else { lcs[at(s1, s2 - 1)] };
-            let extended = if seq1.element(s1) == seq2.element(s2) {
-                let mut score = if s1 == 0 || s2 == 0 { 0. } else { lcs[at(s1 - 1, s2 - 1)] };
-                if s1 > 0 && s2 > 0 && directions[at(s1 - 1, s2 - 1)] == 3 {
-                    score += lengths[at(s1 - 1, s2 - 1)] as f64;
-                }
-                score + equality_score.map_or(1., |f| f(s1, s2))
-            } else {
-                -1.
-            };
-            let value = horizontal.max(vertical).max(extended);
-            if value == extended {
-                let previous = if s1 > 0 && s2 > 0 { lengths[at(s1 - 1, s2 - 1)] } else { 0 };
-                lengths[at(s1, s2)] = previous + 1;
-                directions[at(s1, s2)] = 3;
-            } else if value == horizontal {
-                directions[at(s1, s2)] = 1;
-            } else {
-                directions[at(s1, s2)] = 2;
-            }
-            lcs[at(s1, s2)] = value;
+        // Once a row: reading the clock costs more than a cell.
+        if !timeout.is_valid() {
+            return DiffResult::trivial(seq1, seq2, true);
         }
+        let element = seq1.element(s1);
+        let row = &mut directions[s1 * h..][..h];
+        for s2 in 0..h {
+            let horizontal = last_lcs[s2];
+            let vertical = if s2 == 0 { 0. } else { lcs[s2 - 1] };
+            let (diagonal, run) = if s2 == 0 { (0., 0) } else { (last_lcs[s2 - 1], last_lengths[s2 - 1]) };
+            let extended = if element == seq2.element(s2) { diagonal + run as f64 + equality_score.map_or(1., |f| f(s1, s2)) } else { -1. };
+            let value = horizontal.max(vertical).max(extended);
+            (row[s2], lengths[s2]) = if value == extended {
+                (3, run + 1)
+            } else if value == horizontal {
+                (1, 0)
+            } else {
+                (2, 0)
+            };
+            lcs[s2] = value;
+        }
+        std::mem::swap(&mut lcs, &mut last_lcs);
+        std::mem::swap(&mut lengths, &mut last_lengths);
     }
 
     let mut result = Vec::new();

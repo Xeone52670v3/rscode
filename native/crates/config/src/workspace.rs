@@ -72,6 +72,7 @@ impl Workspace {
     pub fn open(path: PathBuf) -> Workspace {
         let workspace = Workspace::unread(path);
         match workspace.file {
+            Some(file) if file.is_dir() => Workspace::folder(file),
             Some(file) => Workspace::from_file(file),
             None => workspace,
         }

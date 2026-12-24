@@ -747,7 +747,7 @@ impl Workbench {
         let shown = self.debug_hover.shown.as_ref()?;
         let found = self.debug_hover_descendant_matches(&shown.session_id, &shown.value, &query, &mut HashSet::new());
         let any_rows = self.debug.children.get(&(shown.session_id.clone(), shown.value.variables_reference)).is_some_and(|children| !children.is_empty());
-        (!found && any_rows).then(|| "No results found.".to_owned())
+        (!found && any_rows).then(|| crate::nls::localize_key(Some("vs/base/browser/ui/tree/abstractTree#not found"), "No results found.").into_owned())
     }
 
     /// A `VariablesRenderer` row; a click toggles an expandable one without focusing the tree (`mouseSupport: false`).

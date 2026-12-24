@@ -149,7 +149,7 @@ impl Workbench {
 
     /// The main window's custom menu bar takes the keys, off macOS; `compact` (its overflow button) and `hidden` not.
     fn menubar_takes_keys(&self, window: &Window) -> bool {
-        OS != Os::Macintosh && self.auxiliary_part_of_window(window).is_none() && !matches!(menubar_visibility(&self.setting("window.menuBarVisibility")), "compact" | "hidden")
+        OS != Os::Macintosh && self.auxiliary_part_of_window(window).is_none() && !matches!(self.menubar_effective_visibility(), "compact" | "hidden")
     }
 
     /// `shouldAltKeyFocus`.

@@ -440,6 +440,13 @@ impl LineLayout {
         self.text_x[self.column_at(x)]
     }
 
+    /// mouseTarget.ts `_getMouseColumn` (mouseColumn): on the text, the model visible column nearest `x`;
+    /// at or past the last char's midpoint, `x` itself, keeping the pointer's column past the line's end.
+    pub fn mouse_visible(&self, x: f32) -> f32 {
+        let column = self.column_at(x);
+        if column < self.len() { self.text_x[column] } else { x }
+    }
+
     /// `x` in the model text's x for a hover, which takes the char under the mouse (mouseTarget.ts
     /// `createMouseTargetFromHitTestPosition`'s range): an x on an injection is its column's.
     pub fn model_x(&self, x: f32) -> f32 {

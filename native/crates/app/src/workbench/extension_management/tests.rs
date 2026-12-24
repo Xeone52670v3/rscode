@@ -138,6 +138,44 @@ fn a_gallery_install_brings_its_dependencies_and_pack_first(cx: &mut TestAppCont
     assert_eq!(sent_jobs(&fixture.messages), ["a.dep", "a.leaf", "a.member", "a.root"]);
 }
 
+/// Starts `workbench` with version 1.0.0 of the gallery extension `a.yaml` installed; the gallery has 2.0.0.
+fn start_with_an_outdated_extension(fixture: &Fixture, workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    let description = json!({ "name": "yaml", "publisher": "a", "version": "1.0.0", "uuid": "uuid-a.yaml" });
+    let installed = exthost::scan::ScannedExtension { id: "a.yaml".into(), location: fixture.dir.clone(), description: description.into() };
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    workbench.update(cx, |workbench, cx| {
+        workbench.extensions = vec![installed.clone()];
+        workbench.set_installed_extensions(vec![installed], user, Vec::new(), cx);
+    });
+    cx.run_until_parked();
+}
+
+/// extensionsWorkbenchService.ts `eventuallyCheckForUpdates(true)` then `autoUpdateExtensions`: an outdated extension
+/// updates after startup with no command from the user.
+#[gpui::test]
+fn an_outdated_extension_updates_by_itself_at_startup(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("auto-update-startup", &[("a.yaml", &[], &[])], cx);
+    start_with_an_outdated_extension(&fixture, &workbench, cx);
+    assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
+}
+
+/// extensionsWorkbenchService.ts `UpdatesCheckInterval`: a window left open checks again after 12 hours, and reads
+/// `extensions.autoCheckUpdates` at that time.
+#[gpui::test]
+fn an_outdated_extension_updates_by_itself_at_the_next_interval(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("auto-update-interval", &[("a.yaml", &[], &[])], cx);
+    let auto_check = |on: bool, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(on)), config::service::Target::User, None, &[]).unwrap());
+    };
+    auto_check(false, cx);
+    start_with_an_outdated_extension(&fixture, &workbench, cx);
+    assert_eq!(sent_jobs(&fixture.messages), Vec::<String>::new(), "the startup check is off");
+    auto_check(true, cx);
+    cx.executor().advance_clock(Duration::from_secs(12 * 60 * 60));
+    cx.run_until_parked();
+    assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
+}
+
 /// extensionsActions.ts `InstallAnotherVersionAction`: a pre-release install picks from every compatible version, the
 /// installed one marked current, and the picked version installs.
 #[gpui::test]
@@ -286,6 +324,42 @@ fn failed_install_uses_the_gallery_message_and_preserves_the_id(cx: &mut TestApp
         cx.run_until_parked();
         workbench.read_with(cx, |workbench, _| assert!(workbench.notifications.model.items.iter().any(|item| item.message.raw == expected)));
     }
+}
+
+#[gpui::test]
+fn refresh_finds_a_local_changelog_with_the_gallery_offline(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("offline-changelog", &[], cx);
+    let extensions = fixture.dir.join("extensions");
+    let folder = extensions.join("fixture.cache-1.0.0");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("package.json"), r#"{"name":"cache","publisher":"fixture","version":"1.0.0","engines":{"vscode":"^1.90.0"}}"#).unwrap();
+    std::fs::write(extensions.join("extensions.json"), r#"[{"identifier":{"id":"fixture.cache"},"version":"1.0.0","relativeLocation":"fixture.cache-1.0.0"}]"#).unwrap();
+    let (other_group, other_model) = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.stores = exthost::stores::test_support::product_gallery(&exthost::stores::test_support::closed_url(), &crate::VERSION);
+        workbench.extensions_viewlet.user = Some(UserExtensions::new(extensions, &crate::VERSION));
+        workbench.extensions_viewlet.builtins = vec![exthost::scan::scan_extension(&Path::new(env!("VSCODE_SRC")).join("extensions/markdown-language-features"), true).unwrap()];
+        assert!(workbench.rescan_installed_extensions());
+        let neighbor = workbench.find_extension("vscode.markdown-language-features").unwrap();
+        workbench.open_extension_editor(neighbor, false, window, cx);
+        let other = (workbench.editors.id, workbench.editors.pane_editor().unwrap().model_id);
+        drop(workbench.execute_command("workbench.action.newGroupRight", vec![], window, cx));
+        assert_ne!(workbench.editors.id, other.0);
+        let extension = workbench.find_extension("fixture.cache").unwrap();
+        workbench.open_extension_editor(extension, false, window, cx);
+        other
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("extension-changelog-tab").is_none());
+    std::fs::write(folder.join("CHANGELOG.md"), "# New history").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("workbench.extensions.action.refreshExtension", vec![], window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("extension-changelog-tab").is_some());
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.group_active(other_group).map(|(pane, _)| pane.model_id), Some(other_model));
+        assert_eq!(workbench.extension_editors.len(), 2, "refresh keeps the other group's README state");
+    });
 }
 
 /// The Extensions view's installed Zed package names its languages by the window's ids: its "Shell Script" is

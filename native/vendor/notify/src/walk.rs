@@ -25,14 +25,16 @@ impl WalkFailure {
 // Inotify and kqueue manage recursive watches one directory at a time.
 pub(crate) mod recursive {
     use crate::paths::{WatchPath, reported_path};
+    use std::borrow::Borrow;
     use std::collections::{BTreeSet, HashMap};
     use std::ops::Bound;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     #[derive(Clone, Debug)]
     pub(crate) struct WatchMetadata {
         pub(crate) is_recursive: bool,
-        pub(crate) reported_path: PathBuf,
+        pub(crate) reported_path: Arc<Path>,
         pub(crate) is_user_watch: bool,
         pub(crate) user_is_recursive: bool,
         pub(crate) user_data: Option<u64>,
@@ -87,7 +89,7 @@ pub(crate) mod recursive {
             {
                 self.roots.push(WatchPath::from_parts(
                     entry.absolute.clone(),
-                    nested.reported_path.clone(),
+                    nested.reported_path.to_path_buf(),
                     nested.user_data,
                 ));
             }
@@ -99,10 +101,18 @@ pub(crate) mod recursive {
         /// Hands the watch of `path` to `root`, the recursive user watch that covers it.
         pub(crate) fn inherit(&mut self, root: &WatchPath, path: PathBuf) {
             let path = root.child(path);
-            self.reported_path = path.requested;
+            self.reported_path = path.requested.into();
             self.user_data = path.user_data;
             self.is_user_watch = false;
             self.user_is_recursive = false;
+        }
+
+        /// Makes the reported path share the allocation of `path`, the watched path, when both are
+        /// spelled the same.
+        pub(crate) fn share_path(&mut self, path: &Arc<Path>) {
+            if self.reported_path.as_os_str() == path.as_os_str() {
+                self.reported_path = path.clone();
+            }
         }
 
         pub(crate) fn user_data_for(
@@ -131,7 +141,7 @@ pub(crate) mod recursive {
                 Some(existing) if !is_user_watch && existing.is_user_watch => {
                     existing.reported_path.clone()
                 }
-                _ => path.requested.clone(),
+                _ => path.requested.as_path().into(),
             };
             let user_data = Self::user_data_for(path, is_user_watch, existing_watch);
 
@@ -163,23 +173,25 @@ pub(crate) mod recursive {
         })
     }
 
-    pub(crate) fn preserved_watch_roots<'a, I>(
+    pub(crate) fn preserved_watch_roots<'a, P, I>(
         path: &Path,
         remove_recursive: bool,
         watches: I,
     ) -> Vec<(PathBuf, bool)>
     where
-        I: IntoIterator<Item = (&'a PathBuf, &'a WatchMetadata)>,
+        P: AsRef<Path> + 'a,
+        I: IntoIterator<Item = (&'a P, &'a WatchMetadata)>,
     {
         if remove_recursive {
             Vec::new()
         } else {
             watches
                 .into_iter()
+                .map(|(candidate, watch)| (candidate.as_ref(), watch))
                 .filter(|(candidate, watch)| {
                     watch.is_user_watch && *candidate != path && candidate.starts_with(path)
                 })
-                .map(|(path, watch)| (path.clone(), watch.user_is_recursive))
+                .map(|(path, watch)| (path.to_path_buf(), watch.user_is_recursive))
                 .collect()
         }
     }
@@ -188,32 +200,32 @@ pub(crate) mod recursive {
     ///
     /// Paths compare by component, so a directory sorts directly before its subtree and the cost
     /// depends on the size of the subtree, not the number of watches.
-    pub(crate) fn subtree<'a>(
-        watch_paths: &'a BTreeSet<PathBuf>,
+    pub(crate) fn subtree<'a, P: Borrow<Path> + Ord>(
+        watch_paths: &'a BTreeSet<P>,
         root: &'a Path,
-    ) -> impl Iterator<Item = &'a PathBuf> {
+    ) -> impl Iterator<Item = &'a P> {
         watch_paths
             .range::<Path, _>((Bound::Included(root), Bound::Unbounded))
-            .take_while(move |path| path.starts_with(root))
+            .take_while(move |path| (*path).borrow().starts_with(root))
     }
 
     /// Selects the watches to remove or reset among the `descendants` of a removed root watch.
-    pub(crate) fn watch_removal_paths<'a>(
+    pub(crate) fn watch_removal_paths<'a, P: AsRef<Path> + Clone + 'a>(
         remove_recursive: bool,
-        descendants: impl Iterator<Item = (&'a PathBuf, &'a WatchMetadata)>,
-    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        descendants: impl Iterator<Item = (&'a P, &'a WatchMetadata)>,
+    ) -> (Vec<P>, Vec<P>) {
         let descendants: Vec<_> = descendants.collect();
         let preserved_roots = descendants
             .iter()
             .filter(|(_, watch)| !remove_recursive && watch.is_user_watch)
-            .map(|(path, watch)| (path.as_path(), watch.user_is_recursive))
-            .collect::<HashMap<_, _>>();
+            .map(|&(path, watch)| (path.as_ref(), watch.user_is_recursive))
+            .collect::<HashMap<&Path, _>>();
         let mut remove = Vec::new();
         let mut reset = Vec::new();
         for (candidate, _) in descendants {
-            if preserved_roots.contains_key(candidate.as_path()) {
+            if preserved_roots.contains_key(candidate.as_ref()) {
                 reset.push(candidate.clone());
-            } else if preserved_watch_mode(candidate, &preserved_roots).is_none() {
+            } else if preserved_watch_mode(candidate.as_ref(), &preserved_roots).is_none() {
                 remove.push(candidate.clone());
             }
         }
@@ -233,7 +245,7 @@ pub(crate) mod recursive {
             (watch.is_user_watch && watch.user_is_recursive).then(|| {
                 WatchPath::from_parts(
                     ancestor.to_path_buf(),
-                    watch.reported_path.clone(),
+                    watch.reported_path.to_path_buf(),
                     watch.user_data,
                 )
             })
@@ -241,12 +253,12 @@ pub(crate) mod recursive {
     }
 
     /// Updates a user watch and its inherited descendants without changing OS watches.
-    pub(crate) fn update_watch_user_data<'a>(
+    pub(crate) fn update_watch_user_data<'a, P: AsRef<Path> + 'a>(
         root: &Path,
         is_recursive: bool,
         user_data: Option<u64>,
         preserved_roots: &[(PathBuf, bool)],
-        watches: impl Iterator<Item = (&'a PathBuf, &'a mut WatchMetadata)>,
+        watches: impl Iterator<Item = (&'a P, &'a mut WatchMetadata)>,
     ) {
         // The owned snapshot allows the caller to mutate the watch map during this pass.
         let preserved_roots = preserved_roots
@@ -254,6 +266,7 @@ pub(crate) mod recursive {
             .map(|(path, recursive)| (path.as_path(), *recursive))
             .collect();
         for (path, watch) in watches {
+            let path = path.as_ref();
             if path == root
                 || (is_recursive
                     && path.starts_with(root)
@@ -271,7 +284,7 @@ pub(crate) mod recursive {
         fn user_watch(reported_path: &str, is_recursive: bool) -> WatchMetadata {
             WatchMetadata {
                 is_recursive,
-                reported_path: PathBuf::from(reported_path),
+                reported_path: Path::new(reported_path).into(),
                 is_user_watch: true,
                 user_is_recursive: is_recursive,
                 user_data: None,

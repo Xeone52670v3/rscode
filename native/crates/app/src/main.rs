@@ -280,11 +280,7 @@ fn main() -> anyhow::Result<()> {
     let positional = &parsed.positional;
     // windowsMainService.ts keeps the path as given (no realpath), so /var stays /var on macOS; a file path alone
     // opens an empty window with the file.
-    let mut command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
-    // The first start has no window to remove from: windowsMainService.ts opens the folders instead.
-    command_line.without_window();
-    let workspace = command_line.workspaces.into_iter().next().map(Workspace::open).or_else(|| command_line.folder_uris.into_iter().next().map(Workspace::folder_uri));
-    let files = command_line.files;
+    let command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
     let development = ExtensionDevelopment::from_args(&args)?;
     // An unbundled build gets no `open-url` event: `--open-url <url>` hands the url in.
     let open_url = flag_value("--open-url");
@@ -318,7 +314,7 @@ fn main() -> anyhow::Result<()> {
     // Read once: a change of argv.json needs a restart, as upstream.
     let window_args = [args.as_slice(), &exthost::proposed_api::argv_json_arguments(&output::log_levels::argv_file(&home))].concat();
     let app = AppState { args: window_args, runtime, user_data, app_root, builtins, user_extensions_folder: extensions_folder, shared_storage };
-    let startup = WindowRequest { workspace, files, development, host_debug: ExtensionHostDebug::from_args(&args), open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, profile: cli_profile, ..WindowRequest::default() };
+    let mut startup: Vec<_> = startup_requests(command_line, WindowRequest { development, host_debug: ExtensionHostDebug::from_args(&args), open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, profile: cli_profile, ..WindowRequest::default() }).collect();
     #[cfg(target_os = "macos")]
     touch_bar::ignore_stale_finder_observations();
     let application = application();
@@ -355,6 +351,7 @@ fn main() -> anyhow::Result<()> {
         for ui in restored.iter_mut().filter_map(|window| window.ui.as_mut()) {
             ui.minimized &= exact_restore.is_some();
         }
+        reuse_startup_backup(&app.user_data, &mut startup[0], &mut restored);
         let opens_startup = !opens_documents && (!no_cli_paths || restored.is_empty());
         cx.spawn(async move |cx| {
             let mut opened_urls = futures::StreamExt::chain(futures::stream::iter(launch_urls), urls);
@@ -371,9 +368,14 @@ fn main() -> anyhow::Result<()> {
         for window in restored {
             open_window_or_log(restored_request(window), cx);
         }
-        if opens_startup && let Err(error) = open_window(startup, cx) {
-            eprintln!("{error:#}");
-            std::process::exit(1);
+        if opens_startup {
+            let (opened, files_window) = open_startup_windows(startup.into_iter(), |request| open_window(request, cx));
+            if opened == 0 && cx.windows().is_empty() {
+                std::process::exit(1);
+            }
+            if let Some(handle) = files_window {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
         }
         // app.ts `resolveShellEnvironment(..., notifyOnError: true)` once the first window opened: to the focused one.
         if let Some(message) = shell_env_error
@@ -440,6 +442,61 @@ pub(crate) struct WindowRequest {
     /// The title bar style of a window that loads again (`load_in_window`): the frame it was created with, though
     /// `window.titleBarStyle` changed meanwhile (title_bar_style.rs).
     pub native_title_bar: Option<bool>,
+}
+
+/// windowsMainService.ts `open`: focus the window with files after opening the other workspaces.
+fn open_startup_windows<T>(requests: impl Iterator<Item = WindowRequest>, mut open: impl FnMut(WindowRequest) -> anyhow::Result<T>) -> (usize, Option<T>) {
+    let mut opened = 0;
+    let mut files_window = None;
+    for request in requests {
+        let has_files = !request.files.is_empty();
+        let wait_marker = request.files.wait_marker.clone();
+        match open(request) {
+            Ok(handle) => {
+                opened += 1;
+                if has_files {
+                    files_window = Some(handle);
+                }
+            }
+            Err(error) => {
+                eprintln!("[windows] opening a window: {error:#}");
+                // No window owns the marker, and `code --wait` waits for its deletion while another window keeps the app open.
+                if let Some(marker) = wait_marker {
+                    let _ = std::fs::remove_file(marker);
+                }
+            }
+        }
+    }
+    // Only the first request can have files. A lone successful window already has focus.
+    (opened, files_window.filter(|_| opened > 1))
+}
+
+/// windowsMainService.ts `open`: one window per workspace, with files and the wait marker on the first only.
+fn startup_requests(mut command_line: workbench::command_line::CommandLine, mut first: WindowRequest) -> impl Iterator<Item = WindowRequest> {
+    command_line.without_window();
+    let multiple = command_line.workspaces.len() + command_line.folder_uris.len() > 1;
+    let workspaces = command_line.workspaces.into_iter().map(Workspace::open).chain(command_line.folder_uris.into_iter().map(Workspace::folder_uri));
+    // windowsMainService.ts `doOpen` keeps the first occurrence across paths and --folder-uri.
+    let mut seen = std::collections::HashSet::new();
+    let mut workspaces = workspaces.filter(move |workspace| {
+        !multiple || seen.insert(match &workspace.file {
+            Some(file) => config::workspace::local_folder_key(file),
+            None => config::workspace::folder_key(&workspace.folders[0]),
+        })
+    });
+    first.workspace = workspaces.next();
+    first.files = command_line.files;
+    let profile = first.profile.clone();
+    let development = first.development.clone();
+    // The environment only: the inspect port would be one for every host and `debug_id` finds the debugged window.
+    let host_env = first.host_debug.env.clone();
+    std::iter::once(first).chain(workspaces.map(move |workspace| WindowRequest {
+        workspace: Some(workspace),
+        profile: profile.clone(),
+        development: development.clone(),
+        host_debug: ExtensionHostDebug { env: host_env.clone(), ..ExtensionHostDebug::default() },
+        ..WindowRequest::default()
+    }))
 }
 
 /// `--profile <name>` and `--profile-temp`: windowsMainService.ts `forceProfile` and `forceTempProfile`, given only
@@ -529,7 +586,11 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
         // Once per platform window, not per workbench: the callback has no entity to end with, and a window that
         // loads another workbench (`load_in_window`) keeps it.
         workbench::title_bar_style::refresh_on_decorations_change(window);
-        cx.new(|cx| build_workbench(prepared, window, cx))
+        cx.new(|cx| {
+            let workbench = build_workbench(prepared, window, cx);
+            workbench.report_startup_timings(None, cx);
+            workbench
+        })
     })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;
@@ -547,7 +608,12 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
 #[cfg(not(test))]
 pub(crate) fn load_in_window(handle: gpui::AnyWindowHandle, request: WindowRequest, activate: bool, cx: &mut App) -> anyhow::Result<()> {
     let (prepared, _) = prepare_window(request, cx)?;
-    workbench::host::replace_workbench(handle, activate, cx, |window, cx| build_workbench(prepared, window, cx))
+    workbench::host::replace_workbench(handle, activate, cx, |window, cx| {
+        let workbench = build_workbench(prepared, window, cx);
+        // A reload leaves the window where it is, another folder brings it to the front (`relaunch_with`).
+        workbench.report_startup_timings(Some(if activate { "ReopenedWindow" } else { "ReloadedWindow" }), cx);
+        workbench
+    })
 }
 
 /// A window's request with what `prepare_window` read for it: everything its workbench starts from but the platform
@@ -1170,6 +1236,26 @@ fn last_session_windows(user_data: &Path, cli_paths: bool, opens_documents: bool
     windows
 }
 
+/// windowsMainService.ts `doOpen`: open files in the restored empty window that already owns their hot-exit
+/// backup. If a backup is not in the saved window list, let the new window recover it as usual.
+fn reuse_startup_backup(user_data: &Path, startup: &mut WindowRequest, restored: &mut Vec<windows_state::WindowState>) {
+    let owner = |backup: String| restored.iter().position(|window| {
+        window.workspace.is_none() && window.folder.is_none()
+            && window.backup_path.as_deref().and_then(Path::file_name).is_some_and(|name| name == backup.as_str())
+    });
+    if startup.workspace.is_none()
+        && !startup.files.is_empty()
+        && !restored.is_empty()
+        && let Some(owners) = backups::empty_window_backups(user_data).into_iter().map(owner).collect::<Option<Vec<_>>>()
+        && let Some(&index) = owners.first()
+    {
+        let window = restored.remove(index);
+        startup.backup_folder = window.backup_path;
+        // The file was asked for, so its window does not come back minimized.
+        startup.ui = window.ui.map(|ui| windows_state::UiState { minimized: false, ..ui });
+    }
+}
+
 /// windowsMainService.ts `doOpen` of a window of the last session: its workspace file, else its folder by URI
 /// (`resolveOpenable`), with its empty window backup folder and its state.
 fn restored_request(window: windows_state::WindowState) -> WindowRequest {
@@ -1194,6 +1280,49 @@ fn a_finder_launch_restores_the_last_session_only_with_preserve() {
     assert_eq!(restored_with("preserve"), [folder]);
     assert_eq!(restored_with("all"), []);
     std::fs::remove_dir_all(&user_data).unwrap();
+}
+
+#[test]
+fn a_file_startup_reuses_only_the_window_that_owns_its_backup() {
+    use workbench::command_line::{FileToOpen, FilesToOpen};
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("rscode-startup-backup-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let home = |id: &str| dir.join("Backups").join(id);
+    let draft = uri::Uri::parse("untitled:Untitled-1").unwrap();
+    let backed_up = |id: &str| {
+        backups::register(&dir, "emptyWindows", json!({ "backupFolder": id }));
+        windows_state::WindowState { backup_path: Some(home(id)), ..Default::default() }
+    };
+    let recovered = windows_state::WindowState {
+        ui: Some(windows_state::UiState { mode: windows_state::NORMAL, display: None, x: 10., y: 20., width: 800., height: 600., minimized: true }),
+        ..backed_up("after-last-session")
+    };
+    let old = backed_up("last-session");
+    let mut restored = vec![old.clone()];
+    backups::write(&home("after-last-session"), &draft, "", None, b"recovered").unwrap();
+    let files = FilesToOpen {
+        open: vec![FileToOpen { path: "requested.ts".into(), line: None, column: None }],
+        wait_marker: Some("wait".into()),
+        ..Default::default()
+    };
+    let mut startup = WindowRequest { files: files.clone(), ..Default::default() };
+    reuse_startup_backup(&dir, &mut startup, &mut restored);
+    assert!(startup.backup_folder.is_none(), "an older empty window must not shadow an unlisted backup");
+    assert_eq!(restored, [old.clone()]);
+
+    backups::write(&home("last-session"), &draft, "", None, b"older").unwrap();
+    let mut restored = vec![recovered.clone()];
+    reuse_startup_backup(&dir, &mut startup, &mut restored);
+    assert!(startup.backup_folder.is_none(), "no other window recovers the unlisted backup");
+    assert_eq!(restored, [recovered.clone()]);
+
+    restored.push(old.clone());
+    reuse_startup_backup(&dir, &mut startup, &mut restored);
+    let shown = recovered.ui.map(|ui| windows_state::UiState { minimized: false, ..ui });
+    assert_eq!((startup.backup_folder, startup.ui, startup.files), (recovered.backup_path, shown, files));
+    assert_eq!(restored, [old]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// windowsMainService.ts `open` with `addRecentlyOpened`: the window's folder or workspace and its file.
@@ -1308,7 +1437,7 @@ pub(crate) fn scan_system_extensions(app_root: &Path) -> anyhow::Result<Vec<Scan
 #[test]
 fn a_checkout_run_scans_the_port_extensions() {
     let ids: Vec<String> = scan_system_extensions(Path::new(env!("VSCODE_SRC"))).unwrap().into_iter().map(|extension| extension.id).collect();
-    assert!(ids.iter().any(|id| id == "rscode.apache") && ids.iter().any(|id| id == "rscode.dotenv-intellisense"), "{ids:?}");
+    assert!(ids.iter().any(|id| id == "rscode.apache") && ids.iter().any(|id| id == "rscode.blood") && ids.iter().any(|id| id == "rscode.dotenv-intellisense"), "{ids:?}");
 }
 
 /// `os.homedir()`: a Windows session started from Explorer has `USERPROFILE` but no `HOME`.

@@ -17,6 +17,7 @@ use crate::theme::load_theme;
 use crate::uri::Uri;
 use crate::workbench::Workbench;
 use crate::workbench::opener::Target;
+use crate::workbench::window_title::default_title;
 use crate::workbench::workspace_editing::{file_folder_to_add, uri_folder_to_add, workspace_folders_to_remove};
 
 /// mainThreadWorkspace.ts `$getWorkspaceFolderLocations`: once the host asks, each folder's one location (itself)
@@ -228,7 +229,7 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     let untitled = file.expect("the window entered a workspace");
     assert!(untitled.starts_with(user_data.join("Workspaces")), "{}", untitled.display());
     assert_eq!(folders, [dir.join("a"), dir.join("b")]);
-    assert_eq!(title, "Untitled (Workspace)");
+    assert_eq!(title, default_title("Untitled (Workspace)"));
     assert_eq!(settings.lock().unwrap().workspace.as_ref().and_then(|workspace| workspace.file.clone()), Some(untitled.clone()));
     assert!(messages.try_iter().any(|message| message.method == "stopExtensionHost"), "the old extension host was stopped");
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extension_host_starts), 1, "a new extension host started");
@@ -240,7 +241,7 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     workbench.update_in(cx, |workbench, window, cx| workbench.save_workspace_as(target.clone(), window, cx));
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.workspace().unwrap().file.clone()), Some(target.clone()));
-    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), "saved (Workspace)");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), default_title("saved (Workspace)"));
     assert!(!untitled.exists(), "entering the saved workspace deletes the untitled one");
     assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
 }

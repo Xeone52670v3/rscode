@@ -11,7 +11,7 @@ mod macos;
 #[cfg(target_os = "linux")]
 pub use linux::{current_key_event, current_layout_info, current_raw_mapping, xkb_key_code};
 #[cfg(target_os = "macos")]
-pub use macos::{current_key_event, current_layout_info, current_raw_mapping};
+pub use macos::{current_key_event, current_layout_info, current_physical_key, current_raw_mapping, input_method_active};
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

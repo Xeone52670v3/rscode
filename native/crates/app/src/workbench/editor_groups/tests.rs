@@ -79,6 +79,29 @@ fn limited_workbench<'a>(name: &str, limit: usize, cx: &'a mut TestAppContext) -
     (dir, workbench, cx)
 }
 
+#[gpui::test]
+fn splitting_extension_details_leaves_the_new_group_empty(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("split-extension-details", &[], cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let extension = scan_extension(&workbench.app_root.join("extensions/theme-defaults"), true).unwrap();
+        workbench.extensions_viewlet.installed.push(extension);
+        let extension = workbench.find_extension("vscode.theme-defaults").unwrap();
+        workbench.open_extension_editor(extension, false, window, cx);
+    });
+    let original = groups(&workbench, cx).0.pop().unwrap();
+    assert_eq!(original.len(), 1);
+    run(&workbench, "workbench.action.splitEditorRight", cx);
+    assert_eq!(groups(&workbench, cx), (vec![original.clone(), vec![]], 1));
+    workbench.update(cx, |workbench, _| {
+        workbench.refresh_extension_editors();
+        assert_eq!(workbench.extension_editors.len(), 1, "a refresh keeps the details of a tab in another group");
+    });
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+    run(&workbench, "workbench.action.splitEditorToRightGroup", cx);
+    assert_eq!(groups(&workbench, cx), (vec![original.clone(), original], 1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// rscode#1158: both showTextDocument and vscode.open pass preview: false as pinned: true, not sticky.
 #[gpui::test]
 fn the_editor_limit_applies_to_files_opened_by_extensions(cx: &mut TestAppContext) {

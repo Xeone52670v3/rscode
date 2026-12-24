@@ -151,3 +151,45 @@ fn rounded_quads_match_chromium() {
     println!("{report}");
     assert!(!failed, "GPUI's rounded quads differ from Chromium's:\n{report}");
 }
+
+/// A menu over an extension's webview: GPUI leaves a transparent hole where the page shows through, so the blur has
+/// nothing of the page to read. There the glass is the solid surface color, not the tint over black.
+#[test]
+fn frosted_glass_over_a_native_view_is_the_solid_surface_color() {
+    use gpui::{AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, Corners, DevicePixels, HitboxId, NativeViewId, PaintNativeView, PolychromeSprite, Quad, ScaledPixels, Scene, TileId};
+    let square = |left: f32, width: f32| Bounds { origin: point(ScaledPixels(left), ScaledPixels(0.)), size: size(ScaledPixels(width), ScaledPixels(128.)) };
+    let window = square(0., 256.);
+    let content_mask = ContentMask { bounds: window };
+    let surface = gpui::Hsla::from(rgba(0x204060ff));
+    let bits = |value: f32| DevicePixels(value.to_bits() as i32);
+    let mut scene = Scene::default();
+    scene.insert_primitive(Quad { bounds: window, content_mask, background: gpui::white().into(), ..Default::default() });
+    // The page fills the right half of the window.
+    let page = square(128., 128.);
+    scene.insert_primitive(PaintNativeView { order: 0, id: NativeViewId::for_test(1), hitbox_id: HitboxId::placeholder(), bounds: page, content_mask: ContentMask { bounds: page }, background: gpui::white() });
+    // What `Window::paint_backdrop_blur` inserts: the surface at 50% over a 4px blur (gpui `fast::backdrop::sprite`).
+    scene.insert_primitive(PolychromeSprite {
+        order: 0,
+        pad: 0,
+        grayscale: false.into(),
+        opacity: 1.,
+        bounds: window,
+        content_mask,
+        corner_radii: Corners::default(),
+        tile: AtlasTile {
+            texture_id: AtlasTextureId { index: gpui::BACKDROP_TEXTURE_INDEX, kind: AtlasTextureKind::Polychrome },
+            tile_id: TileId(4f32.to_bits()),
+            padding: 0,
+            bounds: Bounds { origin: point(bits(surface.h), bits(surface.s)), size: size(bits(surface.l), bits(0.5)) },
+        },
+    });
+    scene.finish();
+    let image = gpui_platform::current_headless_renderer().unwrap().unwrap().render_scene_to_image(&scene, size(DevicePixels(256), DevicePixels(128))).unwrap();
+    let assert_near = |x: u32, expected: [u8; 4]| {
+        let pixel = image.get_pixel(x, 64).0;
+        assert!(pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2), "{pixel:?} at {x}, expected {expected:?}");
+    };
+    // Over GPUI's own white content the 50% tint stays see-through.
+    assert_near(32, [0x90, 0xa0, 0xb0, 0xff]);
+    assert_near(224, [0x20, 0x40, 0x60, 0xff]);
+}

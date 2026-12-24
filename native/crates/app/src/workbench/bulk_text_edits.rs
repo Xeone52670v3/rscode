@@ -168,14 +168,13 @@ impl Workbench {
     }
 
     /// `ITextModelService.createModelReference`: a file from disk, or what the session read from an extension's provider.
-    pub(super) fn resolve_document(&self, scheme: &str, path: &Path, provider_files: &Value) -> Result<TextDocument, Value> {
+    pub(super) fn resolve_document(&mut self, scheme: &str, path: &Path, provider_files: &Value) -> Result<TextDocument, Value> {
+        if crate::editor::on_disk(scheme) {
+            return self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())));
+        }
         let settings = self.settings.lock().unwrap();
         if scheme == "untitled" {
             return Ok(TextDocument::untitled(path, "", None, &self.languages, &settings));
-        }
-        if crate::editor::on_disk(scheme) {
-            let bytes = std::fs::read(path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?;
-            return Ok(TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &settings));
         }
         let file = provider_files.as_array().into_iter().flatten().find(|file| uri_parts(&file["uri"]).is_ok_and(|(file_scheme, file_path)| file_scheme == scheme && file_path == path));
         let Some(file) = file else {

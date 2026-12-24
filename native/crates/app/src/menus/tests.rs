@@ -469,6 +469,17 @@ fn shared_menu_titles_follow_their_own_keys_without_changing_actions() {
     assert!(actions(MenuId::EditorContext).iter().any(|action| matches!(action, MenuAction::Submenu { title, actions, .. } if title == "Podejrzyj" && actions.iter().any(|item| matches!(item, MenuAction::Command { id, title, enabled: false, .. } if id == "editor.action.peekDefinition" && title == "Podejrzyj definicję")))));
 }
 
+/// markers.contribution.ts `ProblemsPanelContext`: not in the reference dump's `nlsKeys` either.
+#[test]
+fn problems_context_menu_titles_follow_their_own_keys() {
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/contrib/markers/browser/markers.contribution": { "copyMarker": "Kopieren", "copyMessage": "Meldung kopieren" },
+    }));
+    let registry = workbench_menus();
+    let titles: Vec<_> = registry.iter().filter(|item| item.menu == MenuId::ProblemsPanelContext).map(|item| item.title.as_str()).collect();
+    assert_eq!(titles, ["Kopieren", "Meldung kopieren", "Meldung kopieren"]);
+}
+
 /// namedLayouts.contribution.ts `NamedLayoutsMenu` and commentsEditorContribution.ts `CommentGlyphContext`: neither
 /// menu is in the reference dump's `nlsKeys`, so their titles resolve by their own keys.
 #[test]

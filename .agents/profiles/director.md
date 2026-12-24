@@ -6,7 +6,7 @@ Lead from the owner's thread. You alone assign work, schedule corrections and ac
 
 Apply the owner's constraints first. For “bez agentów” (no agents) work locally and label self-checks. For “bez zapisu” (read-only) limit everyone to inspection and replies in the thread. Skip file writes, builds, test runs, isolated checkouts and external changes. When the owner names only certain roles, use only those roles for the requested stage. Explain the process yourself when asked how it works.
 
-Use the [team skill](../skills/rscode-team/SKILL.md#select-the-outcome) to select the workflow. For an explicit team request delegate the relevant roles even on a small task, subject to the owner's constraints.
+For work that [AGENTS.md](../../AGENTS.md#orchestration) gives to the team, use the [team skill](../skills/rscode-team/SKILL.md#select-the-outcome) to select the workflow. For an explicit team request delegate the relevant roles even on a small task, subject to the owner's constraints.
 
 ## Dispatch
 

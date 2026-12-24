@@ -1,9 +1,9 @@
 diff --git a/src/bootstrap-exthost.ts b/src/bootstrap-exthost.ts
 new file mode 100644
-index 00000000000..2294a81537f
+index 00000000000..4285bc51955
 --- /dev/null
 +++ b/src/bootstrap-exthost.ts
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,26 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -23,5 +23,10 @@ index 00000000000..2294a81537f
 +globalThis._VSCODE_FILE_ROOT = import.meta.dirname;
 +
 +removeGlobalNodeJsModuleLookupPaths();
++
++// Match the Node desktop host: a global "self" makes some desktop extensions select a web-worker entry.
++if (process.versions.bun) {
++	Reflect.deleteProperty(globalThis, 'self');
++}
 +
 +await import('./vs/workbench/api/node/extensionHostProcess.js');

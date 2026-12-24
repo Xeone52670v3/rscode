@@ -478,6 +478,8 @@ impl Workbench {
 
     /// The template of `profile`: its files, its user global state and its extensions (`getLocalExtensions`).
     fn profile_template(&self, profile: &Profile, name: &str) -> Value {
+        // Before the locks: `local_extensions` locks `profile_storage` and, in a virtual workspace, `settings` again.
+        let extensions = self.profile_extensions(profile);
         let settings = self.settings.lock().unwrap();
         let global_state = match self.user_data_profiles.state.as_ref().is_some_and(|state| state.current.id == profile.id) {
             true => None,
@@ -485,7 +487,6 @@ impl Workbench {
         };
         let current = self.profile_storage.lock().unwrap();
         let global_state = global_state.as_ref().unwrap_or(&current);
-        let extensions = self.profile_extensions(profile);
         profile_template::export_template(profile, name, Flags::ALL, &settings.registry, &settings.configuration, global_state, &extensions)
     }
 

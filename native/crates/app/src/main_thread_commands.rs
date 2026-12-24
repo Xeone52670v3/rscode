@@ -263,7 +263,7 @@ fn route(proxy: &str, method: &str) -> Option<(Path, Handler)> {
         }),
         ("MainThreadPower", _) => (Blocking, |_, request, _, _| Outcome::Ready(crate::power::request(&request.method, &request.args).map_err(|error| serialized_error(&error)))),
         ("MainThreadDocuments", "$tryOpenDocument") => {
-            (Blocking, |workbench, request, _, cx| Outcome::Ready(workbench.try_open_document(&arg(&request, 0), &arg(&request, 1), &arg(&request, 2), arg(&request, 3) == true, cx)))
+            (Blocking, |workbench, request, _, cx| Outcome::Ready(workbench.try_open_text_document(&arg(&request, 0), &arg(&request, 1), &arg(&request, 2), arg(&request, 3) == true, cx)))
         }
         ("MainThreadDocuments", "$tryCreateDocument") => (Blocking, |workbench, request, _, cx| Outcome::Ready(workbench.try_create_document(&arg(&request, 0), cx))),
         ("MainThreadDocuments", "$trySaveDocument") => (Blocking, |workbench, request, _, cx| match workbench.try_save_document(&arg(&request, 0), cx) {

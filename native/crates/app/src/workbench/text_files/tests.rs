@@ -115,6 +115,139 @@ fn revert_reads_the_file_again_without_writing_it(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn write_initial_version(path: &Path) {
+    std::fs::write(path, "one").unwrap();
+    // Make the external write strictly newer even on a file system with coarse timestamps.
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000)).unwrap();
+}
+
+fn assert_save_conflict(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    let actions = workbench.read_with(cx, |workbench, _| {
+        workbench.notifications.model.items.iter().flat_map(|item| &item.primary).map(|action| action.label.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(actions, ["Compare", "Overwrite"]);
+}
+
+#[gpui::test]
+fn saving_a_file_first_opened_in_a_diff_detects_an_external_change(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("diff-save-conflict", "{}", cx);
+    let original = dir.join("original.txt");
+    let file = dir.join("working.txt");
+    std::fs::write(&original, "base").unwrap();
+    write_initial_version(&file);
+    let uri = crate::editor::uri_value("file", &file);
+    run(&workbench, "_workbench.diff", vec![crate::editor::uri_value("file", &original), uri.clone()], cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active_diff().is_some()));
+    type_text(&workbench, "local-", cx);
+    assert_eq!(active_text(&workbench, cx), ("local-one".into(), true));
+
+    std::fs::write(&file, "changed elsewhere").unwrap();
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed elsewhere");
+    assert_save_conflict(&workbench, cx);
+    assert_eq!(active_text(&workbench, cx), ("local-one".into(), true));
+    run(&workbench, "workbench.files.action.saveIgnoreModifiedSince", vec![uri], cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "local-one");
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), "base");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The host sends the bytes of a `vscode-userdata` file along; its stat must still be kept (`try_open_document`: not on Windows).
+#[cfg(not(windows))]
+#[gpui::test]
+fn saving_a_user_data_file_opened_by_the_host_detects_an_external_change(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("user-data-save-conflict", "{}", cx);
+    let file = dir.join("User/snippets.json");
+    write_initial_version(&file);
+    let uri = crate::editor::uri_value("vscode-userdata", &file);
+    workbench.update(cx, |workbench, cx| {
+        workbench.try_open_document(&uri, &json!({}), &json!(b"one"), false, cx).unwrap();
+        let edits = json!([{ "resource": uri, "textEdit": { "text": "local-one" } }]);
+        workbench.apply_workspace_text_edits(&edits, &json!([]), files::operations::new_undo_group(), None, cx).unwrap();
+    });
+    std::fs::write(&file, "changed elsewhere").unwrap();
+    run(&workbench, "workbench.files.action.saveModel", vec![uri], cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed elsewhere");
+    assert_save_conflict(&workbench, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(windows))]
+#[gpui::test]
+fn saving_after_a_provider_save_compares_with_the_version_it_wrote(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("user-data-provider-save", "{}", cx);
+    let file = dir.join("User/snippets.json");
+    write_initial_version(&file);
+    let uri = crate::editor::uri_value("vscode-userdata", &file);
+    let edit = |text: &str, workbench: &mut Workbench, cx: &mut gpui::Context<Workbench>| {
+        let edits = json!([{ "resource": uri, "textEdit": { "text": text } }]);
+        workbench.apply_workspace_text_edits(&edits, &json!([]), files::operations::new_undo_group(), None, cx).unwrap();
+    };
+    workbench.update(cx, |workbench, cx| {
+        workbench.try_open_document(&uri, &json!({}), &json!(b"one"), false, cx).unwrap();
+        edit("saved by the provider", workbench, cx);
+        std::fs::write(&file, "saved by the provider").unwrap();
+        workbench.provider_saved(&uri, cx).unwrap();
+        edit("local", workbench, cx);
+    });
+    run(&workbench, "workbench.files.action.saveModel", vec![uri.clone()], cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "local");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The provider ignores a `vscode-userdata` query, which the model's path keeps.
+#[gpui::test]
+fn a_user_data_file_with_a_query_opens_with_the_providers_bytes(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("user-data-query", "{}", cx);
+    let mut uri = crate::editor::uri_value("vscode-userdata", &dir.join("User/snippets.json"));
+    uri["query"] = json!("v=1");
+    let lines = workbench.update(cx, |workbench, cx| {
+        workbench.try_open_document(&uri, &json!({}), &json!(b"one"), false, cx).unwrap();
+        let (scheme, path) = crate::workbench::host_requests::uri_parts(&uri).unwrap();
+        workbench.editors.model(scheme, &path).unwrap().document().lines.join("\n")
+    });
+    assert_eq!(lines, "one");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn saving_after_reopening_with_an_encoding_compares_with_the_file_read_then(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("encoding-save-stat", "{}", cx);
+    let file = dir.join("a.txt");
+    write_initial_version(&file);
+    let uri = crate::editor::uri_value("file", &file);
+    workbench.update(cx, |workbench, cx| workbench.try_open_document(&uri, &json!({}), &json!(null), false, cx).unwrap());
+    std::fs::write(&file, "changed elsewhere").unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.try_open_document(&uri, &json!({ "encoding": "iso88591" }), &json!(null), false, cx).unwrap();
+        let edits = json!([{ "resource": uri, "textEdit": { "text": "local" } }]);
+        workbench.apply_workspace_text_edits(&edits, &json!([]), files::operations::new_undo_group(), None, cx).unwrap();
+    });
+    run(&workbench, "workbench.files.action.saveModel", vec![uri], cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "local");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn saving_a_workspace_edit_to_a_closed_file_detects_an_external_change(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("workspace-edit-save-conflict", "{}", cx);
+    let file = dir.join("closed.txt");
+    write_initial_version(&file);
+    let uri = crate::editor::uri_value("file", &file);
+    let edits = json!([{ "resource": uri, "textEdit": { "text": "local-one" } }]);
+    workbench.update(cx, |workbench, cx| {
+        workbench.apply_workspace_text_edits(&edits, &json!([]), files::operations::new_undo_group(), None, cx).unwrap();
+    });
+    std::fs::write(&file, "changed elsewhere").unwrap();
+    run(&workbench, "workbench.files.action.saveModel", vec![uri.clone()], cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed elsewhere");
+    assert_save_conflict(&workbench, cx);
+    run(&workbench, "workbench.files.action.saveIgnoreModifiedSince", vec![uri], cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "local-one");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn a_file_changed_on_disk_fails_the_save_until_overwrite(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("conflict", "{}", cx);
@@ -344,4 +477,36 @@ fn a_workspace_folder_deleted_from_outside_draws_the_explorer_again(cx: &mut Tes
     std::fs::remove_dir_all(&dir).unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: dir.clone(), kind: ChangeType::Deleted }], cx));
     assert!(notified.get() > 0, "the explorer still shows the folder's children");
+}
+
+/// A gate for a release build: a branch switch that changes 30,000 files, the most upstream's watcher buffers
+/// (parcelWatcher.ts `maxBufferedWork`), with 50 tabs open stays inside one 60 Hz frame.
+#[gpui::test]
+#[ignore]
+fn a_branch_switch_with_many_tabs_takes_less_than_a_frame(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("branch-switch", "{}", cx);
+    for tab in 0..50 {
+        let file = dir.join(format!("tab-{tab}.txt"));
+        std::fs::write(&file, "one").unwrap();
+        open(&workbench, &file, cx);
+    }
+    let edited = dir.join("tab-7.txt");
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&edited, "two").unwrap();
+    let mut changes: Vec<Change> = (0..30_000).map(|file| Change { path: dir.join(format!("src/folder-{}/file-{file}.ts", file % 300)), kind: ChangeType::Updated }).collect();
+    changes.push(Change { path: edited.clone(), kind: ChangeType::Updated });
+    let mut times: Vec<f64> = (0..20)
+        .map(|_| {
+            let changes = changes.clone();
+            let start = std::time::Instant::now();
+            workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx));
+            start.elapsed().as_secs_f64() * 1000.
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    eprintln!("branch switch: median {:.2} ms, max {:.2} ms", times[10], times[19]);
+    let text = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &edited).unwrap().document().lines.join("\n"));
+    assert_eq!(text, "two", "the open file still follows the disk");
+    assert!(times[10] < 16., "median {:.2} ms, the gate is 16 ms", times[10]);
+    std::fs::remove_dir_all(dir).unwrap();
 }

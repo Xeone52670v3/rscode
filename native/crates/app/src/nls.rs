@@ -211,8 +211,25 @@ pub fn user_locale(locale_flag: Option<&str>, argv_file: &Path) -> String {
     };
     match locale_flag.map(str::to_owned).or_else(argv_locale) {
         Some(locale) => locale.to_lowercase(),
-        None => process_zh_locale(&os_locale().to_lowercase()),
+        None => normalized_os_locale(),
     }
+}
+
+fn normalized_os_locale() -> String {
+    process_zh_locale(&os_locale().to_lowercase())
+}
+
+/// base/node/nls.ts keeps locale and availableLanguages for vscode-nls.
+pub fn extension_host_env(nls: &Nls) -> (String, String) {
+    let languages = if nls.language == "en" { serde_json::json!({}) } else { serde_json::json!({ "*": nls.language }) };
+    let config = serde_json::json!({
+        "userLocale": nls.user_locale,
+        "osLocale": normalized_os_locale(),
+        "resolvedLanguage": nls.language,
+        "locale": nls.user_locale,
+        "availableLanguages": languages,
+    });
+    ("VSCODE_NLS_CONFIG".into(), config.to_string())
 }
 
 #[cfg(target_os = "macos")]

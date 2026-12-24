@@ -170,9 +170,10 @@ impl Workbench {
             let text = &editor.document().lines[line - 1];
             // stickyScrollWidget.ts renders the line's first view line only.
             let wrapped_width = editor.wraps().then(|| editor.wrapped_line_width(editor.view_line(line - 1)).unwrap_or_default() * metrics.char_width);
-            let highlights = editor.document().tokens.highlights(&self.theme, &self.languages, &editor.document().lines, line - 1, tab_size);
+            let colorization = self.bracket_pair_colorization(editor);
+            let highlights = editor.document().tokens.highlights(&self.theme, &self.languages, &editor.document().lines, line - 1, tab_size, colorization);
             let highlights = gpui::combine_highlights(highlights, self.sticky_link_styles(editor, line, tab_size));
-            let span_starts = std::rc::Rc::new(editor.document().tokens.span_starts(&self.theme, &self.languages, &editor.document().lines, line - 1));
+            let span_starts = std::rc::Rc::new(editor.document().tokens.span_starts(&self.theme, &self.languages, &editor.document().lines, line - 1, colorization));
             let span_at_x = move |workbench: &Workbench, x: gpui::Pixels| {
                 let x = f32::from(x) - workbench.text_area_left.get() - metrics.content_left() + scroll_left;
                 let editor = workbench.editors.active().expect("sticky lines show only with an editor open");

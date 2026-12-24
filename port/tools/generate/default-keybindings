@@ -17,7 +17,12 @@ if (!folder || !['osx', 'win', 'linux'].includes(os) || !out) throw new Error('u
 const text = readFileSync(join(folder, `doc.keybindings.${os}.json`), 'utf8');
 // The export is the rows array, then the unbound commands as `//` comments.
 const rows = JSON.parse(text.slice(0, text.indexOf('\n]') + 2).replace(/^\s*\/\/.*$/gm, ''));
-const core = rows.slice(0, rows.findIndex((row: { command: string }) => row.command === 'diffEditor.exitCompareMove') + 1);
+// inputClipboardActions.ts registers `execCut`/`execCopy`/`execPaste` behind `platform.isMacintosh` at load time, so a
+// macOS host's Windows export has them and VS Code on Windows does not (port/notes.md, Keybindings).
+const MACOS_ONLY = new Set(['execCut', 'execCopy', 'execPaste']);
+const core = rows
+	.slice(0, rows.findIndex((row: { command: string }) => row.command === 'diffEditor.exitCompareMove') + 1)
+	.filter((row: { command: string }) => os !== 'win' || !MACOS_ONLY.has(row.command));
 if (core.length === 0) throw new Error('no diffEditor.exitCompareMove row: the last core rule moved, update this tool');
 
 if (os === 'linux' && !core.some((row: { command: string }) => row.command === 'workbench.action.terminal.pasteSelection')) {

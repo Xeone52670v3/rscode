@@ -189,7 +189,7 @@ impl Workbench {
                 self.activate_group(target);
                 self.insert_moved_editor(copy);
                 if self.editors.editors.iter().any(|editor| editor.model_id == copy_tab) {
-                    self.copy_custom_text_editor(source_tab, copy_tab);
+                    self.copy_custom_text_editor(source_tab, copy_tab, cx);
                 }
             }
         }

@@ -640,3 +640,14 @@ fn removing_a_folder_uri_with_wait_waits_on_the_window_it_left(cx: &mut TestAppC
     assert_eq!(markers, [PathBuf::from(&marker)]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// windowsMainService.ts `open` turns `addMode` off without a last active window: `code --add <folder>` with no window
+/// open (the last one closed) opens the folder, as a plain `code <folder>` does, instead of dropping it.
+#[gpui::test]
+fn adding_a_folder_with_no_window_opens_it(cx: &mut TestAppContext) {
+    let (dir, local, _) = local_and_vfs("cli-add-no-window");
+    cx.update(|cx| super::start_open_window(["", "--add", "p"].map(String::from).to_vec(), dir.clone(), false, true, cx));
+    cx.run_until_parked();
+    assert_eq!(open_workspaces(cx), [Some(local)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -13,6 +13,7 @@ use crate::languages::Languages;
 use crate::menus::{Entry, MenuAction, MenuId, MenuItem};
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
+use crate::workbench::window_title::default_title;
 
 #[test]
 fn the_title_menu_reveals_each_folder_of_the_file_from_the_file_up() {
@@ -66,9 +67,12 @@ fn the_title_bar_menus_toggle_the_command_center_and_the_layout_controls(cx: &mu
     let bar = point(px(width - 150.), px(15.));
     let title = point(px(full_width / 2.), px(17.));
     let user_settings = || serde_json::from_str::<Value>(&std::fs::read_to_string(dir.join("User/settings.json")).unwrap()).unwrap();
+    // layoutActions.ts adds Menu Bar, checked while the custom menu bar shows, first in the bar's menus off macOS.
+    let toggles = |items: &[&str]| -> Vec<String> { cfg!(not(target_os = "macos")).then_some("Menu Bar [x]").into_iter().chain(items.iter().copied()).map(str::to_owned).collect() };
+    let down = if cfg!(target_os = "macos") { "" } else { "down " };
 
     right_click(bar, cx);
-    assert_eq!(menu_titles(&workbench, cx), ["Command Center [x]", "Navigation Controls [x]", "Layout Controls [x]"]);
+    assert_eq!(menu_titles(&workbench, cx), toggles(&["Command Center [x]", "Navigation Controls [x]", "Layout Controls [x]"]));
     cx.simulate_keystrokes("escape");
     cx.simulate_click(point(px(width - 20.), px(17.)), Modifiers::default());
     assert!(workbench.update_in(cx, |workbench, window, _| workbench.editor_focus.is_focused(window)), "focus goes back to the editor");
@@ -98,7 +102,8 @@ fn the_title_bar_menus_toggle_the_command_center_and_the_layout_controls(cx: &mu
 
     // The command center's own toolbar menu: its Configure Keybinding, then the bar's toggles.
     right_click(title, cx);
-    assert_eq!(menu_titles(&workbench, cx), ["Configure Keybinding", "---", "Command Center [x]", "Navigation Controls [x]", "Layout Controls [x]"]);
+    assert_eq!(menu_titles(&workbench, cx)[..2], ["Configure Keybinding", "---"]);
+    assert_eq!(menu_titles(&workbench, cx)[2..], toggles(&["Command Center [x]", "Navigation Controls [x]", "Layout Controls [x]"]));
     cx.simulate_keystrokes("escape");
 
     // Cmd+click over the title shows the title's menu, which leads with the file's path, from the file up to `/`.
@@ -111,15 +116,15 @@ fn the_title_bar_menus_toggle_the_command_center_and_the_layout_controls(cx: &mu
     assert_eq!(titles[path_items - 1], "/");
     let opened = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
     assert_eq!(path_items, opened.components().count());
-    assert_eq!(titles[path_items + 1..], ["Command Center [x]", "Navigation Controls [x]", "Layout Controls [x]"]);
+    assert_eq!(titles[path_items + 1..], toggles(&["Command Center [x]", "Navigation Controls [x]", "Layout Controls [x]"]));
     cx.simulate_keystrokes("escape");
 
     // Off, the command center leaves the window title, and Navigation Controls leave the menu with it.
     workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("toggle.window.commandCenter", Vec::new(), window, cx));
     assert_eq!(user_settings(), json!({ "window.commandCenter": false }));
-    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), "notes.txt");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), default_title("notes.txt"));
     workbench.update(cx, |workbench, _| workbench.extension_development = true);
-    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), "[Extension Development Host] notes.txt");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), format!("[Extension Development Host] {}", default_title("notes.txt")));
     workbench.update(cx, |workbench, _| workbench.extension_development = false);
     // titlebarpart.css `.has-center`: the plain title sits in the flex center between the growing left and right
     // areas, so the menu bar's minimum width can push it off the window's exact center; click the title itself.
@@ -127,17 +132,17 @@ fn the_title_bar_menus_toggle_the_command_center_and_the_layout_controls(cx: &mu
     right_click(plain_title.center(), cx);
     let titles = menu_titles(&workbench, cx);
     assert_eq!(titles[0], "notes.txt");
-    assert_eq!(titles[path_items + 1..], ["Command Center", "Layout Controls [x]"]);
+    assert_eq!(titles[path_items + 1..], toggles(&["Command Center", "Layout Controls [x]"]));
     cx.simulate_keystrokes("escape");
     right_click(bar, cx);
-    assert_eq!(menu_titles(&workbench, cx), ["Command Center", "Layout Controls [x]"]);
-    cx.simulate_keystrokes("down down enter");
+    assert_eq!(menu_titles(&workbench, cx), toggles(&["Command Center", "Layout Controls [x]"]));
+    cx.simulate_keystrokes(&format!("{down}down down enter"));
     assert_eq!(user_settings(), json!({ "window.commandCenter": false, "workbench.layoutControl.enabled": false }));
 
     // Back to the default value, the key leaves settings.json.
     right_click(bar, cx);
-    assert_eq!(menu_titles(&workbench, cx), ["Command Center", "Layout Controls"]);
-    cx.simulate_keystrokes("down enter");
+    assert_eq!(menu_titles(&workbench, cx), toggles(&["Command Center", "Layout Controls"]));
+    cx.simulate_keystrokes(&format!("{down}down enter"));
     assert_eq!(user_settings(), json!({ "workbench.layoutControl.enabled": false }));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -250,15 +255,20 @@ fn a_double_click_on_the_title_bar_of_a_frameless_linux_window_maximizes_it(cx: 
     assert_eq!(cx.window_requests(), [gpui::TestWindowRequest::Zoom]);
 }
 
-/// Linux: a frameless window in full screen has no frame, so its title bar neither moves nor maximizes it.
-#[cfg(target_os = "linux")]
+/// titlebarpart.css: a full-screen window has no caption controls or draggable frame.
+#[cfg(any(windows, target_os = "linux"))]
 #[gpui::test]
-fn the_title_bar_of_a_full_screen_linux_window_does_not_drag(cx: &mut TestAppContext) {
+fn full_screen_hides_the_window_controls_and_disables_title_bar_drag(cx: &mut TestAppContext) {
     let (bar, cx) = title_bar_drag_region("code-gpui-title-bar-full-screen", true, cx);
+    assert!(cx.debug_bounds("window-close").is_some());
+    let toolbar_end = |cx: &mut VisualTestContext| cx.debug_bounds("workbench.action.toggleAuxiliaryBar").expect("the last layout toggle").right();
+    let windowed = toolbar_end(cx);
     cx.update(|window, _| window.toggle_fullscreen());
     cx.run_until_parked();
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
+    assert!(cx.debug_bounds("window-close").is_none());
+    assert_eq!(toolbar_end(cx) - windowed, px(138.), "the toolbar takes the room of the window controls");
     press(bar, 1, cx);
     drag_to(point(bar.x - px(20.), bar.y), cx);
     press(bar, 2, cx);
@@ -535,4 +545,56 @@ fn the_windows_toggle_menu_bar_keeps_folded_help_open_after_redraw(cx: &mut Test
     cx.run_until_parked();
     check_help(cx);
     std::fs::remove_dir_all(user.parent().unwrap()).unwrap();
+}
+
+/// layoutActions.ts `ToggleSidebarVisibilityAction` and auxiliaryBarActions.ts `ToggleAuxiliaryBarAction` in
+/// `MenuId.LayoutControlMenu`: with the primary side bar on the right its toggle is the rightmost layout control (order 2,
+/// the panel-right icons) and the secondary side bar's the leftmost (order 0, the auxiliarybar-left icons) (rscode#1193).
+#[gpui::test]
+fn with_the_side_bar_on_the_right_the_rightmost_layout_toggle_toggles_it(cx: &mut TestAppContext) {
+    const PRIMARY: &str = "workbench.action.toggleSidebarVisibility";
+    const PANEL: &str = "workbench.action.togglePanel";
+    const SECONDARY: &str = "workbench.action.toggleAuxiliaryBar";
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-title-bar-side-bar-right-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    frameless_on_linux(cx);
+    cx.run_until_parked();
+    let run = |command: &str, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+        cx.run_until_parked();
+    };
+    let visible = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.side_bar_visible(), workbench.is_part_visible(crate::workbench::layout::Part::AuxiliaryBar)));
+    let bounds = |command: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(command).unwrap_or_else(|| panic!("the {command} layout control"));
+
+    run("workbench.action.toggleSidebarPosition", cx);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.setting("workbench.sideBar.location")), json!("right"));
+    let (primary, secondary) = visible(cx);
+    if primary {
+        run(PRIMARY, cx);
+    }
+    if secondary {
+        run(SECONDARY, cx);
+    }
+    assert_eq!(visible(cx), (false, false));
+
+    let toggles = workbench.read_with(cx, |workbench, _| workbench.layout_toggles().map(|(icon, _, command)| (icon, command)));
+    assert_eq!((toggles[0], toggles[2]), (("layout-sidebar-left-off", SECONDARY), ("layout-sidebar-right-off", PRIMARY)));
+    let (secondary, panel, primary) = (bounds(SECONDARY, cx), bounds(PANEL, cx), bounds(PRIMARY, cx));
+    assert!(secondary.origin.x < panel.origin.x && panel.origin.x < primary.origin.x, "secondary {secondary:?}, panel {panel:?}, primary {primary:?}");
+
+    // The issue's steps: the rightmost toggle opens the primary side bar, the leftmost the secondary one.
+    cx.simulate_click(primary.center(), Modifiers::default());
+    assert_eq!(visible(cx), (true, false));
+    let leftmost = bounds(SECONDARY, cx);
+    cx.simulate_click(leftmost.center(), Modifiers::default());
+    assert_eq!(visible(cx), (true, true));
+    let toggles = workbench.read_with(cx, |workbench, _| workbench.layout_toggles().map(|(icon, _, _)| icon));
+    assert_eq!((toggles[0], toggles[2]), ("layout-sidebar-left", "layout-sidebar-right"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

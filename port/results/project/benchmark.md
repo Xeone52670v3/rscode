@@ -88,6 +88,53 @@ wu	swap_mib	883	931 891 883 883 883
 wu	load	57.3	43.0 57.3 57.9 13.3 84.1
 ```
 
+## Linux, a large folder: RSCode 1.151.0.5 and VS Code 1.151.0
+
+The first Linux run (rscode#1638), on December 23, 2026: median of five measured runs per app after one warm-up, in rotation, with the command of `docs/performance.md`, "Run it on Linux". RSCode is the 1.151.0.5 release archive for Linux arm64 (`fe776d60824`), VS Code the official 1.151.0 archive (`b0a88f1ae0e`). Both opened a tree of 84,201 folders and 800,000 files made by `port/tools/perf/large-tree`, with AI features disabled, in the Linux arm64 build container (kernel 6.18, 4 cores, 12 GiB, Xvfb, no GPU). The container's machine was shared and under load: one-minute load in its virtual machine from 11.4 to 42.8, on the host from 11 to 74 with a median of 27.
+
+- The method is the one before the paired rounds of rscode#1661: five rounds in a fixed rotation at any load, `ready_s` from CPU samples 0.5 s apart, and `cpu_s` without the processes that had exited. Five rounds give no 95% interval, so `port/tools/perf/bench-check.ts` can call no metric of this table ahead or behind.
+- The limit, `fs.inotify.max_user_watches`, was 97,261. The container cannot raise it: `/proc/sys` is mounted read-only, `sysctl -w` is refused and so is `unshare -r`. So this is not the tree of rscode#848 (225,157 folders, 2.2 million files) and the limit is not above twice the folders.
+- Only the first round compares the whole job: both apps held a watch on every folder at 90 s. In rounds 2 to 5 neither did (`watches`), so CPU, idle CPU and memory of those rounds leave out a part of the walk that is not the same for the two apps. In a check after the run, on a new tree, RSCode held 3,900 watches at 90 s and 14,190 at 180 s, still rising far below the limit, while tasks waited for the virtual machine's disk 57 to 80% of the time: the disk was the brake, not the limit. VS Code held 24 at 105 s, where the check ended.
+- The times say how large a wait is, not which app is ahead: `extension_s` of one app differs by more than 4 times between rounds.
+
+```tsv
+app	metric	median	samples
+rscode	extension_s	5.39	8.08 14.08 3.83 3.35 5.39 
+rscode	window_s	1.09	2.15 0.83 1.09 2.32 0.97 
+rscode	ready_s	8.41	12.84 8.41 6.29 4.65 16.30 
+rscode	cpu_s	3.50	5.02 3.50 2.05 2.29 4.65 
+rscode	idle_pct	3.9	3.5 8.2 3.9 2.7 11.3 
+rscode	exthost_mib	100	105 100 100 100 100 
+rscode	quit_s	3.51	14.62 5.39 1.87 3.51 1.23 
+rscode	peak_anonymous_mib	203	408 203 192 196 205 
+rscode	peak_rss_mib	421	789 421 415 421 423 
+rscode	process_peaks_rss_mib	442	1129 442 428 429 447 
+rscode	pss_mib	392	421 392 382 376 405 
+rscode	anonymous_mib	202	231 202 192 193 205 
+rscode	rss_mib	416	446 416 406 408 420 
+rscode	swap_mib	49	7 15 52 50 49 
+rscode	load	17.3	20.9 17.3 16.1 34.7 11.4 
+rscode	watches	37300	84217 37300 17720 25830 45940 
+rscode	max_user_watches	97261	97261 97261 97261 97261 97261 
+vscode	extension_s	8.88	20.38 8.88 4.94 6.74 20.28 
+vscode	window_s	1.52	2.51 0.96 0.98 1.52 2.70 
+vscode	ready_s	22.44	25.56 22.44 17.45 13.37 45.55 
+vscode	cpu_s	18.59	31.95 18.59 14.32 11.46 19.02 
+vscode	idle_pct	2.1	0.5 0.5 2.6 2.1 17.3 
+vscode	exthost_mib	74	75 74 74 76 73 
+vscode	quit_s	2.82	10.99 1.77 3.40 1.25 2.82 
+vscode	peak_anonymous_mib	941	990 958 941 803 889 
+vscode	peak_rss_mib	1920	1959 1937 1920 1733 1865 
+vscode	process_peaks_rss_mib	2102	2281 2012 2102 2050 2130 
+vscode	pss_mib	759	962 757 754 759 782 
+vscode	anonymous_mib	498	701 496 493 498 526 
+vscode	rss_mib	1465	1669 1465 1461 1462 1489 
+vscode	swap_mib	49	7 34 51 49 404 
+vscode	load	19.9	24.1 19.9 42.8 16.8 16.1 
+vscode	watches	23	84236 24 23 23 23 
+vscode	max_user_watches	97261	97261 97261 97261 97261 97261 
+```
+
 ## RSCode 1.151.0.4
 
 Median of five measured runs per editor after one warm-up, on December 18, 2026, using an Apple M1 Max Mac Studio with 32 GiB of RAM and macOS 27.3. The packaged arm64 build from `6d6457b7c92`, VS Code 1.151.0 and Zed 1.33.0 opened the VS Code 1.151.0 checkout in rotation with separate profiles, AI features disabled and a warm file cache. `port/tools/perf/bench` measured each process tree for 90 seconds. One-minute load ranged from 1.9 to 3.5. Peak memory pressure level was 1.
