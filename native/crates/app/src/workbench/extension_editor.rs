@@ -26,6 +26,10 @@ use crate::webview::{self, Webview};
 /// The scheme of an extension editor's model: `extension:<id>` (ExtensionsInput `resource`).
 pub const EXTENSION_EDITOR_SCHEME: &str = "extension";
 
+fn matches_extension_editor_id(editor_id: &str, webview_id: &str) -> bool {
+    webview_id.strip_prefix("extension-editor-").is_some_and(|rest| rest.eq_ignore_ascii_case(editor_id))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Details,
@@ -267,7 +271,7 @@ impl Workbench {
     pub(super) fn extension_editor_keyboard_state(&self, id: &str) -> Option<(u64, bool)> {
         let mut fallback = None;
         for editor in &self.extension_editors {
-            if format!("extension-editor-{}", editor.id.to_lowercase()) == id
+            if matches_extension_editor_id(&editor.id, id)
                 && let Some((_, webview)) = &editor.webview
             {
                 let state = (webview.instance_id(), webview.has_keyboard());
@@ -289,8 +293,8 @@ impl Workbench {
         let index = self
             .extension_editors
             .iter()
-            .position(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id && editor.webview.is_some())
-            .or_else(|| self.extension_editors.iter().position(|editor| format!("extension-editor-{}", editor.id.to_lowercase()) == id));
+            .position(|editor| matches_extension_editor_id(&editor.id, id) && editor.webview.is_some())
+            .or_else(|| self.extension_editors.iter().position(|editor| matches_extension_editor_id(&editor.id, id)));
         let Some(index) = index else { return };
         let editor = &mut self.extension_editors[index];
         if channel == "did-click-link" {
