@@ -26,10 +26,6 @@ use crate::webview::{self, Webview};
 /// The scheme of an extension editor's model: `extension:<id>` (ExtensionsInput `resource`).
 pub const EXTENSION_EDITOR_SCHEME: &str = "extension";
 
-fn matches_extension_editor_id(editor_id: &str, webview_id: &str) -> bool {
-    webview_id.strip_prefix("extension-editor-").is_some_and(|rest| rest.eq_ignore_ascii_case(editor_id))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Details,
@@ -42,6 +38,8 @@ type Markdown = Option<Result<String, ()>>;
 
 pub struct ExtensionEditor {
     pub id: String,
+    /// Precomputed normalized webview ID (`extension-editor-<lowercase id>`) matching `Webview::new` without per-key allocation.
+    webview_id: String,
     pub path: PathBuf,
     /// The gallery entry the editor was opened with, kept for an extension that is not installed.
     pub gallery: Option<GalleryExtension>,
@@ -92,7 +90,8 @@ impl Workbench {
         } else {
             let document = TextDocument::from_text(EXTENSION_EDITOR_SCHEME, &path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
             self.extension_editors.retain(|editor| editor.path != path);
-            self.extension_editors.push(ExtensionEditor { id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
+            let webview_id = format!("extension-editor-{}", id.to_lowercase());
+            self.extension_editors.push(ExtensionEditor { id: id.clone(), webview_id, path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
             self.editors.open(document, preview);
         }
         self.editors_changed(cx);
@@ -255,9 +254,8 @@ impl Workbench {
                 }
                 continue;
             }
-            let id = format!("extension-editor-{}", editor.id.to_lowercase());
             let sanitizer = if is_builtin(&self.extensions_viewlet.installed, &editor.id) { &BUILTIN_README_SANITIZER } else { &README_SANITIZER };
-            let mut webview = Webview::new(window, &id, &webview_origin(&editor.id), "", pre.clone(), Vec::new(), events.clone());
+            let mut webview = Webview::new(window, &editor.webview_id, &webview_origin(&editor.id), "", pre.clone(), Vec::new(), events.clone());
             webview.send("styles", theme_styles.clone());
             // allowScripts: WebKit runs no listener in a frame sandboxed without scripts, so the host page's link clicks
             // (pre/index.html `handleInnerClick`) never fire; the CSP's `script-src 'none'` still blocks the readme's own.
@@ -271,7 +269,7 @@ impl Workbench {
     pub(super) fn extension_editor_keyboard_state(&self, id: &str) -> Option<(u64, bool)> {
         let mut fallback = None;
         for editor in &self.extension_editors {
-            if matches_extension_editor_id(&editor.id, id)
+            if editor.webview_id == id
                 && let Some((_, webview)) = &editor.webview
             {
                 let state = (webview.instance_id(), webview.has_keyboard());
@@ -293,8 +291,8 @@ impl Workbench {
         let index = self
             .extension_editors
             .iter()
-            .position(|editor| matches_extension_editor_id(&editor.id, id) && editor.webview.is_some())
-            .or_else(|| self.extension_editors.iter().position(|editor| matches_extension_editor_id(&editor.id, id)));
+            .position(|editor| editor.webview_id == id && editor.webview.is_some())
+            .or_else(|| self.extension_editors.iter().position(|editor| editor.webview_id == id));
         let Some(index) = index else { return };
         let editor = &mut self.extension_editors[index];
         if channel == "did-click-link" {
