@@ -586,7 +586,7 @@ impl Workbench {
         }
         // A panel's view may be an element (macOS), which GPUI already gave its keys; the other webviews never are.
         if event.channel == "did-keydown" && self.webview_panel_mut(&event.id).is_none() {
-            return self.dispatch_page_keydown(&event.id, &event.data, false, window, cx);
+            return self.dispatch_page_keydown(event.id, &event.data, false, window, cx);
         }
         if event.id.starts_with("extension-editor-") {
             return self.handle_extension_editor_event(&event.id, &event.channel, &event.data, window, cx);
@@ -681,7 +681,7 @@ impl Workbench {
                         return;
                     }
                 }
-                self.dispatch_page_keydown(&event.id, &data, element, window, cx);
+                self.dispatch_page_keydown(event.id, &data, element, window, cx);
             }
             "find-focus" => {
                 panel.find_focused = data["focused"] == true;
@@ -1002,20 +1002,14 @@ impl Workbench {
     /// mounted native webview must still be the same instance and own the keyboard at dispatch time, and an unmounted
     /// sender (headless tests) is allowed only when no other native webview owns the keyboard.
     pub(super) fn webview_owns_keyboard(&self, id: &str, expected_instance: Option<u64>) -> bool {
-        match (expected_instance, self.webview_keyboard_state_for(id)) {
-            (Some(expected), Some((current, owns_keyboard))) => current == expected && owns_keyboard,
-            (Some(_), None) => false,
-            (None, Some(_)) => false,
-            (None, None) => !self.any_webview_owns_keyboard(),
-        }
+        can_dispatch_keydown(expected_instance, self.webview_keyboard_state_for(id), self.any_webview_owns_keyboard())
     }
 
     /// webview.ts `handleKeyEvent`: defers a host-page `did-keydown` to keybindings only if the sending webview
     /// instance still owns the keyboard when the deferred dispatch runs, preventing a background or retired webview
-    /// from triggering paste into another focused webview.
-    pub(super) fn dispatch_page_keydown(&self, id: &str, data: &Value, element: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// from triggering paste into another focused webview. Takes `sender_id` by value to avoid per-key allocation.
+    pub(super) fn dispatch_page_keydown(&self, sender_id: String, data: &Value, element: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(keystroke) = keystroke(data).filter(|_| !element || prevented_by_host_page(data)) {
-            let sender_id = id.to_owned();
             let expected_instance = self.webview_keyboard_state_for(&sender_id).map(|(instance_id, _)| instance_id);
             let workbench = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -1034,6 +1028,18 @@ impl Workbench {
     pub(super) fn webview_editor_group(&self, handle: &str) -> Option<(u32, usize)> {
         let panel = self.webview_panels.panels.iter().find(|panel| panel.handle == handle)?;
         self.groups_including_modal().find_map(|group| self.editors.group_tabs(group).0.iter().position(|editor| panel.shows(editor)).map(|index| (group, index)))
+    }
+}
+
+/// Pure decision rule for deferred `did-keydown` dispatch across panels, insets, notebooks, extension editors, and
+/// welcome media: a mounted sender must still be the same live instance and own the keyboard; an unmounted sender
+/// (headless tests) is permitted only when no other mounted webview owns the keyboard.
+pub(super) fn can_dispatch_keydown(expected_instance: Option<u64>, current_state: Option<(u64, bool)>, any_webview_owns_keyboard: bool) -> bool {
+    match (expected_instance, current_state) {
+        (Some(expected), Some((current, owns_keyboard))) => current == expected && owns_keyboard,
+        (Some(_), None) => false,
+        (None, Some(_)) => false,
+        (None, None) => !any_webview_owns_keyboard,
     }
 }
 
@@ -1565,6 +1571,17 @@ mod tests {
         });
         let waiting = workbench.read_with(cx, |workbench, _| workbench.webview_panels.panels.iter().any(|panel| panel.revive && !panel.unavailable));
         assert_eq!((error(cx), waiting), (None, true), "Try Again resolves the panel again: it waits for its serializer");
+    }
+
+    #[test]
+    fn can_dispatch_keydown_gates_instance_mismatch_and_other_owners() {
+        assert!(can_dispatch_keydown(Some(7), Some((7, true)), true), "same mounted instance with keyboard is allowed");
+        assert!(!can_dispatch_keydown(Some(7), Some((7, false)), true), "same mounted instance without keyboard is rejected");
+        assert!(!can_dispatch_keydown(Some(7), Some((8, true)), true), "retired sender must not authorize replacement instance");
+        assert!(!can_dispatch_keydown(Some(7), None, false), "unmounted after send is rejected");
+        assert!(!can_dispatch_keydown(None, Some((8, true)), true), "unmounted sender must not authorize newly mounted instance");
+        assert!(can_dispatch_keydown(None, None, false), "headless sender with no keyboard owners is allowed");
+        assert!(!can_dispatch_keydown(None, None, true), "unmounted sender is rejected while another webview owns keyboard");
     }
 
     #[test]

@@ -1486,11 +1486,8 @@ impl Workbench {
                 window.defer(cx, move |window, cx| {
                     if workbench.upgrade().is_some_and(|workbench| {
                         let wb = workbench.read(cx);
-                        match (expected_instance, wb.welcome.media.as_ref()) {
-                            (Some(expected), Some(media)) => media.webview.instance_id() == expected && media.webview.has_keyboard(),
-                            (None, None) => !wb.any_webview_owns_keyboard(),
-                            _ => false,
-                        }
+                        let current = wb.welcome.media.as_ref().map(|media| (media.webview.instance_id(), media.webview.has_keyboard()));
+                        super::webview_panels::can_dispatch_keydown(expected_instance, current, wb.any_webview_owns_keyboard())
                     }) {
                         crate::webview::dispatch_page_keystroke(window, keystroke, cx);
                     }
