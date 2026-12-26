@@ -88,6 +88,8 @@ const HTTP_LOOPBACK_ONLY_RULES: &str = r#"[
 #[derive(Debug)]
 pub struct WebviewEvent {
     pub id: String,
+    /// Unique `Webview::instance_id` of the emitting webview, or `None` for synthetic headless-test events.
+    pub instance_id: Option<u64>,
     pub channel: String,
     pub data: Value,
     /// `load-resource` of a resource the disk does not hold: the workbench reads it through the file service.
@@ -136,7 +138,7 @@ impl Webview {
     /// A hidden webview over `window` loading the host page; `origin` is the webview's `this.origin`, the salt of its host name.
     pub fn new(window: &gpui::Window, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
         let instance_id = NEXT_WEBVIEW_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
+        let resources = Rc::new(Resources { id: id.to_string(), instance_id, pre_dir, roots: RefCell::new(roots), events });
         let native = Native::new(window, resources.clone(), host_page_url(id, origin, extension_id));
         Webview { instance_id, native, resources, pending: Some(Vec::new()) }
     }
@@ -146,7 +148,7 @@ impl Webview {
     #[allow(clippy::too_many_arguments, reason = "new's inputs and the App the element is made in")]
     pub fn new_element(window: &mut gpui::Window, cx: &mut gpui::App, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
         let instance_id = NEXT_WEBVIEW_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
+        let resources = Rc::new(Resources { id: id.to_string(), instance_id, pre_dir, roots: RefCell::new(roots), events });
         let url = host_page_url(id, origin, extension_id);
         #[cfg(target_os = "macos")]
         let native = Native::element(window, cx, resources.clone(), url);
@@ -311,6 +313,7 @@ type Response = (u16, Vec<(&'static str, String)>, Vec<u8>);
 /// What one webview's request and message handlers answer with.
 struct Resources {
     id: String,
+    instance_id: u64,
     /// src/vs/workbench/contrib/webview/browser/pre, the host page's files.
     pre_dir: PathBuf,
     roots: RefCell<Vec<files::Resource>>,
@@ -321,7 +324,8 @@ struct Resources {
 impl Resources {
     /// A `{ channel, data }` text the bridge script posted to the native message handler.
     fn receive(&self, text: &str) {
-        if let Some(event) = host_message(&self.id, text) {
+        if let Some(mut event) = host_message(&self.id, text) {
+            event.instance_id = Some(self.instance_id);
             let _ = self.events.unbounded_send(event);
         }
     }
@@ -366,7 +370,7 @@ impl Resources {
         let path = resource.path.clone();
         let respond = Box::new(move |bytes: Option<Vec<u8>>| respond(resource_response(&path, bytes, range.as_deref())));
         let read = ResourceRead { resource, respond };
-        let _ = self.events.unbounded_send(WebviewEvent { id: self.id.clone(), channel: "load-resource".into(), data: Value::Null, read: Some(read) });
+        let _ = self.events.unbounded_send(WebviewEvent { id: self.id.clone(), instance_id: Some(self.instance_id), channel: "load-resource".into(), data: Value::Null, read: Some(read) });
         true
     }
 }
@@ -592,7 +596,7 @@ fn host_message(id: &str, text: &str) -> Option<WebviewEvent> {
     let Ok(Value::Object(mut message)) = serde_json::from_str(text) else { return None };
     let channel = message.remove("channel").and_then(|channel| channel.as_str().map(str::to_string)).unwrap_or_default();
     let data = message.remove("data").unwrap_or(Value::Null);
-    Some(WebviewEvent { id: id.to_string(), channel, data, read: None })
+    Some(WebviewEvent { id: id.to_string(), instance_id: None, channel, data, read: None })
 }
 
 /// The answer to a resource load: 404 when the read failed, else the bytes or the byte range asked for.
@@ -1047,7 +1051,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("secret"), root.join("link")).unwrap();
         let (events, _receiver) = futures::channel::mpsc::unbounded();
-        let resources = Resources { id: "1".into(), pre_dir, roots: RefCell::new(file_roots(std::slice::from_ref(&root))), events };
+        let resources = Resources { id: "1".into(), instance_id: 1, pre_dir, roots: RefCell::new(file_roots(std::slice::from_ref(&root))), events };
         let status = |scheme: &str, host: &str, path: &str| {
             let answer = Rc::new(RefCell::new(None));
             let sink = answer.clone();

@@ -1481,7 +1481,7 @@ impl Workbench {
     pub(super) fn handle_welcome_webview_event(&mut self, event: WebviewEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.channel == "did-keydown" {
             if let Some(keystroke) = super::webview_panels::keystroke(&event.data) {
-                let expected_instance = self.welcome.media.as_ref().map(|media| media.webview.instance_id());
+                let expected_instance = event.instance_id;
                 let workbench = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
                     if workbench.upgrade().is_some_and(|workbench| {

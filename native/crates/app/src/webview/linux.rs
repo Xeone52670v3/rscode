@@ -2248,7 +2248,7 @@ mod tests {
         let script = super::paste_image_script(b"png", Some("a\"b"));
         assert!(script.contains(r#"const text = "a\"b";"#), "{script}");
         assert!(script.contains("data.setData('text/plain', text)"));
-        assert!(script.contains("if (pasted && text !== null) w.document.execCommand('insertText', false, text)"));
+        assert!(script.contains("if (pasted && text !== null && focused === target) w.document.execCommand('insertText', false, text)"));
         assert!(super::paste_image_script(b"png", None).contains("const text = null;"));
     }
 

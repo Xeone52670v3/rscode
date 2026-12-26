@@ -287,12 +287,18 @@ impl Workbench {
     }
 
     /// A webview event of an extension editor.
-    pub(super) fn handle_extension_editor_event(&mut self, id: &str, channel: &str, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self
-            .extension_editors
-            .iter()
-            .position(|editor| editor.webview_id == id && editor.webview.is_some())
-            .or_else(|| self.extension_editors.iter().position(|editor| editor.webview_id == id));
+    pub(super) fn handle_extension_editor_event(&mut self, id: &str, instance_id: Option<u64>, channel: &str, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let index = match instance_id {
+            Some(instance_id) => self
+                .extension_editors
+                .iter()
+                .position(|editor| editor.webview_id == id && editor.webview.as_ref().is_some_and(|(_, webview)| webview.instance_id() == instance_id)),
+            None => self
+                .extension_editors
+                .iter()
+                .position(|editor| editor.webview_id == id && editor.webview.is_some())
+                .or_else(|| self.extension_editors.iter().position(|editor| editor.webview_id == id)),
+        };
         let Some(index) = index else { return };
         let editor = &mut self.extension_editors[index];
         if channel == "did-click-link" {
@@ -1003,7 +1009,7 @@ mod tests {
                 let extension = workbench.find_extension("vscode.markdown-language-features").unwrap();
                 workbench.open_extension_editor(extension, false, window, cx);
                 for link in ["command:update.showCurrentReleaseNotes", "command:workbench.action.togglePanel"] {
-                    workbench.handle_extension_editor_event("extension-editor-vscode.markdown-language-features", "did-click-link", &json!({ "uri": link }), window, cx);
+                    workbench.handle_extension_editor_event("extension-editor-vscode.markdown-language-features", None, "did-click-link", &json!({ "uri": link }), window, cx);
                 }
             });
             cx.run_until_parked();
@@ -1351,7 +1357,7 @@ mod tests {
     fn a_wheel_over_the_readme_scrolls_the_page_only_up_from_its_start(cx: &mut gpui::TestAppContext) {
         let (workbench, cx) = show_long_description(cx, 400.);
         let readme_wheel = |cx: &mut gpui::VisualTestContext, channel: &str, data: Value| {
-            workbench.update_in(cx, |workbench, window, cx| workbench.handle_extension_editor_event("extension-editor-vscode.markdown-language-features", channel, &data, window, cx));
+            workbench.update_in(cx, |workbench, window, cx| workbench.handle_extension_editor_event("extension-editor-vscode.markdown-language-features", None, channel, &data, window, cx));
             cx.run_until_parked();
             workbench.read_with(cx, |workbench, _| workbench.extension_editors[0].page.offset().y)
         };

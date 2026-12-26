@@ -915,7 +915,7 @@ mod tests {
             let zoomed = |workbench: &Workbench| workbench.active_media_panel().map(|panel| panel.handle.clone());
             assert_eq!((status(workbench), zoomed(workbench)), (vec!["200%".to_owned(), "20x20".to_owned(), "2.00KB".to_owned()], Some(modified.clone())), "the modified side at first");
             let mut send = |workbench: &mut Workbench, handle: &str, channel: &str| {
-                workbench.handle_webview_event(crate::webview::WebviewEvent { id: handle.to_owned(), channel: channel.to_owned(), data: Value::Null, read: None }, window, cx);
+                workbench.handle_webview_event(crate::webview::WebviewEvent { id: handle.to_owned(), instance_id: None, channel: channel.to_owned(), data: Value::Null, read: None }, window, cx);
             };
             send(workbench, &original, "did-focus");
             // The zoom entry and its quick pick take the focus from the page.

@@ -338,7 +338,9 @@ pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>, exp
 {image_line}  const text = {text};
   if (text !== null) data.setData('text/plain', text);
   const pasted = target.dispatchEvent(new w.ClipboardEvent('paste', {{ clipboardData: data, bubbles: true, cancelable: true, composed: true }}));
-  if (pasted && text !== null) w.document.execCommand('insertText', false, text);
+  let focused = w.document.activeElement || w.document.body;
+  while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) focused = focused.shadowRoot.activeElement;
+  if (pasted && text !== null && focused === target) w.document.execCommand('insertText', false, text);
 }})()"#
     )
 }

@@ -435,6 +435,7 @@ fn a_key_any_webview_hands_back_runs_its_keybinding(cx: &mut TestAppContext) {
     let (workbench, cx, calls) = workbench_with(vec![kb_item("ctrl+p", "quickOpen", None)], cx);
     let event = |id: &str| crate::webview::WebviewEvent {
         id: id.to_string(),
+        instance_id: None,
         channel: "did-keydown".into(),
         data: serde_json::json!({ "key": "p", "code": "KeyP", "keyCode": 80, "ctrlKey": true }),
         read: None,

@@ -586,10 +586,10 @@ impl Workbench {
         }
         // A panel's view may be an element (macOS), which GPUI already gave its keys; the other webviews never are.
         if event.channel == "did-keydown" && self.webview_panel_mut(&event.id).is_none() {
-            return self.dispatch_page_keydown(event.id, &event.data, false, window, cx);
+            return self.dispatch_page_keydown(event.id, event.instance_id, &event.data, false, window, cx);
         }
         if event.id.starts_with("extension-editor-") {
-            return self.handle_extension_editor_event(&event.id, &event.channel, &event.data, window, cx);
+            return self.handle_extension_editor_event(&event.id, event.instance_id, &event.channel, &event.data, window, cx);
         }
         if event.id.starts_with(super::editor_insets::INSET_ID_PREFIX) {
             return self.handle_editor_inset_event(event);
@@ -671,7 +671,7 @@ impl Workbench {
                     });
                     if keys.contains(&crate::keybindings::Chord::from_keystroke(&key)) {
                         let sender_id = event.id;
-                        let expected_instance = self.webview_keyboard_state_for(&sender_id).map(|(instance_id, _)| instance_id);
+                        let expected_instance = event.instance_id;
                         let workbench = cx.entity().downgrade();
                         window.defer(cx, move |window, cx| {
                             if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id, expected_instance)) {
@@ -681,7 +681,7 @@ impl Workbench {
                         return;
                     }
                 }
-                self.dispatch_page_keydown(event.id, &data, element, window, cx);
+                self.dispatch_page_keydown(event.id, event.instance_id, &data, element, window, cx);
             }
             "find-focus" => {
                 panel.find_focused = data["focused"] == true;
@@ -1008,9 +1008,8 @@ impl Workbench {
     /// webview.ts `handleKeyEvent`: defers a host-page `did-keydown` to keybindings only if the sending webview
     /// instance still owns the keyboard when the deferred dispatch runs, preventing a background or retired webview
     /// from triggering paste into another focused webview. Takes `sender_id` by value to avoid per-key allocation.
-    pub(super) fn dispatch_page_keydown(&self, sender_id: String, data: &Value, element: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dispatch_page_keydown(&self, sender_id: String, expected_instance: Option<u64>, data: &Value, element: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(keystroke) = keystroke(data).filter(|_| !element || prevented_by_host_page(data)) {
-            let expected_instance = self.webview_keyboard_state_for(&sender_id).map(|(instance_id, _)| instance_id);
             let workbench = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
                 if workbench.upgrade().is_some_and(|workbench| workbench.read(cx).webview_owns_keyboard(&sender_id, expected_instance)) {
@@ -1408,7 +1407,7 @@ mod tests {
         let right_click = |context: Value, cx: &mut gpui::VisualTestContext| {
             workbench.update_in(cx, |workbench, window, cx| {
                 let data = json!({ "clientX": 10, "clientY": 20, "context": context });
-                workbench.handle_webview_event(WebviewEvent { id: "h1".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+                workbench.handle_webview_event(WebviewEvent { id: "h1".into(), instance_id: None, channel: "did-context-menu".into(), data, read: None }, window, cx);
                 let menu = workbench.context_menu.as_ref().expect("the webview context menu shows");
                 let titles: Vec<String> = menu.levels[0].actions.iter().filter_map(|action| match action { MenuAction::Command { title, .. } => Some(title.clone()), _ => None }).collect();
                 (titles, menu.args.clone())
@@ -1419,7 +1418,7 @@ mod tests {
         assert_eq!(titles, ["Port Item"]);
         assert_eq!(args, [json!({ "portItem": true, "preventDefaultContextMenuItems": true, "webview": "preview" })]);
         workbench.update_in(cx, |workbench, window, cx| {
-            workbench.handle_webview_event(WebviewEvent { id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
+            workbench.handle_webview_event(WebviewEvent { id: "h1".into(), instance_id: None, channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
             assert!(workbench.context_menu.is_some() && window.focused(cx).is_some(), "the right click's late did-focus leaves the focus in the menu");
         });
     }
@@ -1442,7 +1441,7 @@ mod tests {
             });
             let read = crate::webview::ResourceRead { resource: files::Resource::file(dir.join(name).to_string_lossy()), respond };
             let events = workbench.update_in(cx, |workbench, window, cx| workbench.webview_events(window, cx));
-            events.unbounded_send(WebviewEvent { id: "h1".into(), channel: "load-resource".into(), data: Value::Null, read: Some(read) }).unwrap();
+            events.unbounded_send(WebviewEvent { id: "h1".into(), instance_id: None, channel: "load-resource".into(), data: Value::Null, read: Some(read) }).unwrap();
             cx.run_until_parked();
             answer.take()
         };

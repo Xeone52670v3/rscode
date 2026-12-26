@@ -295,3 +295,48 @@ test('paste_script traverses shadow roots into nested same-origin iframes', () =
 	expect(received).toEqual([{ target: 'inner-input', text: 'PASTED' }]);
 	expect(inserted).toEqual([]);
 });
+
+test('paste_script skips insertText fallback when uncanceled paste handler moves focus', () => {
+	const match = clipboardRs.match(/pub\(super\) fn paste_script[\s\S]*?r#"([\s\S]*?)"#/);
+	if (!match) throw new Error('Missing paste_script template in clipboard.rs');
+	const script = match[1]
+		.replaceAll('{{', '{')
+		.replaceAll('}}', '}')
+		.replace('{uri_guard}', '')
+		.replace('{image_line}', '')
+		.replace('{text}', JSON.stringify('SECRET'));
+
+	const inserted: string[] = [];
+	class FakeDataTransfer {
+		setData() {}
+	}
+	class FakeClipboardEvent {
+		constructor() {}
+	}
+	const otherField = { tagName: 'INPUT' };
+	const doc: any = {
+		activeElement: null,
+		body: null,
+		execCommand: (_cmd: string, _ui: boolean, text: string) => inserted.push(text),
+	};
+	const originalField = {
+		tagName: 'INPUT',
+		dispatchEvent() {
+			doc.activeElement = otherField;
+			return true;
+		},
+	};
+	doc.activeElement = originalField;
+	doc.body = originalField;
+	const activeFrameWin = {
+		DataTransfer: FakeDataTransfer,
+		ClipboardEvent: FakeClipboardEvent,
+		document: doc,
+	};
+	const hostDoc = {
+		getElementById: (id: string) => (id === 'active-frame' ? { contentWindow: activeFrameWin } : null),
+	};
+
+	runInNewContext(script, { document: hostDoc, window: activeFrameWin });
+	expect(inserted).toEqual([]);
+});
