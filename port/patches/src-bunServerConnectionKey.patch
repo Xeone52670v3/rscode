@@ -1,0 +1,201 @@
+diff --git a/src/vs/base/node/bunServerConnectionKey.ts b/src/vs/base/node/bunServerConnectionKey.ts
+new file mode 100644
+index 0000000..878cf81
+--- /dev/null
++++ b/src/vs/base/node/bunServerConnectionKey.ts
+@@ -0,0 +1,83 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++// Node sets `_connectionKey` on every server that listens (net.js setupListenHandle), `http` and `https` ones included.
++// Bun 1.4.5 and 1.5.0 set it on a `net.Server` only. Live Server (ritwickdey.LiveServer) reads it a second after
++// `listen` and takes a missing one as "port taken": it saves the next port to the settings and starts another server,
++// once a second without end (rscode#1738). This gives a listening `http`/`https` server the key in Node's format.
++import * as http from 'http';
++import * as https from 'https';
++
++const installed = Symbol('connectionKeyInstalled');
++// The port of the last `listen` that did not throw.
++const port = Symbol('connectionKeyPort');
++// The key the shim wrote, which the next `listening` may replace; a key from anywhere else stays.
++const written = Symbol('connectionKeyWritten');
++
++type Server = {
++	_connectionKey?: string;
++	[port]?: number;
++	[written]?: string;
++	address(): unknown;
++};
++type ServerClass = { prototype: object };
++
++/** The port Node puts in the key: the one `listen` was asked for (0 stays 0), 0 when none was given. */
++export function requestedPort(args: unknown[]): number {
++	const first = args[0];
++	const port = first !== null && typeof first === 'object' ? (first as { port?: unknown }).port : first;
++	const value = typeof port === 'string' && port.trim() !== '' ? Number(port) : port;
++	return typeof value === 'number' && Number.isFinite(value) ? value : 0;
++}
++
++/** Node's key for a server at `address()`: `<4|6>:<address>:<port>`, and `-1:<path>:-1` for a pipe. */
++export function connectionKey(address: unknown, port: number): string | undefined {
++	if (typeof address === 'string') {
++		return `-1:${address}:-1`;
++	}
++	if (address === null || typeof address !== 'object') {
++		return undefined;
++	}
++	const { address: host, family } = address as { address?: string; family?: string | number };
++	return `${family === 'IPv6' || family === 6 ? 6 : 4}:${host}:${port}`;
++}
++
++/**
++ * Wraps `listen` and `emit` of the server classes: `listen` keeps the port it was asked for, and `emit` writes the key
++ * before `listening` reaches any listener, as Node sets it before it emits. A key the shim did not write stays.
++ */
++export function installServerConnectionKey(serverClasses: ServerClass[] = [http.Server, https.Server]): void {
++	for (const serverClass of serverClasses) {
++		const proto = serverClass.prototype as Record<string | symbol, unknown>;
++		const listen = proto.listen;
++		const emit = proto.emit;
++		if (proto[installed] || typeof listen !== 'function' || typeof emit !== 'function') {
++			continue;
++		}
++		proto[installed] = true;
++		proto.listen = function (this: Server, ...args: unknown[]) {
++			const previous = this[port];
++			this[port] = requestedPort(args);
++			try {
++				return listen.apply(this, args);
++			} catch (error) {
++				// A listen that throws (already listening, a port out of range) binds nothing: the pending one keeps its port.
++				this[port] = previous;
++				throw error;
++			}
++		};
++		proto.emit = function (this: Server, event: unknown, ...args: unknown[]) {
++			if (event === 'listening' && (this._connectionKey === undefined || this._connectionKey === this[written])) {
++				this._connectionKey = this[written] = connectionKey(this.address(), this[port] ?? 0);
++			}
++			return emit.call(this, event, ...args);
++		};
++	}
++}
++
++declare const Bun: unknown;
++if (typeof Bun !== 'undefined') {
++	installServerConnectionKey();
++}
+diff --git a/src/vs/base/test/node/bunServerConnectionKey.test.ts b/src/vs/base/test/node/bunServerConnectionKey.test.ts
+new file mode 100644
+index 0000000..528aa77
+--- /dev/null
++++ b/src/vs/base/test/node/bunServerConnectionKey.test.ts
+@@ -0,0 +1,106 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++// Run with `bun test` from out-exthost/build after port/tools/build/build-exthost.
++import { expect, test } from 'bun:test';
++import * as http from 'http';
++import * as https from 'https';
++import { installServerConnectionKey } from '../../node/bunServerConnectionKey.js';
++
++installServerConnectionKey();
++
++type Server = http.Server & { _connectionKey?: string };
++
++const listening = (server: Server, ...args: unknown[]) => new Promise<void>((resolve, reject) => {
++	server.once('error', reject);
++	(server.listen as (...args: unknown[]) => unknown)(...args, () => resolve());
++});
++const closed = (server: Server) => new Promise(resolve => server.close(resolve));
++
++test('a listening http server has the key Node gives it, with the port it was asked for', async () => {
++	const server: Server = http.createServer();
++	await listening(server, 0, '127.0.0.1');
++	expect(server._connectionKey).toBe('4:127.0.0.1:0');
++	await closed(server);
++});
++
++test('a listening https server has the key, also when listen takes options', async () => {
++	const server = https.createServer() as unknown as Server;
++	await listening(server, { port: 0, host: '127.0.0.1' });
++	expect(server._connectionKey).toBe('4:127.0.0.1:0');
++	await closed(server);
++});
++
++test('a server on a busy port fails with EADDRINUSE and has no key', async () => {
++	// Live Server takes a missing key as "port taken" and tries the next port.
++	const first: Server = http.createServer();
++	await listening(first, 0, '127.0.0.1');
++	const port = (first.address() as { port: number }).port;
++	const second: Server = http.createServer();
++	const error = await listening(second, port, '127.0.0.1').then(() => undefined, (e: { code?: string }) => e.code);
++	expect(error).toBe('EADDRINUSE');
++	expect(second._connectionKey).toBeUndefined();
++	await closed(first);
++});
++
++test('a server that listens again after EADDRINUSE gets the key of the port it got', async () => {
++	const first: Server = http.createServer();
++	await listening(first, 0, '127.0.0.1');
++	const busy = (first.address() as { port: number }).port;
++	const server: Server = http.createServer();
++	await new Promise(resolve => {
++		server.once('error', resolve);
++		server.listen(busy, '127.0.0.1');
++	});
++	await listening(server, '0', '127.0.0.1');
++	expect(server._connectionKey).toBe('4:127.0.0.1:0');
++	await Promise.all([closed(server), closed(first)]);
++});
++
++test('a listening listener added first after listen sees the key', async () => {
++	const server: Server = http.createServer();
++	let seen: string | undefined;
++	const started = listening(server, 0, '127.0.0.1');
++	server.prependOnceListener('listening', () => seen = server._connectionKey);
++	await started;
++	expect(seen).toBe('4:127.0.0.1:0');
++	await closed(server);
++});
++
++test('a listen that throws leaves the key of the listen before it', async () => {
++	const server: Server = http.createServer();
++	const started = listening(server, 0, '127.0.0.1');
++	expect(() => server.listen(70000, '127.0.0.1')).toThrow();
++	await started;
++	expect(server._connectionKey).toBe('4:127.0.0.1:0');
++	await closed(server);
++});
++
++test('a server closed and listening on another port gets the new key, as on Node', async () => {
++	const probe: Server = http.createServer();
++	await listening(probe, 0, '127.0.0.1');
++	const port = (probe.address() as { port: number }).port;
++	await closed(probe);
++	const server: Server = http.createServer();
++	await listening(server, 0, '127.0.0.1');
++	await closed(server);
++	await listening(server, port, '127.0.0.1');
++	expect(server._connectionKey).toBe(`4:127.0.0.1:${port}`);
++	await closed(server);
++});
++
++test('a key that is already there when the server listens stays', async () => {
++	const server: Server = http.createServer();
++	server._connectionKey = 'kept';
++	await listening(server, 0, '127.0.0.1');
++	expect(server._connectionKey).toBe('kept');
++	await closed(server);
++});
++
++test('installing twice wraps once', () => {
++	const listen = http.Server.prototype.listen;
++	installServerConnectionKey();
++	expect(http.Server.prototype.listen).toBe(listen);
++});

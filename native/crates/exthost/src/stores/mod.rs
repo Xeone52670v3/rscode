@@ -4,13 +4,17 @@
 //! `extensions.gallery.serviceUrl` replaces the list and locks it. Every call that depends on a store's kind goes through
 //! `Client`. The shared model is upstream's `IGalleryExtension` with the store it came from.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::bail;
 use serde_json::{Map, Value};
 
 use crate::scan::ScannedExtension;
-use vscode::Gallery;
+use vscode::{Gallery, InstallError};
 
 pub(crate) mod static_registry;
 pub use static_registry::{PageSnapshot, RegistryPackage};
@@ -25,6 +29,32 @@ pub const POLICY: &str = "ExtensionStores";
 pub const SERVICE_URL_SETTING: &str = "extensions.gallery.serviceUrl";
 /// The installed extension's description key with the id of the store it came from (`metadata.store`).
 pub const STORE_KEY: &str = "store";
+/// Upstream's `ExtensionRequestsTimeoutConfigKey`: the timeout of every request to a store, in milliseconds.
+pub const REQUEST_TIMEOUT_SETTING: &str = "extensions.requestTimeout";
+
+/// The longest timeout, in milliseconds: 24 days, under the `long` of milliseconds curl keeps on Windows.
+const LONGEST_REQUEST_TIMEOUT: u64 = 24 * 24 * 60 * 60 * 1000;
+static REQUEST_TIMEOUT: AtomicU64 = AtomicU64::new(60_000);
+
+/// extensionGalleryService.ts `getRequestTimeout`: a number of milliseconds from 0 up, else 60000. Upstream's
+/// requestService.ts sets no timeout for 0; here 0 and a longer value are the longest timeout.
+pub fn request_timeout_of(setting: Option<&Value>) -> Duration {
+    let millis = match setting.and_then(Value::as_f64) {
+        Some(millis) if millis == 0.0 => LONGEST_REQUEST_TIMEOUT,
+        Some(millis) if millis > 0.0 => (millis as u64).clamp(1, LONGEST_REQUEST_TIMEOUT),
+        _ => 60_000,
+    };
+    Duration::from_millis(millis)
+}
+
+/// The value of `extensions.requestTimeout`, an application setting, for the requests of every store from now on.
+pub fn set_request_timeout(setting: Option<&Value>) {
+    REQUEST_TIMEOUT.store(request_timeout_of(setting).as_millis() as u64, Ordering::Relaxed);
+}
+
+fn request_timeout() -> Duration {
+    Duration::from_millis(REQUEST_TIMEOUT.load(Ordering::Relaxed))
+}
 
 /// The protocol a store speaks, the `type` of its entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,6 +159,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Settings affecting the source or its trust policy. A display-name change preserves the source.
+    pub fn same_source(&self, other: &Store) -> bool {
+        self.id == other.id && self.kind == other.kind && self.url == other.url && self.origin == other.origin && self.verify == other.verify && self.public_key == other.public_key
+    }
+
     /// The `signing` capability its `verify` gives: `gallery` is upstream's product gallery, which signs every public
     /// extension.
     pub fn signing(&self) -> Option<Signing> {
@@ -318,6 +353,16 @@ pub enum Lock {
 /// What `Stores::updates` asks of an installed extension: its id, uuid and channel, and the store its install recorded.
 pub type UpdateQuery = (ExtensionInfo, Option<String>);
 
+/// What an update check found, and the stores that failed to answer: a partial answer keeps its matches
+/// and still reports the failure, so an incomplete check never looks successful.
+#[derive(Debug, Default)]
+pub struct UpdateCheck {
+    /// The latest compatible version of each installed extension a store answered for.
+    pub extensions: Vec<GalleryExtension>,
+    /// One error per store that failed, in the order the stores were asked.
+    pub errors: Vec<anyhow::Error>,
+}
+
 /// The `UpdateQuery` of an installed extension.
 pub fn update_query(extension: &ScannedExtension) -> UpdateQuery {
     let info = ExtensionInfo {
@@ -461,9 +506,10 @@ impl Stores {
         self.stores.iter().find(|store| store.id == id)
     }
 
-    /// The store `@store:<text>` names: the one whose id or name is `text`, ignoring case.
+    /// Resolve an id before trying display names. An earlier store's name must not shadow a recorded id.
     pub fn find(&self, text: &str) -> Option<&Store> {
-        self.stores.iter().find(|store| store.id.eq_ignore_ascii_case(text) || store.name.eq_ignore_ascii_case(text))
+        self.stores.iter().find(|store| store.id.eq_ignore_ascii_case(text))
+            .or_else(|| self.stores.iter().find(|store| store.name.eq_ignore_ascii_case(text)))
     }
 
     /// The stores of `@store:<text>`: the store `find` gives when it is enabled; empty when there is none.
@@ -513,18 +559,29 @@ impl Stores {
     pub fn install_store(&self, id: &str, installed: Option<&ScannedExtension>, requested: Option<&str>) -> anyhow::Result<Option<String>> {
         match installed.map(|extension| self.installed_store(extension)) {
             Some(InstalledStore::Enabled(store)) => Ok(Some(store.id.clone())),
-            Some(InstalledStore::Disabled(store)) => bail!("The extension '{id}' cannot be installed because its store '{}' is disabled.", store.name),
-            Some(InstalledStore::Removed(store)) => bail!("The extension '{id}' cannot be installed because its store '{store}' was removed."),
+            Some(InstalledStore::Disabled(store)) => bail!(InstallError::StoreDisabled(id.into(), store.name.clone())),
+            Some(InstalledStore::Removed(store)) => bail!(InstallError::StoreRemoved(id.into(), store)),
             Some(InstalledStore::None) | None => Ok(requested.map(str::to_owned)),
         }
+    }
+
+    /// Revalidate the source of a pick or a prompt against the current profile and settings. A display name can
+    /// change, but a different source must never inherit the user's choice, even for the same version.
+    pub fn check_install_source(&self, id: &str, installed: Option<&ScannedExtension>, source: &Store) -> anyhow::Result<()> {
+        let selected = self.install_store(id, installed, Some(&source.id))?;
+        let active = self.enabled_store(id, &source.id)?;
+        if selected.as_deref() != Some(source.id.as_str()) || !active.same_source(source) {
+            bail!(InstallError::SourceChanged(id.into()));
+        }
+        Ok(())
     }
 
     /// The enabled store `id`, or why there is none.
     fn enabled_store(&self, extension: &str, id: &str) -> anyhow::Result<&Store> {
         match self.get(id) {
             Some(store) if store.enabled => Ok(store),
-            Some(store) => bail!("The extension '{extension}' cannot be installed because its store '{}' is disabled.", store.name),
-            None => bail!("The extension '{extension}' cannot be installed because its store '{id}' was removed."),
+            Some(store) => bail!(InstallError::StoreDisabled(extension.into(), store.name.clone())),
+            None => bail!(InstallError::StoreRemoved(extension.into(), id.into())),
         }
     }
 
@@ -535,7 +592,7 @@ impl Stores {
             None => self.enabled().collect(),
         };
         if stores.is_empty() {
-            bail!("The extension '{extension}' cannot be installed because no extension store is enabled. Enable one in Extensions: Manage Stores...");
+            bail!(InstallError::NoStore(extension.into()));
         }
         Ok(stores)
     }
@@ -550,6 +607,12 @@ impl Stores {
     /// stores with more results, each for its next page.
     pub fn search_pages(&self, pages: &[(String, usize)], options: &QueryOptions) -> Vec<StorePage> {
         self.search_pages_with_snapshots(pages, options, &[])
+    }
+
+    /// One page on the caller's worker. A streaming view already schedules each store independently.
+    pub fn search_page(&self, id: &str, options: &QueryOptions, snapshot: Option<PageSnapshot>) -> Option<StorePage> {
+        let store = self.get(id).filter(|store| store.enabled)?;
+        Some(self.search_store(store, options, snapshot))
     }
 
     pub fn search_pages_with_snapshots(&self, pages: &[(String, usize)], options: &QueryOptions, snapshots: &[(String, PageSnapshot)]) -> Vec<StorePage> {
@@ -571,6 +634,12 @@ impl Stores {
     /// `getExtensions` across the enabled stores in order: each store is asked for the ids no earlier store had. An id
     /// that no store had while a store failed answers that store's error.
     pub fn get_extensions(&self, infos: &[ExtensionInfo], compatible: bool) -> anyhow::Result<Vec<GalleryExtension>> {
+        self.get_extensions_while(infos, compatible, || true).expect("an unconditional lookup stays live")
+    }
+
+    /// An ordered lookup can outlive its view while one store answers. Stop before asking another store and
+    /// discard any partial results when the view retires the query.
+    pub fn get_extensions_while(&self, infos: &[ExtensionInfo], compatible: bool, is_live: impl Fn() -> bool) -> Option<anyhow::Result<Vec<GalleryExtension>>> {
         let mut found: Vec<GalleryExtension> = Vec::new();
         let mut errors = Vec::new();
         for store in self.enabled() {
@@ -578,16 +647,22 @@ impl Stores {
             if wanted.is_empty() {
                 break;
             }
+            if !is_live() {
+                return None;
+            }
             match self.ask(store, &wanted, compatible) {
                 Ok(extensions) => found.extend(extensions),
                 Err(error) => errors.push(error),
             }
         }
+        if !is_live() {
+            return None;
+        }
         let missing = infos.iter().any(|info| !found.iter().any(|extension| extension.id.eq_ignore_ascii_case(&info.id)));
         if missing && !errors.is_empty() {
-            return Err(errors.remove(0));
+            return Some(Err(errors.remove(0)));
         }
-        Ok(infos.iter().filter_map(|info| found.iter().find(|extension| extension.id.eq_ignore_ascii_case(&info.id)).cloned()).collect())
+        Some(Ok(infos.iter().filter_map(|info| found.iter().find(|extension| extension.id.eq_ignore_ascii_case(&info.id)).cloned()).collect()))
     }
 
     /// `getExtensions` in one store, its answer kept to the ids asked: a store never answers for another's extension.
@@ -609,7 +684,7 @@ impl Stores {
                 Err(error) => last_error = Some(error),
             }
         }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("The extension '{id}' cannot be installed because it was not found.")))
+        Err(last_error.unwrap_or_else(|| InstallError::NotFound(id.into(), None).into()))
     }
 
     /// `getAllDepsAndPackExtensions` in `store`, else in the first enabled store: what an install brings along.
@@ -624,13 +699,18 @@ impl Stores {
     /// `getAllCompatibleVersions` in `store`, else in the first enabled store that knows the extension; an earlier
     /// store's error wins over a later store's empty answer.
     pub fn get_all_compatible_versions(&self, id: &str, uuid: Option<&str>, include_pre_release: bool, store: Option<&str>) -> anyhow::Result<Vec<GalleryVersion>> {
-        let mut last: anyhow::Result<Vec<GalleryVersion>> = Ok(Vec::new());
+        Ok(self.compatible_versions_with_store(id, uuid, include_pre_release, store)?.map(|(_, versions)| versions).unwrap_or_default())
+    }
+
+    /// Keep the answering store with the versions so the install can use the same source after the picker closes.
+    pub fn compatible_versions_with_store(&self, id: &str, uuid: Option<&str>, include_pre_release: bool, store: Option<&str>) -> anyhow::Result<Option<(Store, Vec<GalleryVersion>)>> {
+        let mut last = Ok(None);
         for store in self.stores_for(id, store)? {
             let versions = store.client(&self.product_version, &self.registry_cache).versions(id, uuid, include_pre_release);
             match versions {
-                Ok(versions) if versions.is_empty() && last.is_err() => {}
-                Ok(versions) if !versions.is_empty() => return Ok(versions),
-                versions => last = versions,
+                Ok(versions) if !versions.is_empty() => return Ok(Some((store.clone(), versions))),
+                Ok(_) => {}
+                Err(error) => last = Err(error),
             }
         }
         last
@@ -638,7 +718,7 @@ impl Stores {
 
     /// The latest compatible version of each installed user extension in the store it came from; one not installed from
     /// a store asks the enabled stores in order. An extension whose store is disabled or removed is not asked for.
-    pub fn updates(&self, installed: &[UpdateQuery]) -> anyhow::Result<Vec<GalleryExtension>> {
+    pub fn updates(&self, installed: &[UpdateQuery]) -> UpdateCheck {
         let mut by_store: Vec<(&Store, Vec<ExtensionInfo>)> = Vec::new();
         let mut storeless = Vec::new();
         for (info, store) in installed {
@@ -659,18 +739,24 @@ impl Stores {
                 Err(error) => errors.push(error),
             }
         }
-        if !storeless.is_empty() {
-            match self.get_extensions(&storeless, true) {
-                Ok(extensions) => found.extend(extensions),
-                Err(error) => errors.push(error),
+        // A storeless extension belongs to the first enabled store that has it, so a store that fails
+        // ends the lookup for the ids still left: a later store must not take them over (rscode#2118).
+        let mut storeless_found: Vec<GalleryExtension> = Vec::new();
+        for store in self.enabled() {
+            let wanted: Vec<ExtensionInfo> = storeless.iter().filter(|info| !storeless_found.iter().any(|extension| extension.id.eq_ignore_ascii_case(&info.id))).cloned().collect();
+            if wanted.is_empty() {
+                break;
+            }
+            match self.ask(store, &wanted, true) {
+                Ok(extensions) => storeless_found.extend(extensions),
+                Err(error) => {
+                    errors.push(error);
+                    break;
+                }
             }
         }
-        if found.is_empty()
-            && let Some(error) = errors.into_iter().next()
-        {
-            return Err(error);
-        }
-        Ok(found)
+        found.extend(storeless.iter().filter_map(|info| storeless_found.iter().find(|extension| extension.id.eq_ignore_ascii_case(&info.id)).cloned()));
+        UpdateCheck { extensions: found, errors }
     }
 
     /// The client of the store an extension came from.
@@ -682,16 +768,24 @@ impl Stores {
                         && (!store.enabled
                             || store.publisher_authority() != extension.publisher_authority)) =>
             {
-                bail!("The source of '{}' changed or was disabled.", extension.id)
+                bail!(InstallError::SourceChanged(extension.id.clone()))
             }
             Some(store) => Ok(store.client(&self.product_version, &self.registry_cache)),
-            None => bail!("The store '{}' of '{}' was removed.", extension.store, extension.id),
+            None => bail!(InstallError::StoreRemoved(extension.id.clone(), extension.store.clone())),
         }
     }
 
     /// `ExtensionsDownloader.download` into the store's folder of `folder` with the checks of the extension's store.
     pub fn download(&self, extension: &GalleryExtension, operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<PathBuf> {
+        static CLEAN_UP: std::sync::Once = std::sync::Once::new();
+        CLEAN_UP.call_once(|| clean_up_downloads(folder));
         self.client_of(extension)?.download(extension, operation, folder, verify_signature)
+    }
+
+    /// `download` of each extension, `OVERLAP` at once: their files in the same order, or the first error once the
+    /// others ended (`joinAllSettled`). What they downloaded stays in `folder` for the next try.
+    pub fn download_all(&self, extensions: &[GalleryExtension], operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<Vec<PathBuf>> {
+        overlapping(extensions, |extension| self.download(extension, operation, folder, verify_signature)).into_iter().collect()
     }
 
     /// The workbench narrows the list to a single VSIX source before opening the pickers.
@@ -725,6 +819,32 @@ impl Stores {
     pub fn get_changelog(&self, extension: &GalleryExtension) -> anyhow::Result<String> {
         self.client_of(extension)?.changelog(extension)
     }
+}
+
+/// NSURLSession opens 6 connections to an HTTP/1.1 host. A request past them waits with its timeout running.
+pub const OVERLAP: usize = 6;
+
+/// `ask` for each item, `OVERLAP` at once, the answers in the items' order. A thread ends with its first failure, so a
+/// store that never answers costs one timeout and not one per item.
+fn overlapping<T: Sync, R: Send + Sync>(items: &[T], ask: impl Fn(&T) -> anyhow::Result<R> + Sync) -> Vec<anyhow::Result<R>> {
+    let answers: Vec<OnceLock<anyhow::Result<R>>> = items.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let take = || {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        Some((index, items.get(index)?))
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..OVERLAP.min(items.len()) {
+            scope.spawn(|| {
+                while let Some((index, item)) = take() {
+                    if answers[index].get_or_init(|| ask(item)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    answers.into_iter().map(|answer| answer.into_inner().unwrap_or_else(|| Err(anyhow::anyhow!("Not asked: the requests before it failed.")))).collect()
 }
 
 /// A problem of a list that is not the user's, which no settings.json marker can show.
@@ -1149,6 +1269,71 @@ pub fn extension_key(extension: &GalleryExtension) -> String {
 pub fn is_extension_identifier(id: &str) -> bool {
     let part = |part: &str| part.chars().next().is_some_and(|first| first.is_ascii_alphanumeric()) && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     id.split_once('.').is_some_and(|(publisher, name)| part(publisher) && part(name))
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = temporary_location(path)?;
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Where `replace` writes before the rename. It starts with a `.`, as `ExtensionsDownloader` names its `.<uuid>`, so
+/// `clean_up_downloads` never reads it as a package: `a.b-2.0.0-linux-x64.<n>.tmp` would parse as version 2.0.0.
+fn temporary_location(path: &Path) -> anyhow::Result<PathBuf> {
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(path.with_file_name(format!(".{name}.{}.tmp", getrandom::u64()?)))
+}
+
+/// `ExtensionsDownloader`'s `cache`.
+const CACHED_PACKAGES: usize = 20;
+
+/// `ExtensionsDownloader.cleanUp`, per store folder.
+pub fn clean_up_downloads(folder: &Path) {
+    let mut newest: HashMap<(std::ffi::OsString, String), ((u64, u64, u64), PathBuf, std::time::SystemTime)> = HashMap::new();
+    let mut outdated = Vec::new();
+    for store in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        for package in std::fs::read_dir(store.path()).into_iter().flatten().flatten() {
+            let name = package.file_name();
+            let Some((id, version)) = name.to_str().and_then(parse_extension_key) else { continue };
+            let Ok(modified) = package.metadata().and_then(|metadata| metadata.modified()) else { continue };
+            let key = (store.file_name(), id.to_lowercase());
+            if newest.get(&key).is_none_or(|(kept, ..)| version > *kept) {
+                outdated.extend(newest.insert(key, (version, package.path(), modified)).map(|(_, older, _)| older));
+            } else {
+                outdated.push(package.path());
+            }
+        }
+    }
+    let mut kept: Vec<_> = newest.into_values().collect();
+    kept.sort_by_key(|(_, _, modified)| *modified);
+    let surplus = kept.len().saturating_sub(CACHED_PACKAGES);
+    outdated.extend(kept.into_iter().take(surplus).map(|(_, path, _)| path));
+    for path in outdated {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `ExtensionKey.parse`.
+fn parse_extension_key(key: &str) -> Option<(&str, (u64, u64, u64))> {
+    key.match_indices('-').rev().find_map(|(at, _)| {
+        let (id, rest) = (&key[..at], &key[at + 1..]);
+        let version = match rest.split_once('-') {
+            Some((_, "")) => return None,
+            Some((version, _)) => version,
+            None => rest,
+        };
+        let number = |part: &str| if part.bytes().all(|byte| byte.is_ascii_digit()) { part.parse::<u64>().ok() } else { None };
+        let mut parts = version.split('.').map(number);
+        let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return None };
+        id.split_once('.').filter(|(publisher, name)| !publisher.is_empty() && !name.is_empty()).map(|_| (id, (major, minor, patch)))
+    })
 }
 
 /// Where the package of `extension` is kept in `folder` (`CachedExtensionVSIXs`): its store's folder, so that two

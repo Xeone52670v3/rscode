@@ -38,6 +38,9 @@ fn layout_places_the_view_next_to_the_anchor() {
 #[test]
 fn layout2d_opens_below_right_of_the_pointer_and_flips_at_the_edges() {
     let viewport = size(1000., 800.);
+    // A submenu beside a partially visible first row can start above the viewport.
+    assert_eq!(super::panel_extent(-13., 106., 240.), (0., 106.));
+    assert_eq!(super::panel_extent(0., 1221., 240.), (0., 240.));
     let menu = size(282., 353.);
     let pointer = |x: f32, y: f32| Bounds { origin: point(x, y), size: size(2., 2.) };
     // The reference's menu for a click at (93, 151) sits at (93, 153).
@@ -80,6 +83,41 @@ fn submenus_open_beside_their_item() {
     assert_eq!(submenu_layout(viewport, submenu, entry(600., 50.)), point(px(400.), px(50.)));
     assert_eq!(submenu_layout(size(500., 800.), submenu, entry(100., 50.)), point(px(110.), px(60.)));
     assert_eq!(submenu_layout(viewport, submenu, entry(100., 750.)), point(px(400.), px(682.)));
+}
+
+#[cfg(target_os = "windows")]
+#[gpui::test]
+fn webview_cutout_follows_alt_title_and_shadow(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    workbench.update_in(cx, |workbench, window, cx| {
+        let action = MenuAction::Command {
+            id: "copy".into(), title: "Copy".into(), enabled: true, checked: false,
+            alt: Some(("copyPath".into(), "Copy the Full Path of the Selected Resource".into())),
+        };
+        let anchor = Bounds { origin: point(px(100.), px(100.)), size: size(px(0.), px(0.)) };
+        workbench.show_context_menu_actions(vec![action], &Default::default(), anchor, vec![], window, cx);
+    });
+    cx.run_until_parked();
+    let cutout = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().unwrap();
+        let cutouts = menu.cutouts.borrow();
+        let owner = cutouts.window.unwrap();
+        assert!(cutouts.for_window(gpui::WindowId::from(owner.as_u64() ^ 1)).is_empty());
+        let bounds = cutouts.for_window(owner);
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].origin, menu.levels[0].origin - point(px(18.), px(18.)));
+        bounds[0]
+    });
+    let normal = cutout(cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        workbench.context_menu.as_mut().unwrap().alt = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cutout(cx).size.width > normal.size.width);
 }
 
 /// menu.ts `SubmenuMenuActionViewItem`: hover opens after 250ms, another item closes it after 750ms, Right and
@@ -225,4 +263,68 @@ fn the_rows_of_a_closed_submenu_ignore_the_pointer(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
     }
+}
+
+/// menu.ts `DomScrollableElement` and `updateFocus`: extension commands below the window stay reachable.
+#[gpui::test]
+fn tall_menus_scroll_and_reveal_the_focused_item(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    let command = MenuAction::Command { id: "port.item".into(), title: "Item".into(), enabled: true, checked: false, alt: None };
+    let mut actions = vec![command.clone(); 100];
+    actions.push(MenuAction::Separator);
+    actions.push(MenuAction::Submenu { title: "Short".into(), actions: vec![command.clone()], checked: false });
+    actions.push(MenuAction::Submenu { title: "More".into(), actions: vec![command; 100], checked: false });
+    let show = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| {
+        workbench.show_context_menu_actions(actions.clone(), &Default::default(), Bounds::default(), Vec::new(), window, cx);
+        workbench.context_menu.as_ref().unwrap().levels[0].scroll.clone()
+    });
+    let scroll = show(cx);
+    cx.run_until_parked();
+    assert!(scroll.max_offset().y > px(0.));
+    cx.simulate_event(gpui::ScrollEvent { position: scroll.bounds().center(), delta: gpui::ScrollDelta::Lines(point(0., -1.)), ..Default::default() });
+    cx.run_until_parked();
+    assert!(scroll.offset().y < px(0.));
+    cx.simulate_keystrokes("end");
+    assert_eq!(-scroll.offset().y, scroll.max_offset().y);
+    cx.simulate_keystrokes("up right");
+    let submenu_top = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().unwrap().levels[1].origin.y);
+    assert!(submenu_top < scroll.bounds().bottom());
+    cx.simulate_keystrokes("left end right");
+    let child = workbench.read_with(cx, |w, _| w.context_menu.as_ref().unwrap().levels[1].scroll.clone());
+    cx.simulate_keystrokes("end");
+    assert!(child.offset().y < px(0.));
+    cx.executor().advance_clock(Duration::from_millis(150));
+    cx.run_until_parked();
+    let parent = point(scroll.bounds().center().x, scroll.bounds().bottom() - px(16.));
+    cx.simulate_mouse_move(parent, None, gpui::Modifiers::none());
+    cx.simulate_mouse_down(parent, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(parent, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(child.offset().y, px(0.));
+    let grab = point(child.bounds().right() - px(3.), child.bounds().top() + px(12.));
+    cx.simulate_mouse_down(grab, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_resize(gpui::size(px(1024.), scroll.bounds().size.height + px(100.)));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |w, _| w.context_menu.as_ref().unwrap().levels.len()), 1);
+    cx.simulate_mouse_up(grab, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_keystrokes("end right");
+    let child = workbench.read_with(cx, |w, _| w.context_menu.as_ref().unwrap().levels[1].scroll.clone());
+    cx.simulate_mouse_move(child.bounds().center(), None, gpui::Modifiers::none());
+    assert_eq!(child.offset().y, px(0.));
+    cx.simulate_keystrokes("left home");
+    assert_eq!(scroll.offset().y, px(0.));
+
+    let slider = point(scroll.bounds().right() - px(3.), scroll.bounds().top() + px(12.));
+    cx.simulate_mouse_down(slider, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(slider + point(px(0.), px(40.)), Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+    assert!(scroll.offset().y < px(0.));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(slider, gpui::MouseButton::Left, gpui::Modifiers::none());
+    let reopened = show(cx);
+    cx.run_until_parked();
+    cx.simulate_mouse_move(reopened.bounds().center(), None, gpui::Modifiers::none());
+    assert_eq!(reopened.offset().y, px(0.));
 }

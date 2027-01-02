@@ -125,11 +125,12 @@ fn apply_sequence(fs: &mut Providers, steps: &Value) -> files::Result<bool> {
     let steps = steps.as_array().map(Vec::as_slice).unwrap_or_default();
     let edits: Vec<&Value> = steps.iter().flat_map(|step| step["edit"]["edits"].as_array().into_iter().flatten()).collect();
     let Some(first) = edits.first() else { return Ok(false) };
+    let initial = sequence_resource(&first["resource"]);
     for edit in &edits {
         if kind(edit) != EditKind::Text {
             return Err(files::plain_error("applySequence only supports single-document text edits"));
         }
-        if resource(&edit["resource"]) != resource(&first["resource"]) {
+        if sequence_resource(&edit["resource"]) != initial {
             return Err(files::plain_error("applySequence only supports edits targeting a single document"));
         }
     }
@@ -139,6 +140,16 @@ fn apply_sequence(fs: &mut Providers, steps: &Value) -> files::Result<bool> {
         Some(Err(error)) => Err(files::plain_error(error["message"].as_str().unwrap_or_default())),
         None => Err(files::plain_error("Canceled")),
     }
+}
+
+/// Match the workbench's uri_parts before sending any step. Windows fsPath normalizes the drive letter,
+/// but two spellings of a folder can still select distinct text models. A cell's fragment identifies its model.
+fn sequence_resource(uri: &Value) -> (files::Resource, &str) {
+    let mut target = resource(uri);
+    if cfg!(windows) && target.scheme == "file" {
+        target.path = config::uri::json_fs_path(uri);
+    }
+    (target, uri["fragment"].as_str().unwrap_or_default())
 }
 
 /// `BulkTextEdits.apply` runs in the workbench, which has the text models; the session reads what an extension's file
@@ -282,5 +293,29 @@ mod tests {
             assert_eq!(replied(super::serve(&mut session, 2, "$tryApplyWorkspaceEditSequence", &[Arg::Json(steps)])), json!(false));
         }
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_sequence_rejects_distinct_models_before_forwarding_any_step() {
+        let (mut session, _peer, asked) = session(json!(true));
+        let mut apply = |a: Value, b: Value| {
+            let step = |uri: Value| json!({ "edit": { "edits": [{ "resource": uri, "textEdit": { "text": "x" } }] } });
+            let steps = Arg::Json(json!([step(a), step(b)]));
+            replied(super::serve(&mut session, 1, "$tryApplyWorkspaceEditSequence", &[steps]))
+        };
+        let file = |path: &str| json!({ "scheme": "file", "path": path });
+        let first = file("/c:/repo/a.txt");
+        assert_eq!(apply(first.clone(), file("/C:/Repo/a.txt")), false);
+        assert_eq!(apply(first.clone(), file("/c:/repo/A.txt")), false);
+        let network_file = |host: &str| json!({ "scheme": "file", "authority": host, "path": "/share/a.txt" });
+        assert_eq!(apply(network_file("Server"), network_file("server")), false);
+        assert_eq!(apply(first.clone(), json!({ "scheme": "file", "path": "/c:/repo/a.txt", "query": "other" })), false);
+        let virtual_file = |path: &str| json!({ "scheme": "memfs", "path": path });
+        assert_eq!(apply(virtual_file("/C:/a"), virtual_file("/c:/a")), false);
+        let cell = |fragment: &str| json!({ "scheme": "vscode-notebook-cell", "path": "/a.ipynb", "fragment": fragment });
+        assert_eq!(apply(cell("one"), cell("two")), false);
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(apply(first, file("/C:/repo/a.txt")), cfg!(windows));
+        assert_eq!(asked.lock().unwrap().len(), usize::from(cfg!(windows)));
     }
 }

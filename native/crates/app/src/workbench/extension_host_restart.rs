@@ -21,6 +21,7 @@ use super::Workbench;
 use super::host_requests::uri_parts;
 use crate::commands::Outcome;
 use crate::extension_host_start::HostStart;
+use crate::host_sync::HostSync;
 use crate::main_thread::{HostEvent, HostRequest};
 use crate::markers::ReadOptions;
 use crate::notifications::Severity;
@@ -144,7 +145,8 @@ impl Workbench {
         self.host.folder_locations_requested = false;
         // `_doStopExtensionHosts` disposes the host's manager, so its exit is no longer heard (`extension_host_exited`).
         self.extension_host_stopped = Some(self.extension_host_starts);
-        // MainThreadCommands: the commands the host registered.
+        // MainThreadCommands: the commands the host registered and any menu callbacks still running.
+        self.clear_webview_menu_callbacks();
         for (id, registration) in std::mem::take(&mut self.extension_commands) {
             self.commands.dispose(&id, registration);
         }
@@ -152,14 +154,32 @@ impl Workbench {
         self.language_features = Default::default();
         self.register_builtin_providers();
         self.folding_providers = Default::default();
+        // mainThreadNotebookDocuments.ts disposes its references along with the host's providers.
+        // Keep kernel bindings and the request counter so late replies cannot reuse a request id.
+        self.notebook_views.status_bars = Default::default();
+        self.notebook_variables.host_stopped();
+        let notebooks = &mut self.host.notebooks;
+        notebooks.held.clear();
+        notebooks.serializers.clear();
+        notebooks.renderer_messages.clear();
+        notebooks.kernels.kernels.clear();
+        notebooks.kernels.running.clear();
+        notebooks.kernels.executions.clear();
+        notebooks.kernels.variable_requests.clear();
         self.scm_extension_host_stopping();
         self.scm.model = Default::default();
         self.sync_scm_repository_menus();
         self.refresh_scm_status_entries();
         self.update_scm_graph(cx);
         self.dispose_webview_views();
+        // MainThreadCustomEditors: the custom editor providers, which the next host registers again.
+        self.dispose_custom_editor_providers(cx);
         self.urls.handlers.clear();
         self.urls.openers.clear();
+        // MainThreadTextEditors: the decoration types the host registered, with their decorations.
+        for key in self.editors.decoration_types.keys().cloned().collect::<Vec<_>>() {
+            self.remove_decoration_type(&key, cx);
+        }
         // MainThreadDiagnostics: `changeAll(owner, [])` for each owner the host used.
         let host_markers = self.diagnostics.service.read(ReadOptions::default());
         let mut owners: Vec<String> = host_markers.iter().filter(|marker| marker.origin.as_deref() == Some(super::diagnostics::EXT_HOST_ID)).map(|marker| marker.owner.clone()).collect();
@@ -227,16 +247,50 @@ impl Workbench {
             self.extension_host_started(cx);
             return;
         };
-        let (start, mut host) = HostStart::new(self.theme.kind, &self.languages);
+        let (start, host) = HostStart::new(self.theme.kind, &self.languages);
+        self.replace_host(host);
+        let development = self.development_without_tests();
+        drop(self.spawn_extension_host(start, launch, development, window, cx));
+    }
+
+    /// Move the window's live state into a fresh connection after `stop_extension_host`.
+    fn replace_host(&mut self, mut host: HostSync) {
         host.configuration_scopes = self.host.configuration_scopes;
         host.untitled_names_from_content = self.host.untitled_names_from_content;
         host.search_tabs = std::mem::take(&mut self.host.search_tabs);
         host.terminal_tabs = std::mem::take(&mut self.host.terminal_tabs);
         host.walkthrough_tabs = std::mem::take(&mut self.host.walkthrough_tabs);
+        // The workbench owns the models and tabs. The old host's references, provider replies
+        // and record of the documents and editors it saw stay behind.
+        let old = &mut self.host.notebooks;
+        let notebooks = &mut host.notebooks;
+        notebooks.models = std::mem::take(&mut old.models);
+        notebooks.editors = std::mem::take(&mut old.editors);
+        for editor in &mut notebooks.editors {
+            editor.visible_ranges = None;
+            editor.sent_selections.clear();
+        }
+        notebooks.kernels = std::mem::take(&mut old.kernels);
+        notebooks.interactives = std::mem::take(&mut old.interactives);
+        notebooks.interactives.retain(|interactive| interactive.shown);
+        notebooks.most_recent_repl = old.most_recent_repl.take().filter(|key| notebooks.interactives.iter().any(|interactive| interactive.repl && interactive.notebook == *key));
+        notebooks.interactive_window_open = old.interactive_window_open;
         self.host = host;
+        // MainThreadNotebooksAndEditors._updateState: publish notebooks before their cell documents.
+        self.send_notebook_changes();
         self.send_host_changes();
-        let development = self.development_without_tests();
-        drop(self.spawn_extension_host(start, launch, development, window, cx));
+        // The initial notebook delta has no dirty bit. Replay the same events as add_notebook.
+        for index in 0..self.host.notebooks.models.len() {
+            let model = &self.host.notebooks.models[index];
+            if model.dirty {
+                self.host.send("ExtHostNotebookDocuments", "$acceptDirtyStateChanged", vec![model.uri.clone(), Value::Bool(true)]);
+            }
+            let event = format!("onNotebook:{}", model.view_type);
+            drop(self.host.activate_by_event(&event));
+        }
+        if !self.host.notebooks.models.is_empty() {
+            drop(self.host.activate_by_event("onNotebook:*"));
+        }
     }
 }
 
@@ -317,7 +371,11 @@ pub fn serve_host_requests(start: u32, mut requests: UnboundedReceiver<HostEvent
         while let Some(event) = requests.next().await {
             let request = match event {
                 HostEvent::Request(request) => request,
-                HostEvent::CommandActivated(reply, result) => {
+                HostEvent::CommandReply { reply, result, webview_menu } => {
+                    // This loop can drain another request before the task awaiting the reply runs.
+                    if let Some(key) = webview_menu {
+                        let _ = workbench.update(cx, |workbench, _| workbench.end_webview_menu_callback(&key));
+                    }
                     let _ = reply.send(result);
                     continue;
                 }
@@ -328,9 +386,19 @@ pub fn serve_host_requests(start: u32, mut requests: UnboundedReceiver<HostEvent
             let cancel = request.method == "$cancel" || req == exthost::session::OBSERVED_REQ;
             // A stopped host can still have messages in this channel. Its calls must never enter
             // the replacement host's lock queue or outlive the registrations just disposed.
-            let Ok(Some(outcome)) = workbench.update_in(cx, |workbench, window, cx| {
+            let target = crate::main_thread_commands::webview_menu_edit_key(&request).and_then(|key| {
+                workbench.read_with(cx, |workbench, _| workbench.webview_menu_callback_window(key)).ok().flatten()
+            });
+            let answer = |workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>| {
                 workbench.is_current_host(start).then(|| workbench.handle_host_request(request, window, cx))
-            }) else { break };
+            };
+            let outcome = if let Some(target) = target {
+                let Some(workbench) = workbench.upgrade() else { break };
+                target.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| answer(workbench, window, cx))).unwrap_or_else(|_| Some(Outcome::done()))
+            } else {
+                workbench.update_in(cx, answer).ok().flatten()
+            };
+            let Some(outcome) = outcome else { break };
             let result = match outcome {
                 _ if cancel => continue,
                 Outcome::Ready(result) => result,
@@ -360,8 +428,15 @@ pub fn serve_main_thread_requests(mut requests: UnboundedReceiver<HostRequest>, 
             let request = ForwardedRequest { req: 0, proxy, method, args };
             let result = match workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx)) {
                 Ok(Outcome::Ready(result)) => result,
-                // A save waits on its dialogs; the session pumps meanwhile (main_thread.rs `ask_while_pumping`).
-                Ok(Outcome::Pending(pending)) => pending.await.unwrap_or_else(|_| Err(exthost::main_thread::serialized_error("Canceled"))),
+                // A save waits on its dialogs and formatter, which may need the answer to another request.
+                Ok(Outcome::Pending(pending)) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = reply.send(pending.await.unwrap_or_else(|_| Err(exthost::main_thread::serialized_error("Canceled"))));
+                        })
+                        .detach();
+                    continue;
+                }
                 Err(_) => Err(exthost::main_thread::serialized_error("Canceled")),
             };
             let _ = reply.send(result);

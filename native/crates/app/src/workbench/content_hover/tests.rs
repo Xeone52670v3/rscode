@@ -835,6 +835,19 @@ fn the_recursive_hover_command_leaves_out_an_exclusive_provider(cx: &mut TestApp
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// packageJSONContribution.ts `getDocumentation` appends the package homepage as plain text.
+#[gpui::test]
+fn a_click_on_a_bare_homepage_in_a_markdown_hover_opens_it(cx: &mut TestAppContext) {
+    let (workbench, cx, dir, _) = open(cx, "homepage");
+    let homepage = "https://react.dev/";
+    show_markdown(&workbench, cx, homepage);
+    let on_link = cx.debug_bounds("content-hover").unwrap().origin + point(gpui::px(40.), gpui::px(12.));
+    cx.simulate_click(on_link, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url().as_deref(), Some(homepage));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// markdownRenderer.ts `openLinkFromMarkdown` with `event.altKey` (#351415): Alt+click on a hover's file link opens
 /// it to the side, a plain click in the active group.
 #[gpui::test]

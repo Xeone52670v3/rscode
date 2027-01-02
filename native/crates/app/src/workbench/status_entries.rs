@@ -45,11 +45,11 @@ impl Workbench {
     /// One status bar side: statusbarPart.ts `updateVisibleBackgroundColorNeighbors` puts 4px (2px in compact density)
     /// between two adjacent drawn entries with backgrounds.
     pub(super) fn status_bar_side(&self, items: Vec<(bool, AnyElement)>) -> Div {
-        let gap = if self.compact_density() { 2. } else { 4. };
+        let gap = if !self.modern_ui() { 0. } else if self.compact_density() { 2. } else { 4. };
         let mut side = div().h_full().flex();
         let mut previous_background = false;
         for (background, item) in items {
-            if background && previous_background {
+            if background && previous_background && gap > 0. {
                 side = side.child(div().w(px(gap)).flex_none());
             }
             side = side.child(item);
@@ -118,10 +118,11 @@ impl Workbench {
     /// `contrastActiveBorder` outline inside it.
     pub(super) fn status_item_hover(&self, item: Stateful<Div>, kind: Option<&str>) -> Stateful<Div> {
         let (background, foreground) = (self.color(&status_item_hover_key(kind, "Background")), self.color(&status_item_hover_key(kind, "Foreground")));
+        let radius = px(if self.modern_ui() { 4. } else { 0. });
         let outline = self.theme.color("contrastActiveBorder").map(|border| {
-            div().absolute().inset_0().rounded(px(4.)).border_1().border_dashed().border_color(border).invisible().group_hover(STATUS_ITEM_GROUP, |outline| outline.visible())
+            div().absolute().inset_0().rounded(radius).border_1().border_dashed().border_color(border).invisible().group_hover(STATUS_ITEM_GROUP, |outline| outline.visible())
         });
-        item.group(STATUS_ITEM_GROUP).rounded(px(4.)).hover(move |item| item.bg(background).text_color(foreground)).children(outline)
+        item.group(STATUS_ITEM_GROUP).rounded(radius).hover(move |item| item.bg(background).text_color(foreground)).children(outline)
     }
 
     /// statusbarpart.css `span.codicon { color: inherit }`: an icon of a `status_item_hover` label takes the hovered

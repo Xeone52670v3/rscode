@@ -10,6 +10,17 @@ use serde_json::json;
 use super::Workbench;
 use crate::editor::OpenError;
 
+/// Why the file of a placeholder is not shown, its label.
+pub(super) fn label(error: &OpenError) -> String {
+    match error {
+        OpenError::Binary(_) => crate::nls::localize_key(Some("vs/workbench/browser/parts/editor/binaryEditor#binaryError"), "The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.").into_owned(),
+        OpenError::TooLarge(size) => crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileEditor#fileTooLargeForHeapErrorWithSize", "The file is not displayed in the text editor because it is very large ({0}).", &[&super::media_preview::format_size(*size)]),
+        OpenError::NotFound => crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileEditor#unavailableResourceErrorEditorText"), "The editor could not be opened because the file was not found.").into_owned(),
+        OpenError::Failed => crate::nls::localize_key(Some("vs/workbench/browser/parts/editor/editorPlaceholder#unknownErrorEditorTextWithError"), "The editor could not be opened due to an unexpected error. Please consult the log for more details.").into_owned(),
+        OpenError::Info(message) => message.clone(),
+    }
+}
+
 impl Workbench {
     /// `.monaco-editor-pane-placeholder` for the active editor's open error.
     pub(super) fn editor_placeholder(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -18,18 +29,18 @@ impl Workbench {
         // A search editor's read error is no EditorOpenError: the generic actions, not Create File.
         let search_editor = editor.document().scheme == super::search_editor_view::SEARCH_EDITOR_SCHEME;
         let retry_buttons = &[("Try Again", "vs/workbench/browser/parts/editor/editorPlaceholder#retry"), ("Show Logs", "vs/workbench/browser/parts/editor/editorPlaceholder#showLogs")];
-        let (icon, color, label, buttons): (&str, &str, String, &[(&'static str, &'static str)]) = match error {
+        let (icon, color, label, buttons): (&str, &str, String, &[(&'static str, &'static str)]) = match &error {
             OpenError::NotFound if search_editor => ("error", "editorError.foreground", crate::nls::localize_key(Some("vs/workbench/browser/parts/editor/editorPlaceholder#unavailableResourceErrorEditorText"), "The editor could not be opened because the file was not found.").into_owned(), retry_buttons),
-            OpenError::Binary(_) => ("warning", "editorWarning.foreground", crate::nls::localize_key(Some("vs/workbench/browser/parts/editor/binaryEditor#binaryError"), "The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.").into_owned(), &[("Open Anyway", "vs/workbench/browser/parts/editor/binaryEditor#openAnyway")]),
-            OpenError::TooLarge(size) => (
+            OpenError::Binary(_) => ("warning", "editorWarning.foreground", label(&error), &[("Open Anyway", "vs/workbench/browser/parts/editor/binaryEditor#openAnyway")]),
+            OpenError::TooLarge(_) => (
                 "warning",
                 "editorWarning.foreground",
-                crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileEditor#fileTooLargeForHeapErrorWithSize", "The file is not displayed in the text editor because it is very large ({0}).", &[&super::media_preview::format_size(size)]),
+                label(&error),
                 &[("Open Anyway", "vs/workbench/common/editor#openLargeFile"), ("Configure Limit", "vs/workbench/common/editor#configureEditorLargeFileConfirmation")],
             ),
-            OpenError::NotFound => ("error", "editorError.foreground", crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileEditor#unavailableResourceErrorEditorText"), "The editor could not be opened because the file was not found.").into_owned(), &[("Create File", "vs/workbench/contrib/files/browser/editors/textFileEditor#createFile")]),
-            OpenError::Failed => ("error", "editorError.foreground", crate::nls::localize_key(Some("vs/workbench/browser/parts/editor/editorPlaceholder#unknownErrorEditorTextWithError"), "The editor could not be opened due to an unexpected error. Please consult the log for more details.").into_owned(), retry_buttons),
-            OpenError::Info(message) => ("info", "editorInfo.foreground", message, retry_buttons),
+            OpenError::NotFound => ("error", "editorError.foreground", label(&error), &[("Create File", "vs/workbench/contrib/files/browser/editors/textFileEditor#createFile")]),
+            OpenError::Failed => ("error", "editorError.foreground", label(&error), retry_buttons),
+            OpenError::Info(_) => ("info", "editorInfo.foreground", label(&error), retry_buttons),
         };
         let mut bar = div().flex();
         for (index, (label, key)) in buttons.iter().copied().enumerate() {
@@ -120,6 +131,9 @@ impl Workbench {
         let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is_on_disk(scheme, path)) else { return };
         let document = self.read_file_editor_document(scheme, path, unlimited, as_text);
         self.editors.reload(index, document);
+        if unlimited {
+            self.text_files.unlimited.insert((scheme.to_owned(), path.to_path_buf()));
+        }
         self.editors_changed(cx);
         cx.notify();
     }

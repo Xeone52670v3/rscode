@@ -306,3 +306,49 @@ fn a_media_preview_s_history_entry_is_the_file_it_shows(cx: &mut TestAppContext)
         assert!(workbench.webview_panels.panels.iter().any(|panel| panel.media.is_some() && panel.shows(active)), "the entry reopens the media preview");
     });
 }
+
+/// A window on port/fixtures/workspace whose Quick Open shows the pick of `util`: src/util.ts.
+fn util_picker<'a>(cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext, std::path::PathBuf) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/workspace");
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), Some(Workspace::folder(folder.clone())), Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), app_root.join("keybindings-unused.json"));
+        workbench
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-p"));
+    cx.simulate_input("util");
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, labels), ["--file results--util.ts"]);
+    (workbench, cx, folder)
+}
+
+/// ripgrep lists `src/util.ts` with a `/` on Windows too. The listed file has the path its folder and names build,
+/// as the Explorer's rows have: `\` between them there.
+#[gpui::test]
+fn a_listed_file_in_a_subfolder_has_the_path_its_names_build(cx: &mut TestAppContext) {
+    let (workbench, cx, folder) = util_picker(cx);
+    let listed = workbench.read_with(cx, |workbench, _| {
+        let files = workbench.quick_access.files.as_ref().expect("the picker's state").files.clone().expect("the loaded file list");
+        files.iter().find(|file| file.relative_path == "src/util.ts").expect("src/util.ts is listed").path.clone()
+    });
+    // As text: `Path` equality reads `/` and `\` alike on Windows, and an open editor is found by its path's text.
+    assert_eq!(listed.as_os_str(), folder.join("src").join("util.ts").as_os_str());
+}
+
+/// rscode#1629: a file picked in Quick Open and then clicked in the Explorer keeps its one editor.
+#[gpui::test]
+fn a_picked_file_opened_again_from_the_explorer_keeps_one_editor(cx: &mut TestAppContext) {
+    let (workbench, cx, folder) = util_picker(cx);
+    let editors = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.editors.iter().map(|editor| editor.document().name()).collect::<Vec<_>>());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(editors(cx), ["util.ts"], "the pick opens the file");
+    // A click in the Explorer: a preview editor of the path the row has.
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(folder.join("src").join("util.ts"), false, window, cx));
+    cx.run_until_parked();
+    assert_eq!(editors(cx), ["util.ts"]);
+}

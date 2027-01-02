@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { distributionBuiltins, fetchedBuiltinNames, ownBuiltins, shipsFetchedFile } from './shipped-files.ts';
@@ -19,6 +19,17 @@ test("a package ships js-debug's Windows module of its own target only", () => {
 	expect([shipsFetchedFile(module('x64'), 'win32-x64'), shipsFetchedFile(module('arm64'), 'win32-x64')]).toEqual([true, false]);
 	expect([shipsFetchedFile(module('x64'), 'linux-x64'), shipsFetchedFile(module('arm64'), 'darwin-arm64')]).toEqual([false, false]);
 	expect([shipsFetchedFile('js-debug/src/extension.js', 'linux-x64'), shipsFetchedFile('js-debug/src/extension.js.map', 'linux-x64')]).toEqual([true, false]);
+});
+
+test('every extension names its author by GitHub login', () => {
+	const root = join(import.meta.dir, '../../../extensions');
+	const manifests = globSync(['*/package.json', '{builtin,examples}/*/package.json'], { cwd: root });
+	expect(manifests).toContain('builtin/apache/package.json');
+	const unsigned = manifests.filter(path => {
+		const { author } = JSON.parse(readFileSync(join(root, path), 'utf8'));
+		return !author?.name || author.url !== `https://github.com/${author.name}`;
+	});
+	expect(unsigned).toEqual([]);
 });
 
 test('distribution ships only reviewed local builtins offline and rejects collisions', () => {
@@ -41,6 +52,12 @@ test('distribution ships only reviewed local builtins offline and rejects collis
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test('every build ships RSCode Themes', () => {
+	const root = join(import.meta.dir, '../../..');
+	const { extensionDistribution } = JSON.parse(readFileSync(join(root, 'port/product.json'), 'utf8'));
+	expect(distributionBuiltins(join(root, 'extensions'), extensionDistribution, [], [])).toEqual([join(root, 'extensions/rscode-theme')]);
 });
 
 test('the packaged product selects the offline theme even when the checkout has no distribution rules', () => {

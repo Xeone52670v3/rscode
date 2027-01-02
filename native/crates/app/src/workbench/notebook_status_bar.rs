@@ -112,6 +112,7 @@ impl Workbench {
         let request = cell.request;
         let calls: Vec<oneshot::Receiver<Result<Value, Value>>> =
             handles.iter().map(|provider| self.host.call_cancellable("ExtHostNotebook", "$provideNotebookCellStatusBarItems", vec![json!(provider), uri.clone(), json!(index)])).collect();
+        let start = self.extension_host_starts;
         cx.spawn(async move |workbench, cx| {
             let mut items = Vec::new();
             let mut caches = Vec::new();
@@ -123,6 +124,9 @@ impl Workbench {
                 }
             }
             let _ = workbench.update(cx, |workbench, cx| {
+                if !workbench.is_current_host(start) {
+                    return;
+                }
                 let cell = workbench.notebook_views.status_bars.cells.entry(cell_key).or_default();
                 let released = match cell.request == request {
                     true => {

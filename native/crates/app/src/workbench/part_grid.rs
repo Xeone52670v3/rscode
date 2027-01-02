@@ -1,10 +1,12 @@
 //! The workbench's part grid (browser/layout.ts): part sizes and visibility in `LayoutStateModel`'s storage keys,
 //! the sashes between the parts, and the layout commands of layoutActions.ts.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::time::Duration;
 
+use config::configuration::Overrides;
+use config::model::Change;
 use gpui::{
     AnyElement, Context, CursorStyle, DispatchPhase, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Size,
     StatefulInteractiveElement, Styled, Task, Window, canvas, div, prelude::FluentBuilder, px,
@@ -12,17 +14,20 @@ use gpui::{
 use serde_json::{Value, json};
 
 use super::Workbench;
-use super::layout::{Alignment, Arrangement, Grid, Part, PartSizes, Position, Sash, Surroundings, card_margins};
+use super::layout::{Alignment, Arrangement, Grid, LayoutMode, LayoutSettings, Part, PartSizes, Position, Sash, Surroundings};
 use super::part_view::CachedPart;
 use super::transition::{Transition, ease_out, next_frame, toggle};
 use crate::commands::Outcome;
 use crate::split_view::SashState;
 
-/// The title bar height above the grid's middle row.
-const TITLE_BAR_HEIGHT: f32 = 35.;
-/// `workbench.sash.hoverDelay` and `workbench.sash.size` defaults.
+const MODERN_UI: &str = "workbench.experimental.modernUI";
+const LAYOUT_DENSITY: &str = "window.density.layout";
+const ACTIVITY_BAR_COMPACT: &str = "workbench.activityBar.compact";
+const SASH_SIZE: &str = "workbench.sash.size";
+const SHADOWS: &str = "workbench.shadows";
+const UPPERCASE: &str = "workbench.experimental.modernUIUppercaseViewHeaders";
+/// `workbench.sash.hoverDelay` default.
 const SASH_HOVER_DELAY: f64 = 300.;
-const SASH_SIZE: f32 = 4.;
 /// sash.css `.monaco-sash:before`: `transition: background-color 0.1s ease-out`.
 const SASH_HIGHLIGHT_TRANSITION: Duration = Duration::from_millis(100);
 /// `LayoutStateModel.STORAGE_PREFIX`.
@@ -43,6 +48,8 @@ const AUXILIARY_BAR_LAST_SIZE_KEY: &str = "workbench.auxiliaryBar.lastNonMaximiz
 pub(super) struct PartGrid {
     /// Laid out on the first render, when the window size the default part sizes come from is known.
     pub(super) grid: Option<Grid>,
+    /// One snapshot for the workbench, including its cached parts, editor windows and individual list rows.
+    settings: OnceCell<LayoutSettings>,
     hovered: Option<Sash>,
     hover: Option<(Sash, Task<()>)>,
     /// `SASH_GRIPPERS_HIDDEN_ATTRIBUTE`: the grippers receded after `workbench.sash.autoHideGrippersDelay` without
@@ -55,6 +62,17 @@ pub(super) struct PartGrid {
     visible_editors: Option<Vec<u32>>,
     /// The highlight opacity of every sash in the window that is active or fading out, by element id.
     sash_highlights: RefCell<HashMap<ElementId, Transition<1>>>,
+}
+
+impl PartGrid {
+    /// A configuration change or command can redraw just an editor window before the main grid draws again.
+    /// `update_setting` still holds the settings lock here. Read the new values on first use.
+    pub(super) fn layout_settings_changed(&mut self, change: &Change) {
+        let keys = [MODERN_UI, LAYOUT_DENSITY, ACTIVITY_BAR_COMPACT, SASH_SIZE, SHADOWS, UPPERCASE];
+        if change.keys.iter().any(|changed| keys.iter().any(|key| key.strip_prefix(changed.as_str()).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.')))) {
+            self.settings.take();
+        }
+    }
 }
 
 /// `LayoutStateKeys`' visibility key of a part and its default; the side bar defaults to hidden in an empty window.
@@ -204,6 +222,14 @@ impl Workbench {
             grid.set_visible(part, !hidden);
         }
         self.workspace_storage.lock().unwrap().set(&format!("{STORAGE_PREFIX}{}", hidden_key(part)), hidden.to_string());
+        #[cfg(any(target_os = "macos", windows, test))]
+        if hidden != was_hidden {
+            match part {
+                Part::Editor => self.cancel_editor_webview_focus(super::editor_groups::MAIN_PART, None),
+                Part::SideBar | Part::AuxiliaryBar | Part::Panel => self.sync_webview_pane_focus(),
+                Part::ActivityBar => {}
+            }
+        }
         if part == Part::Panel && !hidden && was_hidden && self.panel_opens_maximized() && !self.is_panel_maximized() {
             self.toggle_maximized_panel(cx);
         }
@@ -212,6 +238,9 @@ impl Workbench {
         }
         if part == Part::Panel && hidden && !was_hidden && self.active_container_in(Part::Panel).is_some() && !self.is_auxiliary_bar_maximized() {
             self.focus_editor_after_update(cx);
+        }
+        if !hidden {
+            self.ensure_extensions_views_when_ready(cx);
         }
         cx.notify();
     }
@@ -322,6 +351,9 @@ impl Workbench {
             grid.set_visible(Part::Editor, true);
             grid.resize(Part::Panel, size);
         }
+        // This path changes the editor's visibility directly, bypassing set_part_hidden.
+        #[cfg(any(target_os = "macos", windows, test))]
+        self.cancel_editor_webview_focus(super::editor_groups::MAIN_PART, None);
         let mut workspace = self.workspace_storage.lock().unwrap();
         workspace.set(PANEL_WAS_LAST_MAXIMIZED_KEY, maximize.to_string());
         workspace.set(&format!("{STORAGE_PREFIX}{}", hidden_key(Part::Editor)), maximize.to_string());
@@ -392,7 +424,7 @@ impl Workbench {
         let [width, height] = grid.dimensions();
         let sizes = PartSizes { side_bar: grid.size(Part::SideBar), panel: panel_size, auxiliary_bar: grid.size(Part::AuxiliaryBar) };
         let visible: Vec<Part> = [Part::ActivityBar, Part::SideBar, Part::Editor, Part::Panel, Part::AuxiliaryBar].into_iter().filter(|&part| grid.is_visible(part)).collect();
-        self.part_grid.grid = Some(Grid::new(width, height, sizes, arrangement, |part| visible.contains(&part)));
+        self.part_grid.grid = Some(Grid::new(width, height, sizes, arrangement, self.layout_settings(), |part| visible.contains(&part)));
         self.part_grid.hovered = None;
         self.part_grid.hover = None;
     }
@@ -405,18 +437,22 @@ impl Workbench {
 
     /// contrib/sash/browser/sash.ts: `workbench.sash.size` clamped to 4..20 is every sash's size (`setGlobalSashSize`).
     pub(super) fn sash_size(&self) -> f32 {
-        self.setting("workbench.sash.size").as_f64().map_or(SASH_SIZE, |size| (size as f32).clamp(4., 20.))
+        self.layout_settings().sash_size()
     }
 
     /// The sash highlight's width, `--vscode-sash-hover-size`: the setting clamped to 1..8.
     pub(super) fn sash_hover_size(&self) -> f32 {
-        self.setting("workbench.sash.size").as_f64().map_or(SASH_SIZE, |size| (size as f32).clamp(1., 8.))
+        self.layout_settings().sash_hover_size()
     }
 
     /// The `:before` of a sash as `highlight` with `sash.hoverBorder` fading in as sash `id` turns active (hovered
     /// after the delay, or dragged) and out after it; `None` once it faded out.
     pub(super) fn sash_highlight(&self, id: impl Into<ElementId>, active: bool, highlight: Div) -> Option<Div> {
-        let (opacity, moving) = toggle(&self.part_grid.sash_highlights, id.into(), active, SASH_HIGHLIGHT_TRANSITION, ease_out, !self.is_motion_reduced())?;
+        let id = id.into();
+        if !active && !self.part_grid.sash_highlights.borrow().contains_key(&id) {
+            return None;
+        }
+        let (opacity, moving) = toggle(&self.part_grid.sash_highlights, id, active, SASH_HIGHLIGHT_TRANSITION, ease_out, !self.is_motion_reduced())?;
         let mut color = self.theme.color("sash.hoverBorder").unwrap_or(self.color("focusBorder"));
         color.a *= opacity;
         Some(highlight.bg(color).when(moving, |highlight| highlight.child(next_frame())))
@@ -427,9 +463,58 @@ impl Workbench {
         Duration::from_millis(self.setting("workbench.sash.hoverDelay").as_f64().map_or(SASH_HOVER_DELAY, |delay| delay.clamp(0., 2000.)) as u64)
     }
 
-    /// layoutService.ts `isModernUICompact`: `window.density.layout` is `compact` (the modern UI is always on).
+    /// Start a new snapshot before measuring the title and status bars, including after a settings model replacement.
+    pub(super) fn refresh_layout_settings(&mut self) {
+        self.part_grid.settings.take();
+    }
+
+    fn layout_settings(&self) -> LayoutSettings {
+        *self.part_grid.settings.get_or_init(|| {
+            let settings = self.settings.lock().unwrap();
+            let overrides = Overrides::default();
+            let get = |key| settings.get_value(Some(key), &overrides).unwrap_or(Value::Null);
+            // ModernUIContribution.isEnabled and the layout density menu require a boolean true.
+            let mode = if get(MODERN_UI) != true {
+                LayoutMode::Classic
+            } else if get(LAYOUT_DENSITY) == "compact" {
+                LayoutMode::Compact
+            } else {
+                LayoutMode::Modern
+            };
+            LayoutSettings {
+                mode,
+                activity_bar_compact: get(ACTIVITY_BAR_COMPACT) == true,
+                shadows: mode == LayoutMode::Classic && get(SHADOWS) != false,
+                uppercase: mode == LayoutMode::Classic || get(UPPERCASE) == true,
+                sash_size: get(SASH_SIZE).as_f64().map_or(LayoutSettings::default().sash_size, |size| size as f32),
+            }
+        })
+    }
+
+    /// layout.ts `isFloatingPanelsEnabled`. The modern UI defaults to enabled.
+    pub(super) fn modern_ui(&self) -> bool {
+        self.layout_settings().mode != LayoutMode::Classic
+    }
+
+    /// layoutService.ts `isModernUICompact`. Classic leaves the saved density alone.
     pub(super) fn compact_density(&self) -> bool {
-        self.setting("window.density.layout") == "compact"
+        self.layout_settings().mode == LayoutMode::Compact
+    }
+
+    pub(super) fn workbench_shadows(&self) -> bool {
+        self.layout_settings().shadows
+    }
+
+    pub(super) fn uppercase_view_headers(&self) -> bool {
+        self.layout_settings().uppercase
+    }
+
+    pub(super) fn activity_bar_compact(&self) -> bool {
+        self.layout_settings().activity_bar_compact
+    }
+
+    pub(super) fn activity_bar_width(&self) -> f32 {
+        self.layout_settings().activity_bar_width()
     }
 
     /// floatingPanels.css `.floating-part-outer-left`: the part meets the window's left edge.
@@ -457,16 +542,23 @@ impl Workbench {
 
     /// statusbarPart.ts: the 22px bar plus `FLOATING_BOTTOM_PADDING`, or `COMPACT_DENSITY_FLOATING_BOTTOM_PADDING`.
     pub(super) fn status_bar_height(&self) -> f32 {
-        if self.compact_density() { 26. } else { 28. }
+        match self.layout_settings().mode {
+            LayoutMode::Classic => 22.,
+            LayoutMode::Modern => 28.,
+            LayoutMode::Compact => 26.,
+        }
     }
 
     /// floatingPanels.css `--modern-ui-statusbar-inline-inset`: 12px beside the activity bar, 8px beside a compact
     /// one or in compact density, 4px without an activity bar or with a compact one in compact density.
     pub(super) fn status_bar_inline_inset(&self) -> f32 {
+        if !self.modern_ui() {
+            return 0.;
+        }
         if !self.is_part_visible(Part::ActivityBar) {
             return 4.;
         }
-        match (self.compact_density(), self.setting("workbench.activityBar.compact") == true) {
+        match (self.compact_density(), self.activity_bar_compact()) {
             (true, true) => 4.,
             (false, false) => 12.,
             _ => 8.,
@@ -475,7 +567,11 @@ impl Workbench {
 
     /// modernUI padding.css: a pane's list rows sit 4px in from its edges, 2px in compact density.
     pub(super) fn pane_row_inset(&self) -> f32 {
-        if self.compact_density() { 2. } else { 4. }
+        match self.layout_settings().mode {
+            LayoutMode::Classic => 0.,
+            LayoutMode::Modern => 4.,
+            LayoutMode::Compact => 2.,
+        }
     }
 
     /// A status bar label's margin and padding on each side: statusbarpart.css 3px and 5px, modernUI statusBar.css
@@ -490,13 +586,14 @@ impl Workbench {
         if !edge && !background {
             return self.status_item_spacing();
         }
-        let padding = if self.compact_density() { 4. } else if edge { 6. } else { 8. };
+        let padding = if self.compact_density() { 4. } else if edge && self.modern_ui() { 6. } else { 8. };
         (0., padding)
     }
 
     /// Forgets the laid out grid so the next render reads the folder's stored layout.
     pub(super) fn reset_part_grid(&mut self) {
         self.part_grid.grid = None;
+        self.refresh_layout_settings();
     }
 
     fn stored_part_hidden(&self, part: Part) -> bool {
@@ -533,16 +630,18 @@ impl Workbench {
 
     /// The grid's middle row for a window of `viewport`: every part where the grid puts it, inside its card margins,
     /// and the sashes. A changed `workbench.sideBar.location` moves the parts (`onDidChangeConfiguration`).
-    pub(super) fn middle_section(&mut self, viewport: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn middle_section(&mut self, viewport: Size<Pixels>, native_menu_bar_height: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let status_bar_height = if self.is_status_bar_visible() { self.status_bar_height() } else { 0. };
-        let above = TITLE_BAR_HEIGHT + self.banner_height();
+        let title_and_banner = if self.shows_custom_title_bar(window) { self.title_bar_height(false) } else { 0. } + self.banner_height();
+        let top_exposed = title_and_banner == 0.;
+        let above = native_menu_bar_height + title_and_banner;
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height) - above - status_bar_height);
-        let activity_bar_visible = self.is_part_visible(Part::ActivityBar);
         let stored = self.stored_arrangement();
         if self.part_grid.grid.is_none() {
+            let activity_bar_visible = self.is_part_visible(Part::ActivityBar);
             let sizes = self.stored_part_sizes(width, f32::from(viewport.height), stored.panel);
             let hidden: Vec<Part> = [Part::SideBar, Part::Editor, Part::Panel, Part::AuxiliaryBar].into_iter().filter(|&part| self.stored_part_hidden(part)).collect();
-            self.part_grid.grid = Some(Grid::new(width, height, sizes, stored, |part| if part == Part::ActivityBar { activity_bar_visible } else { !hidden.contains(&part) }));
+            self.part_grid.grid = Some(Grid::new(width, height, sizes, stored, self.layout_settings(), |part| if part == Part::ActivityBar { activity_bar_visible } else { !hidden.contains(&part) }));
             self.restore_zen_mode(window, cx);
             self.restore_named_layout(window, cx);
         }
@@ -553,41 +652,47 @@ impl Workbench {
             self.rearrange_parts(arrangement, panel_size);
         }
         let activity_bar_visible = self.is_part_visible(Part::ActivityBar);
-        let compact = self.compact_density();
+        let settings = self.layout_settings();
         let grid = self.part_grid.grid.as_mut().expect("laid out above");
-        grid.set_compact(compact);
-        grid.layout(width, height);
+        grid.layout(width, height, settings);
         grid.set_surroundings(Surroundings { above, below: status_bar_height, edge_snapping: crate::full_screen::is_full_screen(window) });
         grid.set_visible(Part::ActivityBar, activity_bar_visible);
         let arrangement = grid.arrangement();
         let parts = grid.bounds();
         let sashes = grid.sashes();
         let dragging = grid.dragged_sash().is_some();
-        if self.is_part_visible(Part::SideBar) {
-            let bottom_gap = if compact { 0. } else { super::layout::CARD_MARGIN };
-            self.layout_view_panes(parts.iter().find(|(part, _)| *part == Part::SideBar).map_or(height, |(_, [_, _, _, h])| *h) - bottom_gap, cx);
-        }
-        self.sync_tree_views(cx);
         let mut section = div().relative().h(px(height)).flex_none();
         for &(part, rect) in &parts {
-            let [left, top, right, bottom] = if compact { [0.; 4] } else { card_margins(part, rect, &parts, arrangement, width, height, false) };
-            let content = self.part_view(CachedPart::Grid(part), cx);
+            let [left, top, right, bottom] = settings.mode.card_margins(part, rect, &parts, arrangement, [width, height], top_exposed);
             let [x, y, w, h] = rect;
+            if part == Part::SideBar {
+                self.layout_view_panes((h - top - bottom).max(0.), cx);
+            }
+            let content = self.part_view(CachedPart::Grid(part), cx);
             section = section.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).flex().pl(px(left)).pt(px(top)).pr(px(right)).pb(px(bottom)).child(content));
         }
+        self.sync_tree_views(cx);
         // edgeScrollbar.ts: the margin and the card's 1px right border beside every outer right card, the editor's, a
         // side bar's or the panel's; in compact density only the border (the event target is then the `.part` itself).
-        let outer_right = parts.iter().filter(|(_, [x, _, w, _])| x + w >= width - 0.5).map(|(_, [_, y, _, h])| (*y, y + h));
-        let span = outer_right.reduce(|(top, bottom), (y, end)| (top.min(y), bottom.max(end)));
-        if let Some((top, bottom)) = span {
-            let gutter = if compact { 1. } else { super::layout::CARD_MARGIN + 1. };
-            section = section.child(self.edge_scrollbar_gutter(width - gutter, top, gutter, bottom - top, cx));
+        if settings.mode == LayoutMode::Classic {
+            self.clear_edge_scrollbars(cx);
+        } else {
+            let outer_right = parts.iter().filter(|(_, [x, _, w, _])| x + w >= width - 0.5).map(|(_, [_, y, _, h])| (*y, y + h));
+            let span = outer_right.reduce(|(top, bottom), (y, end)| (top.min(y), bottom.max(end)));
+            if let Some((top, bottom)) = span {
+                let gutter = settings.mode.margin() + 1.;
+                section = section.child(self.edge_scrollbar_gutter(width - gutter, top, gutter, bottom - top, cx));
+            }
         }
-        let section = section
-            .children(sashes.into_iter().map(|(sash, state, bounds)| self.part_sash(sash, state, bounds, cx)))
-            .when(dragging, |section| section.child(self.part_sash_drag(cx)))
-            .child(self.gripper_activity(cx));
+        if settings.mode != LayoutMode::Modern {
+            self.part_grid.grippers_timer = None;
+            self.part_grid.grippers_hidden = false;
+            self.part_grid.last_pointer = None;
+        }
         section
+            .children(sashes.into_iter().map(|(sash, state, bounds)| self.part_sash(sash, state, bounds, top_exposed, cx)))
+            .when(dragging, |section| section.child(self.part_sash_drag(cx)))
+            .when(settings.mode == LayoutMode::Modern, |section| section.child(self.gripper_activity(cx)))
     }
 
     /// contrib/sash `SashGrippersController`: with `workbench.sash.autoHideGrippers`, the grippers show on mouse
@@ -649,7 +754,7 @@ impl Workbench {
     }
 
     /// A `.monaco-sash` of the grid (sash.css): mac cursors, `sash.hoverBorder` after the hover delay and while dragged.
-    fn part_sash(&self, sash: Sash, state: SashState, [x, y, width, height]: [f32; 4], cx: &mut Context<Self>) -> AnyElement {
+    fn part_sash(&self, sash: Sash, state: SashState, [x, y, width, height]: [f32; 4], top_exposed: bool, cx: &mut Context<Self>) -> AnyElement {
         if state == SashState::Disabled {
             return div().into_any_element();
         }
@@ -657,9 +762,16 @@ impl Workbench {
         let id = ("part-sash", sash.branch * 16 + sash.index);
         let grid = self.part_grid.grid.as_ref().expect("sashes are drawn with the grid");
         let active = self.part_grid.hovered == Some(sash) || grid.dragged_sash() == Some(sash);
-        // floatingPanels.css: a vertical sash's highlight stops `--modern-ui-floating-card-statusbar-margin` above the status bar.
-        let compact = grid.is_compact();
-        let highlight_inset = if vertical && !compact { super::layout::CARD_MARGIN } else { 0. };
+        let gap = self.layout_settings().mode.margin();
+        let (inset, hover) = grid.sash_highlight_span(sash, state, if vertical { width } else { height });
+        // The highlight can extend past the hit target. Only the parent div handles pointer events.
+        let highlight = div().absolute().when(self.modern_ui(), |highlight| highlight.rounded(px(hover / 2.)));
+        let highlight = if vertical {
+            highlight.left(px(inset)).w(px(hover)).top(px(if top_exposed { gap } else { 0. })).bottom(px(gap))
+        } else {
+            highlight.debug_selector(|| "panel-sash-highlight".into()).top(px(inset)).h(px(hover)).left_0().right_0()
+        };
+        let grip = !active && !self.part_grid.grippers_hidden && grid.shows_sash_grip(sash);
         let element = div()
             .id(id)
             .absolute()
@@ -667,9 +779,8 @@ impl Workbench {
             .top(px(y))
             .w(px(width))
             .h(px(height))
-            // sashHandles.css: compact cards meet edge to edge, without grips.
-            .when(!active && !compact && !self.part_grid.grippers_hidden, |element| element.child(self.sash_gripper(vertical, width, height)))
-            .children(self.sash_highlight(id, active, div().absolute().top_0().left_0().right_0().bottom(px(highlight_inset)).rounded(px(self.sash_hover_size() / 2.))));
+            .when(grip, |element| element.child(self.sash_gripper(vertical, width, height)))
+            .children(self.sash_highlight(id, active, highlight));
         let cursor = match (vertical, state) {
             (true, SashState::AtMinimum) => CursorStyle::ResizeRight,
             (true, SashState::AtMaximum) => CursorStyle::ResizeLeft,

@@ -112,3 +112,86 @@ fn empty_window_backups_are_the_registered_folders_with_backups() {
     assert_eq!(workspaces["emptyWindows"], json!([{ "backupFolder": "1" }, { "backupFolder": "2" }]));
     std::fs::remove_dir_all(&user_data).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn a_locked_text_backup_retries_after_the_destination_is_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let home = home("busy-text");
+    let resource = untitled("Untitled-1");
+    write(&home, &resource, "", None, b"before").unwrap();
+    let path = backup_path(&home, &resource, "");
+    // FILE_SHARE_READ | FILE_SHARE_WRITE allows reading but prevents a rename over this file.
+    let mut lock = Some(std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap());
+    let mut delays = Vec::new();
+    let written = write_with(&home, &resource, "", None, b"after", None, |delay| {
+        delays.push(delay);
+        drop(lock.take());
+    }).unwrap();
+    assert!(written);
+    assert_eq!(delays, [std::time::Duration::from_millis(10)]);
+    assert_eq!(resolve(&path).unwrap().content, b"after");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn rename_cancellable_releases_mutex_during_backoff_and_rechecks_cancellation() {
+    let cancelled = Mutex::new(false);
+    let mut attempts = 0u32;
+    let mut sleeps = Vec::new();
+    let published = rename_cancellable_with(
+        Some(&cancelled),
+        || {
+            assert!(cancelled.try_lock().is_err(), "cancellation cannot race publication");
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        },
+        |duration| {
+            sleeps.push(duration);
+            let mut flag = cancelled.try_lock().expect("cancellation mutex must be unlocked during backoff");
+            *flag = true;
+        },
+        true,
+    )
+    .unwrap();
+    assert!(!published, "cancellation during backoff must prevent publishing a stale backup");
+    assert_eq!(attempts, 1, "rename must not be retried after cancellation");
+    assert_eq!(sleeps, [std::time::Duration::from_millis(10)]);
+}
+
+#[test]
+fn rename_cancellable_retries_until_success_when_not_cancelled() {
+    let cancelled = Mutex::new(false);
+    let mut attempts = 0u32;
+    let mut sleeps = Vec::new();
+    let published = rename_cancellable_with(
+        Some(&cancelled),
+        || {
+            attempts += 1;
+            if attempts < 3 { Err(std::io::Error::from_raw_os_error(5)) } else { Ok(()) }
+        },
+        |duration| {
+            assert!(cancelled.try_lock().is_ok(), "cancellation mutex must be unlocked during backoff");
+            sleeps.push(duration);
+        },
+        true,
+    )
+    .unwrap();
+    assert!(published);
+    assert_eq!(attempts, 3);
+    assert_eq!(sleeps, [std::time::Duration::from_millis(10), std::time::Duration::from_millis(20)]);
+}
+
+#[test]
+fn rename_cancellable_stops_at_the_retry_limit_and_propagates_other_errors() {
+    for (windows, code, expected) in [(true, 33, 6), (true, 2, 1), (false, 32, 1)] {
+        let mut attempts = 0;
+        let error = rename_cancellable_with(None, || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(code))
+        }, |_| {}, windows).unwrap_err();
+        assert_eq!(attempts, expected);
+        assert_eq!(error.raw_os_error(), Some(code));
+    }
+}

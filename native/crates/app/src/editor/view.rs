@@ -13,10 +13,9 @@ pub const LINE_HEIGHT: f32 = 18.;
 pub const VERTICAL_SCROLLBAR_WIDTH: f32 = 14.;
 pub const HORIZONTAL_SCROLLBAR_HEIGHT: f32 = 12.;
 /// `editor.scrollBeyondLastColumn`, in typical halfwidth characters.
-const SCROLL_BEYOND_LAST_COLUMN: f32 = 4.;
-/// scrollableElement.ts `SCROLL_WHEEL_SENSITIVITY`, and `editor.fastScrollSensitivity` for Alt.
+pub const SCROLL_BEYOND_LAST_COLUMN: f32 = 4.;
+/// scrollableElement.ts `SCROLL_WHEEL_SENSITIVITY`.
 const SCROLL_WHEEL_SENSITIVITY: f32 = 50.;
-const FAST_SCROLL_SENSITIVITY: f32 = 5.;
 /// viewLines.ts `HORIZONTAL_EXTRA_PX` and `editor.revealHorizontalRightPadding`.
 const HORIZONTAL_EXTRA_PX: f32 = 30.;
 const REVEAL_HORIZONTAL_RIGHT_PADDING: f32 = 15.;
@@ -32,6 +31,9 @@ pub struct Viewport {
     pub line_height: f32,
     /// `editor.stickyScroll.maxLineCount` with sticky scroll on, else 0: a reveal keeps this many lines above the cursor.
     pub sticky_scroll_lines: usize,
+    /// `editor.cursorSurroundingLines`, and whether `cursorSurroundingLinesStyle` is `all`: then a mouse reveal keeps
+    /// them too.
+    pub surrounding_lines: (usize, bool),
     /// The find widget's view zone above the first line (`editor.find.addExtraSpaceOnTop`), 0 without it.
     pub top_whitespace: f32,
     /// editorOptions.ts `stopRenderingLineAfter`, `None` for -1.
@@ -45,7 +47,7 @@ pub struct Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Viewport { width: 0., height: 0., char_width: 0., line_height: LINE_HEIGHT, sticky_scroll_lines: 0, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: VERTICAL_SCROLLBAR_WIDTH, horizontal_scrollbar_height: HORIZONTAL_SCROLLBAR_HEIGHT, scroll_beyond_last_line: true }
+        Viewport { width: 0., height: 0., char_width: 0., line_height: LINE_HEIGHT, sticky_scroll_lines: 0, surrounding_lines: (0, false), top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: VERTICAL_SCROLLBAR_WIDTH, horizontal_scrollbar_height: HORIZONTAL_SCROLLBAR_HEIGHT, scroll_beyond_last_line: true }
     }
 }
 
@@ -92,14 +94,15 @@ impl OpenEditor {
         viewport.height.max(lines + (viewport.height - viewport.line_height).max(0.))
     }
 
-    /// `_computeContentWidth` without wrapping: the widest line drawn so far, 4 columns and the vertical scrollbar.
-    // shortcut: a view zone's `minWidthInPx` (renderLines.ts, the inline deleted lines of a diff) does not widen it (rscode#1297).
+    /// `_computeContentWidth` without wrapping: the widest line drawn so far, 4 columns and the vertical scrollbar, or
+    /// the widest view zone (`getWhitespaceMinWidth`).
     pub fn scroll_width(&self, viewport: Viewport) -> f32 {
         // With viewport wrapping the lines fit, so only the widest drawn line counts.
         if self.word_wrap.options().is_some_and(|options| options.viewport_wrapping) {
             return viewport.width.max(self.max_line_width);
         }
-        viewport.width.max(self.max_line_width + SCROLL_BEYOND_LAST_COLUMN * viewport.char_width + viewport.vertical_scrollbar_width)
+        let zones = self.max_zone_columns * viewport.char_width;
+        viewport.width.max(self.max_line_width + SCROLL_BEYOND_LAST_COLUMN * viewport.char_width + viewport.vertical_scrollbar_width).max(zones)
     }
 
     /// `ViewLines._ensureMaxLineWidth`: the content width grows with the lines that were drawn.
@@ -123,17 +126,16 @@ impl OpenEditor {
     }
 
     /// scrollableElement.ts `_onMouseWheel` for `StandardWheelEvent` deltas (one per wheel notch, positive
-    /// towards the start): only the predominant axis scrolls, 50px a notch, 5 times that with Alt. Returns whether it moved.
-    pub fn scroll_by_wheel(&mut self, mut delta_x: f32, mut delta_y: f32, fast: bool, viewport: Viewport) -> bool {
+    /// towards the start), times `sensitivity` (`mouseWheelScrollSensitivity`, times `fastScrollSensitivity` with Alt):
+    /// only the predominant axis scrolls, 50px a notch. Returns whether it moved.
+    pub fn scroll_by_wheel(&mut self, mut delta_x: f32, mut delta_y: f32, sensitivity: f32, viewport: Viewport) -> bool {
         if delta_y.abs() >= delta_x.abs() {
             delta_x = 0.;
         } else {
             delta_y = 0.;
         }
-        if fast {
-            delta_x *= FAST_SCROLL_SENSITIVITY;
-            delta_y *= FAST_SCROLL_SENSITIVITY;
-        }
+        delta_x *= sensitivity;
+        delta_y *= sensitivity;
         // -0.3 becomes -1 and 0.3 becomes 1, or slow scrolling would never move.
         let step = |delta: f32| {
             let pixels = SCROLL_WHEEL_SENSITIVITY * delta;
@@ -339,15 +341,16 @@ impl Scrollbar {
     }
 }
 
-/// viewLines.ts `_computeScrollTopToRevealRange` (not minimal, `cursorSurroundingLines` 0) for a box of whole lines;
+/// viewLines.ts `_computeScrollTopToRevealRange` (not minimal) for a box of whole lines;
 /// `None` keeps the scroll. A box of selections taller than the viewport does not scroll.
 fn scroll_top_to_reveal(viewport_top: f32, viewport: Viewport, (box_start, box_end): (f32, f32), reveal: VerticalReveal, ignore_scroll_off: bool, single_range: bool) -> Option<f32> {
     let viewport_height = viewport.height;
     let viewport_end = viewport_top + viewport_height;
     let line_height = viewport.line_height;
     let (mut padding_top, mut padding_bottom) = (line_height, 0.);
-    if !ignore_scroll_off {
-        let context = (viewport_height / line_height / 2.).min(viewport.sticky_scroll_lines as f32);
+    let (surrounding_lines, always) = viewport.surrounding_lines;
+    if !ignore_scroll_off || always {
+        let context = (viewport_height / line_height / 2.).min(surrounding_lines.max(viewport.sticky_scroll_lines) as f32);
         padding_top = context * line_height;
         padding_bottom = (context - 1.).max(0.) * line_height;
     }
@@ -412,7 +415,7 @@ mod tests {
         assert_eq!(editor.view_lines_of(4, 4), (0, 0));
     }
 
-    const VIEWPORT: Viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: LINE_HEIGHT, sticky_scroll_lines: 5, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
+    const VIEWPORT: Viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: LINE_HEIGHT, sticky_scroll_lines: 5, surrounding_lines: (0, false), top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
 
     #[test]
     fn scrolls_past_the_last_line_by_one_viewport_less_one_line() {
@@ -445,17 +448,37 @@ mod tests {
         assert_eq!(editor.scroll.top, 100. * 18. + 12. - 360.);
     }
 
+    /// viewLayout.ts `_computeContentWidth`: the widest view zone (`getWhitespaceMinWidth`) counts beside the lines.
+    #[test]
+    fn a_wide_view_zone_scrolls_to_its_end() {
+        let mut editor = editor_with("a\nb");
+        assert_eq!(editor.scroll_width(VIEWPORT), 400.);
+        let widest = editor.add_wide_view_zone(None, 18., 125.);
+        let narrower = editor.add_wide_view_zone(Some(Position::new(0, 0)), 18., 70.);
+        editor.add_view_zone(None, 18.);
+        assert_eq!(editor.scroll_width(VIEWPORT), 900.);
+        assert_eq!(editor.scroll_width(Viewport { char_width: 9., ..VIEWPORT }), 1125.);
+        editor.set_scroll(0., 1e9, VIEWPORT);
+        assert_eq!(editor.scroll.left, 900. - 400.);
+        editor.remove_view_zone(widest);
+        assert_eq!(editor.scroll_width(VIEWPORT), 70. * VIEWPORT.char_width);
+        editor.remove_view_zones([narrower].into_iter());
+        assert_eq!(editor.scroll_width(VIEWPORT), VIEWPORT.width);
+        editor.saw_line_width(500.);
+        assert_eq!(editor.scroll_width(VIEWPORT), 500. + 4. * 7.2 + 14.);
+    }
+
     #[test]
     fn wheel_scrolls_the_predominant_axis_50px_a_notch() {
         let mut editor = editor_with(&format!("{}\n", "y".repeat(200)).repeat(99));
         editor.saw_line_width(200. * 7.2);
-        assert!(editor.scroll_by_wheel(0.2, -1., false, VIEWPORT));
+        assert!(editor.scroll_by_wheel(0.2, -1., 1., VIEWPORT));
         assert_eq!((editor.scroll.top, editor.scroll.left), (50., 0.));
-        editor.scroll_by_wheel(0., -0.1, true, VIEWPORT);
+        editor.scroll_by_wheel(0., -0.1, 5., VIEWPORT);
         assert_eq!(editor.scroll.top, 75.);
-        editor.scroll_by_wheel(-0.25, 0., false, VIEWPORT);
+        editor.scroll_by_wheel(-0.25, 0., 1., VIEWPORT);
         assert_eq!(editor.scroll.left, 13.);
-        editor.scroll_by_wheel(0., 100., false, VIEWPORT);
+        editor.scroll_by_wheel(0., 100., 1., VIEWPORT);
         assert_eq!(editor.scroll.top, 0.);
     }
 
@@ -508,6 +531,24 @@ mod tests {
         editor.selections = vec![Selection::caret(Position::new(30, 0))];
         editor.reveal_cursors("mouse", VIEWPORT);
         assert_eq!(editor.scroll.top, 32. * 18. - 360.);
+    }
+
+    #[test]
+    fn a_reveal_keeps_the_surrounding_lines() {
+        let top_after = |line: usize, source: &str, surrounding_lines: (usize, bool)| {
+            let mut editor = editor_with(&"x\n".repeat(99));
+            editor.selections = vec![Selection::caret(Position::new(line, 0))];
+            editor.reveal_cursors(source, Viewport { surrounding_lines, ..VIEWPORT });
+            editor.scroll.top
+        };
+        // Line 20 of 20 lines a page: 8 lines below it, more than the 5 of sticky scroll.
+        assert_eq!(top_after(20, "keyboard", (8, false)), (21. + 8.) * 18. - 360.);
+        assert_eq!(top_after(20, "keyboard", (3, false)), (21. + 5.) * 18. - 360.);
+        // At most half of the viewport, 10 lines. With them the box is taller than the viewport, which goes to its top.
+        assert_eq!(top_after(20, "keyboard", (50, false)), (20. - 10.) * 18.);
+        // The mouse keeps them only with the style `all`.
+        assert_eq!(top_after(20, "mouse", (8, false)), (21. + 1.) * 18. - 360.);
+        assert_eq!(top_after(20, "mouse", (8, true)), (21. + 8.) * 18. - 360.);
     }
 
     #[test]

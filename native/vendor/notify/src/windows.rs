@@ -626,10 +626,17 @@ fn stop_watch(ws: &ReadData) {
     ws.stopping.set(true);
     unsafe {
         if CancelIo(ws.handle) == 0 {
-            // A read may still be in flight, and its completion routine would use the directory
-            // handle and release the semaphore. Neither can be closed safely, so leak them
-            // (the handle, semaphore, and pending request) instead.
-            log::error!("CancelIo failed; leaking the directory handle of a stopped watch");
+            // ERROR_NOT_FOUND (1168) means no read is pending anymore: drain any already-queued APC and close safely.
+            if windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_NOT_FOUND {
+                let _ = WaitForSingleObjectEx(ws.complete_sem, 0, 1);
+                CloseHandle(ws.handle);
+                CloseHandle(ws.complete_sem);
+            } else {
+                // A read may still be in flight, and its completion routine would use the directory
+                // handle and release the semaphore. Neither can be closed safely, so leak them
+                // (the handle, semaphore, and pending request) instead.
+                log::error!("CancelIo failed; leaking the directory handle of a stopped watch");
+            }
         } else {
             // Wait for the completion to reclaim the pending request.
             while WaitForSingleObjectEx(ws.complete_sem, INFINITE, 1) != WAIT_OBJECT_0 {

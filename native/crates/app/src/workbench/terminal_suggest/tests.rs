@@ -25,6 +25,35 @@ fn completion(label: &str, start: usize, end: usize) -> TerminalCompletion {
     TerminalCompletion { replacement_range: Some((start, end)), ..TerminalCompletion::new(label, "ext:test") }
 }
 
+#[gpui::test]
+fn open_suggestions_use_the_new_line_height_on_the_first_frame(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = crate::workbench::terminal_view::tests::workbench_with_extension_terminal(cx);
+    let font_size = workbench.update(cx, |workbench, cx| {
+        let item = TerminalCompletionItem::new(completion("checkout", 0, 0), None);
+        let suggest = &mut workbench.terminal_view.suggest;
+        suggest.instance = Some(id);
+        suggest.model = Some(TerminalCompletionModel::new(vec![item], LineContext::new("", 0)));
+        workbench.show_terminal_suggestions(false, cx);
+        cx.notify();
+        workbench.terminal_view.metrics.as_ref().unwrap().font_size
+    });
+    cx.run_until_parked();
+
+    for (height, expected) in [(2, 2.), (1, 1.5), (2, 2.), (0, 1.5)] {
+        let mut user = config::model::ConfigurationModel::default();
+        user.set_value("terminal.integrated.resizeDimensionsOverlay.enabled", json!(false));
+        user.set_value("terminal.integrated.lineHeight", json!(height));
+        // Draw exactly once: a later notification would mask a stale row height.
+        cx.update(|window, cx| {
+            workbench.read(cx).settings.lock().unwrap().configuration.compare_and_update_local_user(user);
+            window.refresh();
+            drop(window.draw(cx));
+        });
+        let row = cx.debug_bounds("terminal-suggest-row-0").expect("suggestions stay open");
+        assert_eq!(row.size.height, px(expected * font_size), "lineHeight = {height}");
+    }
+}
+
 #[test]
 fn accepting_types_the_rest_of_the_word() {
     let sequence = accept_sequence(&completion("checkout", 4, 6), &prompt("git ch", 6), None, false);

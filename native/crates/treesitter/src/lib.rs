@@ -7,6 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(test))]
+#[macro_use(eprintln)]
+extern crate stdio;
+
 mod capture_names;
 mod cursor_utils;
 mod engine;

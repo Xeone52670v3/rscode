@@ -54,6 +54,11 @@ fn selection_search_options(find: &FindController, match_mode: &str) -> (bool, b
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SESSION_WORD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `MultiCursorSession.create`: `None` for an empty selection outside a word.
 fn create_session(editor: &OpenEditor, find: &FindController, context: &MultiCursorContext) -> Option<MultiCursorSession> {
     let new_session = |disconnected, uses_find_options, search_text, whole_word, match_case, current_match| MultiCursorSession {
@@ -83,6 +88,8 @@ fn create_session(editor: &OpenEditor, find: &FindController, context: &MultiCur
         return Some(new_session(disconnected, uses_find_options, text, whole_word, match_case, None));
     }
     let line = &editor.document().lines[selection.start().line];
+    #[cfg(test)]
+    SESSION_WORD_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
     let word = word_at_position(&WordClassifier::new(&context.word_separators, &context.word_segmenter_locales), line, selection.start().column)?;
     let text = line.chars().skip(word.start).take(word.len()).collect();
     let current = Selection { anchor: Position::new(selection.start().line, word.start), head: Position::new(selection.start().line, word.end) };
@@ -268,6 +275,11 @@ pub fn selection_highlight_query(find: &FindController, editor: &OpenEditor, con
     let session = match &find.multicursor {
         Some(session) => session,
         None => {
+            // An empty selection makes a session with a `currentMatch`, which highlights nothing below. Its word is
+            // not looked for: that reads the whole line, on every render.
+            if selection.is_empty() && !is_find_widget_search(find, context) {
+                return None;
+            }
             if editor.selections.len() > 1 && !selections_contain_same_text(editor, state.match_case) {
                 return None;
             }

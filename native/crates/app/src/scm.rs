@@ -160,6 +160,7 @@ pub enum ScmChange {
     None,
     /// A source control was added: the host learns of the selection and of an input value set before.
     Registered(u64),
+    HistoryProviderChanged(u64),
     Changed,
 }
 
@@ -199,7 +200,7 @@ impl Scm {
             &padded
         };
         match method {
-            "$updateSourceControl" => update_features(provider, &args[1]),
+            "$updateSourceControl" => return update_features(provider, &args[1]),
             "$registerGroups" => {
                 for group in args[1].as_array().into_iter().flatten() {
                     provider.groups.push(Group {
@@ -260,8 +261,9 @@ impl Scm {
 }
 
 /// `MainThreadSCMProvider.$updateSourceControl`: each feature the call carries replaces the old one.
-fn update_features(provider: &mut Provider, features: &Value) {
-    let Some(features) = features.as_object() else { return };
+fn update_features(provider: &mut Provider, features: &Value) -> ScmChange {
+    let Some(features) = features.as_object() else { return ScmChange::Changed };
+    let mut change = ScmChange::Changed;
     for (key, value) in features {
         match key.as_str() {
             "count" => provider.count = value.as_u64(),
@@ -274,11 +276,19 @@ fn update_features(provider: &mut Provider, features: &Value) {
             "hasSecondaryQuickDiffProvider" => provider.has_secondary_quick_diff_provider = *value == true,
             "quickDiffLabel" => provider.quick_diff_label = value.as_str().map(str::to_string),
             "secondaryQuickDiffLabel" => provider.secondary_quick_diff_label = value.as_str().map(str::to_string),
-            "hasHistoryProvider" => provider.has_history_provider = *value == true,
+            // extHostSCM.ts sends this on every assignment, even when replacing one provider with another.
+            "hasHistoryProvider" => {
+                provider.has_history_provider = *value == true;
+                provider.history_item_ref = None;
+                provider.history_item_remote_ref = None;
+                provider.history_item_base_ref = None;
+                change = ScmChange::HistoryProviderChanged(provider.handle);
+            }
             "hasArtifactProvider" => provider.has_artifact_provider = *value == true,
             _ => {}
         }
     }
+    change
 }
 
 /// `$spliceGroupResourceStates`: each group's splices applied last first, so earlier indices stay valid.

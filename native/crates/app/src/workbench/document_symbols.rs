@@ -35,7 +35,7 @@ const CACHE_TRIM: usize = 11;
 
 impl Workbench {
     pub(super) fn register_document_symbol_commands(&mut self) {
-        self.commands.register("_executeDocumentSymbolProvider", |workbench, args, _, cx| {
+        self.register_model_command("_executeDocumentSymbolProvider", |workbench, args, cx| {
             let Some((scheme, path)) = args.first().and_then(|uri| super::host_requests::uri_parts(uri).ok()) else { return Outcome::error("Illegal argument") };
             let Some(model_id) = workbench.editors.model(scheme, &path).map(|editor| editor.model_id) else {
                 return Outcome::error("Illegal argument");

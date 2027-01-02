@@ -88,6 +88,178 @@ fn the_scrollback_limit_hides_older_lines() {
 }
 
 #[test]
+fn eviction_counts_ignore_literal_private_modes_and_follow_split_csi_controls() {
+    let mut scan = ScreenScan::default();
+    assert_eq!(scan.boundaries(&b"?47h".repeat(16 * 1024)).count(), 0);
+    assert_eq!(scan.boundaries(b"47l[?1047h\x1b]0;?1049h\x07\x1b[?25h\x1b[?47\x18h\x1b[?1049\x1al").count(), 0);
+    scan.keep_tail(b"untracked output\x1b[?10");
+    assert_eq!(scan.boundaries(b"47l").collect::<Vec<_>>(), [3]);
+    scan.keep_tail(b"untracked output\x1b[?10\x18");
+    assert_eq!(scan.boundaries(b"47l").count(), 0);
+    // DECSET cuts before h, DECRST after l. Controls can occur anywhere,
+    // including before the private prefix and between parameter digits.
+    let enter = b"\x1b\x00[\x07?25;10\x7f49;1h";
+    let leave = b"\x1b[?4\r7l";
+    let stream = [enter.as_slice(), leave.as_slice()].concat();
+    for split in 0..=stream.len() {
+        let mut scan = ScreenScan::default();
+        let mut found: Vec<_> = scan.boundaries(&stream[..split]).collect();
+        found.extend(scan.boundaries(&stream[split..]).map(|offset| split + offset));
+        assert_eq!(found, [enter.len() - 1, stream.len()], "split {split}");
+    }
+}
+
+#[test]
+fn eviction_counts_rows_across_page_pruning_wrapping_and_the_alternate_screen() {
+    let mut term = Term::new(4, 4, Config { scrolling_history: 6, ..Config::default() });
+    assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(9)), 0);
+    for _ in 0..1024 {
+        assert_eq!(term.advance_with_eviction(b"\r\n\r\n"), 2);
+        assert_eq!(term.history_size(), 6);
+    }
+    assert_eq!(term.advance_with_eviction(b"\x1b[H\x1b[4;1H"), 0, "cursor motion does not scroll");
+    assert_eq!(term.advance_with_eviction(b"\r\n\x1b[?1049h"), 0);
+    term.resize(5, 4);
+    assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(100)), 0);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l\r\n"), 2, "one normal row on either side of the switch");
+    assert_eq!(term.advance_with_eviction(b"123456"), 1, "the sixth cell wraps");
+    assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(100)), 10, "all old rows are gone");
+}
+
+#[test]
+fn eviction_counts_let_an_alternate_screen_resize_trim_blank_normal_rows() {
+    // The cursor can be on the last line with content or on the blank line below it.
+    for (cols, config, normal, enter, column, expected) in [
+        (12, Config::default(), "header\r\n$ ", "\x1b[?1049hfull screen", 2, ["header", "$", ""]),
+        (20, Config { scrolling_history: 100, ..Config::default() }, "prompt\r\n", "\x1b[?1049h", 0, ["prompt", "", ""]),
+    ] {
+        let mut term = Term::new(cols, 6, config);
+        term.advance(normal.as_bytes());
+        assert_eq!(term.advance_with_eviction(enter.as_bytes()), 0);
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+        term.resize(cols, 3);
+        assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0);
+        assert_eq!(term.history_size(), 0);
+        assert_eq!(term.cursor().point, Point::new(Line(1), Column(column)));
+        assert_eq!([0, 1, 2].map(|row| viewport_text(&term, row)), expected);
+    }
+}
+
+#[test]
+fn eviction_counts_include_real_rows_displaced_by_a_resize_between_split_switches() {
+    let enter = b"\x1b[?1049h";
+    let leave = b"\x1b[?1049l\x1b[3;1H\r\n";
+    for split in 0..enter.len() {
+        let mut term = Term::new(12, 6, Config { scrolling_history: 2, ..Config::default() });
+        term.advance(b"\r\n\r\nA\r\nB\r\nC\r\nD\r\nE\r\nF");
+        assert_eq!(term.advance_with_eviction(&enter[..split]), 0);
+        assert_eq!(term.advance_with_eviction(&enter[split..]), 0);
+        term.resize(12, 3);
+        assert_eq!(term.advance_with_eviction(&leave[..split]), 0);
+        assert_eq!(term.advance_with_eviction(&leave[split..]), 4, "three rows on resize and one after returning, split {split}");
+        assert_eq!(term.history_size(), 2);
+        assert_eq!(term.cursor().point, Point::new(Line(2), Column(0)));
+        assert_eq!([0, 1, 2].map(|row| viewport_text(&term, row)), ["E", "F", ""]);
+    }
+}
+
+#[test]
+fn eviction_counts_use_the_live_history_boundary_after_growing_the_alternate_screen() {
+    let mut term = Term::new(20, 4, Config { scrolling_history: 6, ..Config::default() });
+    term.advance(&b"\r\n".repeat(8));
+    term.advance(b"$ run\r\nlast");
+    assert_eq!(term.history_size(), 6);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    let growth = term.resize(20, 8);
+    assert_eq!((growth.evicted, growth.restored), (0, 0));
+    // Ghostty resolves both points on the inactive normal screen. The pin
+    // remains at buffer row six but moves to active row four.
+    let pin = term.normal_before_alt.as_ref().unwrap().first_active.as_ref().unwrap();
+    assert_eq!(pin.point(Space::Screen).unwrap().unwrap().y, 6);
+    assert_eq!(pin.point(Space::Active).unwrap().unwrap().y, 4);
+    for (scrolling_history, evicted, restored) in [(4, 0, 0), (1, 1, 0), (4, 0, 1)] {
+        let change = term.set_options(Config { scrolling_history, ..Config::default() });
+        assert_eq!((change.evicted, change.restored), (evicted, restored));
+    }
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0);
+    assert_eq!(term.history_size(), 2);
+    assert_eq!(text(&term, 6), "$ run");
+}
+
+#[test]
+fn eviction_counts_charge_a_shrink_after_a_limit_change_in_the_same_alternate_session() {
+    let mut term = Term::new(20, 4, Config { scrolling_history: 6, ..Config::default() });
+    term.advance(&b"\r\n".repeat(9));
+    term.advance(b"last");
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    term.resize(20, 8);
+    let change = term.set_options(Config { scrolling_history: 4, ..Config::default() });
+    assert_eq!((change.evicted, change.restored), (0, 0));
+    term.resize(20, 4);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 2);
+    assert_eq!(term.history_size(), 4);
+    assert_eq!(text(&term, 3), "last");
+
+    // On the next switch, growth alone exposes the two rows still on the
+    // page. A new cap above the remaining history changes nothing.
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    let growth = term.resize(20, 8);
+    assert_eq!((growth.evicted, growth.restored), (0, 2));
+    let change = term.set_options(Config { scrolling_history: 3, ..Config::default() });
+    assert_eq!((change.evicted, change.restored), (0, 0));
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0);
+    assert_eq!(term.history_size(), 2);
+    assert_eq!(text(&term, 7), "last");
+}
+
+#[test]
+fn eviction_counts_keep_the_pre_resize_rows_when_the_limit_changes_in_the_alternate_screen() {
+    let mut term = Term::new(12, 6, Config { scrolling_history: 2, ..Config::default() });
+    term.advance(b"\r\n\r\nA\r\nB\r\nC\r\nD\r\nE\r\nF");
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    term.resize(12, 2);
+    let change = term.set_options(Config { scrolling_history: 1, ..Config::default() });
+    assert_eq!((change.evicted, change.restored), (1, 0));
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 4, "A through D moved into capped history");
+    assert_eq!(term.history_size(), 1);
+    assert_eq!(text(&term, -1), "D");
+    assert_eq!([0, 1].map(|row| viewport_text(&term, row)), ["E", "F"]);
+}
+
+#[test]
+fn eviction_counts_restore_only_the_pages_retained_by_the_inactive_normal_screen() {
+    let mut term = Term::new(80, 6, Config::default());
+    term.advance(&b"\r\n".repeat(10_005));
+    term.advance(b"\x1b[Hprompt\r\n");
+    assert_eq!(term.history_size(), 10_000);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049"), 0);
+    assert_eq!(term.advance_with_eviction(b"h"), 0);
+    term.resize(80, 3);
+    let shrink = term.set_options(Config { scrolling_history: 1, ..Config::default() });
+    assert_eq!((shrink.evicted, shrink.restored), (9_999, 0));
+    let grow = term.set_options(Config::default());
+    assert_eq!(grow.evicted, 0);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0);
+    assert!(term.history_size() < 10_000, "the smaller limit reclaimed whole historical pages");
+    assert_eq!(grow.restored + 1, term.history_size());
+    assert_eq!(term.cursor().point, Point::new(Line(1), Column(0)));
+    assert_eq!([0, 1, 2].map(|row| viewport_text(&term, row)), ["prompt", "", ""]);
+}
+
+#[test]
+fn eviction_counts_exclude_reported_losses_and_include_restored_rows() {
+    let mut term = Term::new(12, 6, Config { scrolling_history: 2, ..Config::default() });
+    term.advance(b"\r\n\r\nA\r\nB\r\nC\r\nD\r\nE\r\nF");
+    assert_eq!(term.advance_with_eviction(b"\r\nG\x1b[?1049h"), 0);
+    term.resize(12, 2);
+    let shrink = term.set_options(Config { scrolling_history: 1, ..Config::default() });
+    assert_eq!((shrink.evicted, shrink.restored), (2, 0), "one row from G and one from the smaller limit");
+    let grow = term.set_options(Config { scrolling_history: 2, ..Config::default() });
+    assert_eq!((grow.evicted, grow.restored), (0, 1));
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l\r\n\r\n\r\n\r\n"), 7, "eight old rows less two reported losses plus one restored row");
+}
+
+#[test]
 fn queries_get_xterm_js_replies() {
     let mut term = term(80, 24);
     term.set_cell_size(8, 16);

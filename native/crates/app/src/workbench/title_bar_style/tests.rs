@@ -55,6 +55,56 @@ fn the_close_control_runs_close_window(cx: &mut TestAppContext) {
     assert_eq!(runs.get(), 1);
 }
 
+/// processExplorer.contribution.ts opens a separate window and saves its bounds when it closes.
+#[gpui::test]
+fn process_explorer_draws_client_controls_and_closes_only_its_own_window(cx: &mut TestAppContext) {
+    use gpui::TestWindowRequest::{Minimize, Zoom};
+
+    let (workbench, cx) = workbench("{}", cx);
+    let main = cx.update(|window, _| window.window_handle());
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.execute_command("workbench.action.openProcessExplorer", vec![], window, cx);
+    });
+    cx.run_until_parked();
+    let handle = cx.windows().into_iter().find(|handle| *handle != main).expect("Process Explorer opens");
+    let mut explorer = gpui::VisualTestContext::from_window(handle, cx);
+    decorate(Decorations::Server, &mut explorer);
+    assert!(explorer.debug_bounds("titlebar").is_none());
+    assert!(explorer.debug_bounds("window-close").is_none());
+    assert!(explorer.debug_bounds("window-resize-right").is_none());
+    cx.simulate_window_decorations_change(handle, Decorations::Client { tiling: Tiling::default() });
+    cx.run_until_parked();
+    assert!(explorer.debug_bounds("titlebar").is_some());
+    assert!(explorer.debug_bounds("window-resize-right").is_some());
+    explorer.simulate_accessibility_activation();
+    let click = |explorer: &mut gpui::VisualTestContext, button: &'static str, label: &str| {
+        explorer.update(|window, cx| drop(window.draw(cx)));
+        let tree: serde_json::Value = serde_json::from_str(&explorer.update(|window, _| window.debug_a11y_tree_json()).unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        let node = nodes.values().find(|node| node["aria"]["role"] == "Button" && node["aria"]["label"] == label).unwrap_or_else(|| panic!("missing button: {label}"));
+        // GPUI includes the element ID in the accessibility tree only in debug builds.
+        if cfg!(debug_assertions) {
+            assert_eq!(node["element_id"], format!("{:?}", gpui::ElementId::from(button)), "{label}");
+        }
+        let control = explorer.debug_bounds(button).expect(button);
+        explorer.simulate_click(control.center(), gpui::Modifiers::default());
+    };
+    click(&mut explorer, "window-minimize", "Minimize");
+    click(&mut explorer, "window-maximize", "Maximize");
+    click(&mut explorer, "window-maximize", "Restore");
+    assert_eq!(explorer.window_requests(), [Minimize, Zoom, Zoom]);
+    explorer.simulate_resize(gpui::size(gpui::px(920.), gpui::px(610.)));
+    let bounds = explorer.update(|window, _| window.window_bounds().get_bounds().map(|px| f32::from(px).round() as i64));
+    click(&mut explorer, "window-close", "Close Window");
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), vec![main]);
+    let saved: serde_json::Value = workbench.read_with(cx, |workbench, _| {
+        let storage = workbench.profile_storage.lock().unwrap();
+        serde_json::from_str(storage.get("workbench.processExplorerWindowState").unwrap()).unwrap()
+    });
+    assert_eq!(saved["bounds"], serde_json::json!({ "x": bounds.origin.x, "y": bounds.origin.y, "width": bounds.size.width, "height": bounds.size.height }));
+}
+
 /// relauncher.ts: `window.titleBarStyle` applies after a restart, so a window keeps the style it opened with when the
 /// restart is declined; with it, `window.controlsStyle` `hidden` (custom title bar only) keeps hiding the controls.
 #[gpui::test]

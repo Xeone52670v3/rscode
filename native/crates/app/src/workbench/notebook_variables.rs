@@ -39,6 +39,14 @@ pub(super) struct NotebookVariables {
     generation: u64,
 }
 
+impl NotebookVariables {
+    /// Keep the view and its active notebook, but discard provider data and invalidate outstanding replies.
+    pub(super) fn host_stopped(&mut self) {
+        self.generation += 1;
+        self.children.clear();
+    }
+}
+
 /// notebookVariablesDataSource.ts `INotebookVariableElement`.
 #[derive(Clone, Debug, PartialEq)]
 struct Element {

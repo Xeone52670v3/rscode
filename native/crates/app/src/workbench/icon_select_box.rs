@@ -181,11 +181,12 @@ impl IconSelectBox {
     /// The `showIconInfo` label: "Icon name: <id>" with the search's match in the id, empty without a focused icon.
     fn icon_info(&self) -> (String, Vec<std::ops::Range<usize>>) {
         let Some(icon) = self.focused.and_then(|index| self.rendered.get(index)) else { return (String::new(), Vec::new()) };
-        let label = format!("Icon name: {icon}");
-        let offset = label.len() - icon.len();
+        let label = crate::nls::localize_args("vs/base/browser/ui/icons/iconSelectBox#iconSelect.iconName", "Icon name: {0}", &[icon]);
+        // `highlighted_label` counts characters; an installed pack's text can lack the id.
+        let offset = label.rfind(&**icon).map(|at| label[..at].chars().count());
         let query = self.search.value.to_lowercase();
-        let highlights = match icon.find(&query) {
-            Some(start) if !query.is_empty() => vec![offset + start..offset + start + query.len()],
+        let highlights = match (offset, icon.find(&query)) {
+            (Some(offset), Some(start)) if !query.is_empty() => vec![offset + start..offset + start + query.len()],
             _ => Vec::new(),
         };
         (label, highlights)
@@ -423,7 +424,7 @@ impl Workbench {
             .rounded(px(4.))
             .text_color(foreground)
             .hover(|button| button.bg(self.color("list.hoverBackground")))
-            .child("Reset to default")
+            .child(crate::nls::localize_args("vs/workbench/services/userDataProfile/browser/iconSelectBox#resetIcon", "Reset to Default", &[]))
             .on_click(cx.listener(|workbench, _, window, cx| workbench.select_icon(None, window, cx)));
         let container = div()
             .mx(px(15.))
@@ -479,7 +480,7 @@ impl Workbench {
             icons = icons.track_focus(focus);
         }
         if picker.rendered.is_empty() {
-            icons = icons.child("No results");
+            icons = icons.child(crate::nls::localize_key(Some("vs/base/browser/ui/icons/iconSelectBox#iconSelect.noResults"), "No results").into_owned());
         }
         for (index, &icon) in picker.rendered.iter().enumerate() {
             let is_current = current.as_deref() == Some(icon);

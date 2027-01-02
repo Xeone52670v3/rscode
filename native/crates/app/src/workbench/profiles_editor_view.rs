@@ -34,7 +34,7 @@ const RESOURCES: [(&str, fn() -> String); 6] = [
     ("settings", || crate::nls::localize_key(Some("vs/workbench/contrib/userDataProfile/browser/userDataProfilesEditor#settings"), "Settings").into_owned()),
     ("keybindings", || crate::nls::localize_key(Some("vs/workbench/contrib/userDataProfile/browser/userDataProfilesEditor#keybindings"), "Keyboard Shortcuts").into_owned()),
     ("tasks", || crate::nls::localize_key(Some("vs/workbench/contrib/userDataProfile/browser/userDataProfilesEditor#tasks"), "Tasks").into_owned()),
-    ("mcp", || "MCP Servers".into()),
+    ("mcp", || crate::nls::localize_key(Some("vs/workbench/contrib/userDataProfile/browser/userDataProfilesEditor#mcp"), "MCP Servers").into_owned()),
     ("snippets", || crate::nls::localize_key(Some("vs/workbench/contrib/userDataProfile/browser/userDataProfilesEditor#snippets"), "Snippets").into_owned()),
     ("extensions", || crate::nls::localize_key(Some("vs/workbench/contrib/userDataProfile/browser/userDataProfilesEditor#extensions"), "Extensions").into_owned()),
 ];

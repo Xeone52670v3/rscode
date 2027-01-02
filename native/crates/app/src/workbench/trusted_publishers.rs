@@ -20,6 +20,10 @@ const UNVERIFIED_LINK: &str = "https://aka.ms/vscode-verify-publisher";
 /// `CancellationError`'s message: a canceled install shows no error.
 pub(super) const CANCELED: &str = "Canceled";
 
+/// The trust keys and display names explicitly approved by the dialog, or none on cancellation. The caller must
+/// validate the sources that supplied the prompt before writing any keys, including those of pack members.
+pub(super) type PublisherConsent = oneshot::Receiver<Option<Vec<(String, String)>>>;
+
 /// `IPublisherInfo` with the parts of `IGalleryExtension` the dialog shows; `key` is the publisher's trust key.
 #[derive(Clone)]
 pub(super) struct Publisher {
@@ -114,9 +118,9 @@ impl Workbench {
     }
 
     /// `checkForTrustedPublishers` of the extensions, `others` the publishers of one extension's pack and dependencies:
-    /// `None` when every publisher is trusted, else the one dialog's answer, true once "Trust Publisher & Install"
-    /// trusted every publisher it names. While extension tests run, DialogService.prompt refuses the dialog.
-    pub(super) fn check_trusted_publishers(&mut self, extensions: &[GalleryExtension], others: Vec<Publisher>, cx: &mut Context<Self>) -> anyhow::Result<Option<oneshot::Receiver<bool>>> {
+    /// `None` when every publisher is trusted, else the one dialog's answer. While extension tests run,
+    /// DialogService.prompt refuses the dialog.
+    pub(super) fn check_trusted_publishers(&mut self, extensions: &[GalleryExtension], others: Vec<Publisher>, cx: &mut Context<Self>) -> anyhow::Result<Option<PublisherConsent>> {
         let user_trusted = self.user_trusted_publishers();
         let product_trusted = crate::product::get("trustedExtensionPublishers");
         let untrusted: Vec<&GalleryExtension> = extensions.iter().filter(|extension| !extension.private && !is_publisher_trusted(extension, product_trusted, &user_trusted)).collect();
@@ -138,7 +142,7 @@ impl Workbench {
             icon: "warning",
             message: title(&publishers),
             detail: extensions.iter().find(|extension| extension.store_kind == exthost::stores::StoreKind::Static).map(|extension| {
-                format!("Registry '{}' signed the catalog. Review the publishers separately.", extension.store)
+                crate::nls::localize_args("rscode/workbench/extensions#signedCatalog", "Registry '{0}' signed the catalog. Review the publishers separately.", &[&extension.store])
             }),
             details: details(&untrusted, &others, &publishers),
             inputs: Vec::new(),
@@ -151,13 +155,11 @@ impl Workbench {
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let button = answer.await.map_or(2, |result| result.button);
-            let trusted = button == 0;
-            let _ = workbench.update(cx, |workbench, cx| match button {
-                0 => workbench.trust_publishers(&publishers.iter().map(|publisher| (publisher.key.clone(), publisher.display_name.clone())).collect::<Vec<_>>()),
-                1 => cx.open_url(LEARN_MORE),
-                _ => {}
-            });
-            let _ = sender.send(trusted);
+            if button == 1 {
+                let _ = workbench.update(cx, |_, cx| cx.open_url(LEARN_MORE));
+            }
+            let approved = (button == 0).then(|| publishers.into_iter().map(|publisher| (publisher.key, publisher.display_name)).collect());
+            let _ = sender.send(approved);
         })
         .detach();
         Ok(Some(receiver))
@@ -296,7 +298,7 @@ fn publisher_link(publisher: &Publisher) -> String {
 /// The publisher's link, followed by where its name is registered when its trust key has an authority.
 fn registered_publisher(publisher: &Publisher) -> String {
     match exthost::stores::split_trust_key(&publisher.key).0 {
-        Some(authority) => format!("{} on {}", publisher_link(publisher), escape_label(authority)),
+        Some(authority) => crate::nls::localize_args("rscode/workbench/extensions#publisherOnRegistry", "{0} on {1}", &[&publisher_link(publisher), &escape_label(authority)]),
         None => publisher_link(publisher),
     }
 }

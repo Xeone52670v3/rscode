@@ -3,7 +3,7 @@
 
 use super::OpenEditor;
 use super::cursor::{Position, Selection};
-use super::edit::{end_of, text_between};
+use super::edit::end_of;
 use super::folding::tracked;
 
 impl OpenEditor {
@@ -28,12 +28,13 @@ impl OpenEditor {
     }
 }
 
-/// intervalTree.ts `nodeAcceptEdit` for a collapsed `NeverGrowsWhenTypingAtEdges` marker, when `start..end` of
-/// `lines` becomes `text`: inside the replaced range it keeps its offset while the inserted text reaches it
+/// intervalTree.ts `nodeAcceptEdit` for a collapsed `NeverGrowsWhenTypingAtEdges` marker, when `start..end`, which held
+/// `removed`, becomes `text`: inside the replaced range it keeps its offset while the inserted text reaches it
 /// (`commonLength`), else it goes as `tracked` says.
-pub(super) fn anchor_after_edit(anchor: Position, lines: &[String], start: Position, end: Position, text: &str) -> Position {
+pub(super) fn anchor_after_edit(anchor: Position, removed: &str, start: Position, end: Position, text: &str) -> Position {
     if start < anchor && anchor < end {
-        let offset = text_between(lines, start, anchor).chars().count();
+        let lines_before: usize = removed.split('\n').take(anchor.line - start.line).map(|line| line.chars().count() + 1).sum();
+        let offset = lines_before + anchor.column - if anchor.line == start.line { start.column } else { 0 };
         if offset < text.chars().count() {
             return end_of(start, &text.chars().take(offset).collect::<String>());
         }
@@ -44,11 +45,13 @@ pub(super) fn anchor_after_edit(anchor: Position, lines: &[String], start: Posit
 #[cfg(test)]
 mod tests {
     use super::anchor_after_edit;
+    use crate::editor::text_between;
     use crate::editor::cursor::Position;
 
     fn moved(anchor: (usize, usize), start: (usize, usize), end: (usize, usize), text: &str) -> (usize, usize) {
         let lines = vec!["hello world".to_string(), "second".to_string()];
-        let position = anchor_after_edit(Position::new(anchor.0, anchor.1), &lines, Position::new(start.0, start.1), Position::new(end.0, end.1), text);
+        let (start, end) = (Position::new(start.0, start.1), Position::new(end.0, end.1));
+        let position = anchor_after_edit(Position::new(anchor.0, anchor.1), &text_between(&lines, start, end), start, end, text);
         (position.line, position.column)
     }
 

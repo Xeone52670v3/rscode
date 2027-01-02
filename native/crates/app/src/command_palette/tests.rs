@@ -1,7 +1,7 @@
 use super::*;
 
 fn command(id: &str, label: &str, category: Option<&str>) -> CommandPick {
-    CommandPick { id: id.into(), label: label.into(), category: category.map(Into::into), description: None }
+    CommandPick { id: id.into(), label: label.into(), category: category.map(Into::into), alias: None, description: None }
 }
 
 fn commands() -> Vec<CommandPick> {
@@ -187,6 +187,11 @@ fn strip_icons_like_icon_labels_test() {
     assert_eq!(strip_icons("$(Hello World"), "$(Hello World");
     assert_eq!(strip_icons("$(Hello) World"), " World");
     assert_eq!(strip_icons("$(Hello) W$(oi)rld"), " Wrld");
+    assert_eq!(strip_icons("$(bad$(ok)"), "$(bad");
+    assert_eq!(strip_icons(r"\$(gear~spin) $(ok) word"), r"\$(gear~spin)  word");
+    assert_eq!(strip_icons("$(gear~) $(naïve)"), "$(gear~) $(naïve)");
+    let malformed = "$(".repeat(10_000);
+    assert_eq!(strip_icons(&malformed), malformed);
 }
 
 fn extension(description: Value) -> ScannedExtension {
@@ -284,6 +289,103 @@ fn contributed_command_messages() {
     assert_eq!(ids, ["c.valid"]);
 }
 
+/// Three extensions contribute one id: a palette entry takes the first title, the id is not listed again, and each
+/// extension is told of the one before it.
+#[test]
+fn the_first_registration_of_a_command_fills_the_palette() {
+    let extension = |name: &str| ScannedExtension {
+        id: format!("test.palette-{name}"),
+        location: "/ext".into(),
+        description: serde_json::json!({ "name": name, "contributes": {
+            "commands": [{ "command": "many.listed", "title": format!("Listed {name}") }, { "command": "many.implicit", "title": format!("Implicit {name}") }],
+            "menus": { "commandPalette": [{ "command": "many.listed", "when": name }] }
+        } })
+        .into(),
+    };
+    let mut items = Vec::new();
+    append_extensions(&mut items, &["a", "b", "c"].map(extension));
+    let titles: Vec<_> = items.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(titles, ["Listed a", "Listed a", "Listed a", "Implicit a"]);
+    let messages = |name: &str| crate::perf::messages(&format!("test.palette-{name}")).into_iter().map(|(_, message)| message).collect::<Vec<_>>();
+    assert_eq!(messages("a"), Vec::<String>::new());
+    assert_eq!(messages("b"), ["Command `many.listed` already registered by a (test.palette-a)", "Command `many.implicit` already registered by a (test.palette-a)"]);
+    assert_eq!(messages("c"), ["Command `many.listed` already registered by b (test.palette-b)", "Command `many.implicit` already registered by b (test.palette-b)"]);
+}
+
+/// `append_extensions` with the list scans that its maps replace, and the messages it sends.
+fn append_by_scans(items: &mut Vec<MenuItem>, extensions: &[ScannedExtension]) -> Vec<(String, String)> {
+    let mut messages = Vec::new();
+    let mut commands: Vec<MenuItem> = Vec::new();
+    for extension in extensions {
+        for command in contributed_commands(extension) {
+            let owner = commands.iter().rev().find(|known| known.id == command.id).and_then(|known| known.source.as_ref()).and_then(|source| extensions.iter().find(|owner| owner.id == source.id));
+            let by = owner.map(|owner| format!(" by {} ({})", owner.description["name"].as_str().unwrap(), owner.id));
+            if by.is_some() || REFERENCE["menuCommands"].as_array().unwrap().iter().any(|id| *id == command.id) {
+                let message = (extension.id.clone(), format!("Command `{}` already registered{}", command.id, by.unwrap_or_default()));
+                if !messages.contains(&message) {
+                    messages.push(message);
+                }
+            }
+            commands.push(command);
+        }
+    }
+    for entry in extensions.iter().flat_map(|extension| extension.description["contributes"]["menus"]["commandPalette"].as_array().unwrap()) {
+        let Some(command) = commands.iter().find(|command| entry["command"] == command.id) else { continue };
+        items.push(MenuItem { when: entry["when"].as_str().and_then(Expr::deserialize), ..command.clone() });
+    }
+    for command in commands {
+        if !items.iter().any(|item| item.id == command.id) {
+            items.push(command);
+        }
+    }
+    messages
+}
+
+/// Random extensions that share command ids with each other and with the workbench.
+#[test]
+fn command_maps_find_what_the_scans_found() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % bound as u64) as usize
+    };
+    let workbench: Vec<MenuItem> = menu(&[]).into_iter().filter(|item| item.id == "workbench.action.reloadWindow").collect();
+    assert_eq!(workbench.len(), 1);
+    for round in 0..200 {
+        let mut id = || match next(8) {
+            0 => "workbench.action.reloadWindow".to_owned(),
+            _ => format!("scan.command{}", next(12)),
+        };
+        let extensions: Vec<ScannedExtension> = (0..6)
+            .map(|index| {
+                let commands: Vec<Value> = (0..index).map(|number| serde_json::json!({ "command": id(), "title": format!("Title {index}.{number}") })).collect();
+                let palette: Vec<Value> = (0..4).map(|number| serde_json::json!({ "command": id(), "when": format!("palette{number}") })).collect();
+                let context: Vec<Value> = (0..4).map(|_| serde_json::json!({ "command": id(), "alt": id() })).collect();
+                let description = serde_json::json!({ "name": format!("Name {index}"), "contributes": { "commands": commands, "menus": { "commandPalette": palette, "editor/context": context } } });
+                ScannedExtension { id: format!("test.scans{round}-{index}"), location: "/ext".into(), description: description.into() }
+            })
+            .collect();
+        let (mut items, mut scanned) = (workbench.clone(), workbench.clone());
+        append_extensions(&mut items, &extensions);
+        let expected = append_by_scans(&mut scanned, &extensions);
+        assert_eq!(format!("{items:#?}"), format!("{scanned:#?}"));
+        let messages: Vec<_> = extensions.iter().flat_map(|extension| crate::perf::messages(&extension.id).into_iter().map(|(_, message)| (extension.id.clone(), message))).collect();
+        assert_eq!(messages, expected);
+
+        let commands: Vec<MenuItem> = extensions.iter().flat_map(contributed_commands).collect();
+        let last = |id: &Value| commands.iter().rev().find(|command| *id == command.id);
+        let entries = extensions.iter().flat_map(|extension| extension.description["contributes"]["menus"]["editor/context"].as_array().unwrap());
+        let expected: Vec<_> = entries.filter_map(|entry| last(&entry["command"]).map(|command| (command.title.clone(), last(&entry["alt"]).map(|alt| alt.title.clone())))).collect();
+        let menus = crate::menus::extension_menus(&extensions).into_iter().map(|item| match item.entry {
+            crate::menus::Entry::Command { alt, .. } => (item.title, alt.map(|alt| alt.title)),
+            entry => unreachable!("{entry:?}"),
+        });
+        assert_eq!(menus.collect::<Vec<_>>(), expected);
+    }
+}
+
 /// terminal.clipboard.contribution.ts registers Paste Selection, an f1 action, only on Linux: the palette lists it
 /// and the Keyboard Shortcuts editor names it.
 #[cfg(target_os = "linux")]
@@ -301,7 +403,7 @@ fn linux_lists_paste_selection() {
 /// pack it keeps its argument, and no row shows a bare `{0}`.
 #[test]
 fn a_language_pack_fills_the_arguments_of_formatted_titles() {
-    let pack: Value = serde_json::from_str(include_str!("../../../../../port/extensions/language-pack-nb/translations/main.i18n.json")).unwrap();
+    let pack: Value = serde_json::from_str(include_str!("../../../../../extensions/builtin/language-pack-nb/translations/main.i18n.json")).unwrap();
     let _pack = crate::nls::test_pack::set(pack["contents"].clone());
     let menu = menu(&[]);
     let label = |id: &str| menu.iter().find(|item| item.id == id).unwrap_or_else(|| panic!("{id}")).label();
@@ -317,7 +419,7 @@ fn a_language_pack_fills_the_arguments_of_formatted_titles() {
 #[test]
 #[ignore]
 fn command_palette_keystroke_time() {
-    let commands: Vec<CommandPick> = menu(&[]).iter().map(|item| CommandPick { id: item.id.clone(), label: strip_icons(&item.label()), category: item.category.clone(), description: item.description.clone() }).collect();
+    let commands: Vec<CommandPick> = menu(&[]).iter().map(|item| CommandPick { id: item.id.clone(), label: strip_icons(&item.label()), category: item.category.clone(), alias: item.alias.clone(), description: item.description.clone() }).collect();
     let history = CommandsHistory::new(DEFAULT_HISTORY_LENGTH);
     let mut tf_idf = CommandsTfIdf::default();
     let query = "toggle word wrap";
@@ -367,7 +469,7 @@ fn translated_command_tooltips_keep_the_original_only_in_search() {
         "vs/workbench/browser/parts/panel/panelActions": { "openAndClosePanel": "Pokaż lub ukryj panel" }
     }));
     let item = menu(&[]).into_iter().find(|item| item.id == "workbench.action.togglePanel").unwrap();
-    let pick = CommandPick { id: item.id.clone(), label: item.label(), category: item.category, description: item.description };
+    let pick = CommandPick { id: item.id.clone(), label: item.label(), category: item.category, alias: item.alias, description: item.description };
     assert!(tf_idf_chunk(&pick).ends_with("Pokaż lub ukryj panel (Open/Show and Close/Hide Panel)"));
     let entries = command_picks(&[pick], "", &CommandsHistory::new(DEFAULT_HISTORY_LENGTH), &mut CommandsTfIdf::default());
     assert!(matches!(&entries[0], PaletteEntry::Pick(pick) if pick.tooltip.as_deref() == Some("Pokaż lub ukryj panel")));
@@ -384,4 +486,57 @@ fn localized_focus_view_recovers_the_template_and_uses_the_view_scope() {
     assert_eq!(palette_text("other", None, "Show Testing"), "Show Testing");
     assert_eq!(palette_text("extension.focus", None, "Focus on Output View"), "Fokus na widok Output");
     assert_eq!(palette_text("other", None, "Focus on Output View"), "Focus on Output View");
+}
+
+/// commandsQuickAccess.ts `_getPicks`: the English title finds a translated command, by its words and by TF-IDF, and
+/// shows under the label with the highlights of the match (`showAlias`). The translated title still finds it.
+#[test]
+fn a_translated_command_matches_its_english_alias() {
+    let contributed = || extension(serde_json::json!({ "contributes": { "commands": [
+        { "command": "projectManager.listProjectsNewWindow", "title": { "value": "列出项目以在新窗口中打开", "original": "List Projects to Open in New Window" }, "category": { "value": "项目管理器", "original": "Project Manager" } },
+        { "command": "ext.sameCategory", "title": { "value": "停止", "original": "Stop" }, "category": "Ext" },
+        { "command": "ext.plain", "title": "Restart", "category": { "value": "项目管理器", "original": "Project Manager" } }
+    ] } }));
+    let commands = || enabled_commands(&contributed_commands(&contributed()), &std::collections::HashMap::new(), &Commands::default());
+    let picks = |filter: &str| -> Vec<(String, Option<String>, Matches, Matches)> {
+        command_picks(&commands(), filter, &CommandsHistory::new(DEFAULT_HISTORY_LENGTH), &mut CommandsTfIdf::default())
+            .into_iter()
+            .filter_map(|entry| match entry {
+                PaletteEntry::Pick(pick) => Some((pick.id, pick.detail, pick.label_highlights, pick.detail_highlights)),
+                PaletteEntry::Separator(_) => None,
+            })
+            .collect()
+    };
+    let list = || "projectManager.listProjectsNewWindow".to_owned();
+    let alias = || Some("Project Manager: List Projects to Open in New Window".to_owned());
+    {
+        let _pack = crate::nls::test_pack::set(serde_json::json!({}));
+        assert_eq!(picks("pmow"), [(list(), alias(), vec![], vec![0..1, 8..9, 34..35, 46..47])], "the words of the alias");
+        assert_eq!(picks("列出项目"), [(list(), alias(), vec![7..11], vec![])], "the label");
+        assert_eq!(picks("window listing"), [(list(), alias(), vec![], vec![])], "similar commands read the alias");
+        assert_eq!(picks("ext: stop"), [("ext.sameCategory".to_owned(), Some("Ext: Stop".to_owned()), vec![], vec![0..9])], "a plain category stays in the alias");
+        assert_eq!(commands()[2].alias, None, "a plain title has no alias");
+    }
+    assert_eq!(picks("pmow"), [(list(), None, vec![], vec![0..1, 8..9, 34..35, 46..47])], "English matches the alias and does not show it");
+}
+
+/// `localize2`: the workbench's own commands and the editor's actions keep their English title; without a pack no
+/// command has an alias.
+#[test]
+fn translated_workbench_commands_keep_their_english_alias() {
+    let context = std::collections::HashMap::from([("editorIsOpen".to_owned(), Value::Bool(true))]);
+    assert!(menu(&[]).iter().all(|item| item.alias.is_none()) && editor_action_picks(&context).iter().all(|pick| pick.alias.is_none()));
+    let _pack = crate::nls::test_pack::set(serde_json::json!({
+        "vs/platform/action/common/actionCommonCategories": { "view": "보기" },
+        "vs/workbench/services/views/browser/viewsService": { "focus view": "{0} 보기에 포커스" },
+        "vs/workbench/contrib/output/browser/output.contribution": { "output": "출력" },
+        "vs/editor/contrib/find/browser/findController": { "startFindAction": "찾기" }
+    }));
+    let menu = menu(&[]);
+    let alias = |id: &str| menu.iter().find(|item| item.id == id).unwrap().alias.as_deref();
+    assert_eq!(alias("workbench.action.togglePanel"), Some("View: Toggle Panel Visibility"), "a translated category is enough");
+    assert_eq!(palette_original("workbench.panel.output.focus", None, "Focus on Output View"), "Focus on 출력 View", "as upstream, the view's name is translated in both");
+    assert_eq!(alias("undo"), None);
+    let find = editor_action_picks(&context).into_iter().find(|pick| pick.id == "actions.find").unwrap();
+    assert_eq!((find.label.as_str(), find.alias.as_deref()), ("찾기", Some("Find")));
 }

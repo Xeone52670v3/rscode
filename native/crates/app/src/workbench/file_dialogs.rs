@@ -14,7 +14,12 @@ use crate::languages::Languages;
 use crate::uri::Uri;
 
 /// dialogMainService.ts `WORKSPACE_FILTER`.
-pub const WORKSPACE_FILTER: (&str, &str) = ("Code Workspace", "code-workspace");
+pub fn workspace_filter() -> (String, Vec<String>) {
+    (crate::nls::localize_key(Some("vs/platform/workspace/common/workspace#codeWorkspace"), "Code Workspace").into_owned(), vec![WORKSPACE_EXTENSION.into()])
+}
+
+/// workspace.ts `WORKSPACE_EXTENSION`.
+pub const WORKSPACE_EXTENSION: &str = "code-workspace";
 
 impl Workbench {
     /// `defaultFilePath`: the last active file's folder, then the last active workspace root, then the preferred home.
@@ -135,7 +140,7 @@ impl Workbench {
                 dialog.button_label = Some(crate::nls::localize_key(Some("vs/platform/dialogs/electron-main/dialogMainService#openWorkspace"), "&&Open").into());
                 crate::nls::localize_key(Some("vs/platform/workspace/common/workspace#codeWorkspace"), "Code Workspace")
             };
-            dialog.filters = vec![(filter.into(), vec![WORKSPACE_FILTER.1.into()])];
+            dialog.filters = vec![(filter.into(), vec![WORKSPACE_EXTENSION.into()])];
         }
         if !simple {
             return self.native_open_dialog(dialog, Some(pick), cx);

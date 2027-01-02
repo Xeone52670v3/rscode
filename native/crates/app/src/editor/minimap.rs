@@ -635,15 +635,59 @@ pub struct RenderedLines {
     pub image: MinimapImage,
     style: (MinimapLayoutInfo, LinesColors, usize),
     start_line_number: usize,
+    top_padding_line_count: usize,
     lines: Vec<(LineKey, Option<usize>)>,
+}
+
+/// The most chars `render_line` draws of a line on `info`'s canvas: each advances at least one char width, and the
+/// line stops at the canvas's edge. A minimap line keeps and compares this start alone: a minified file's line of
+/// megabytes was copied and compared whole on each draw.
+pub fn drawn_chars(info: &MinimapLayoutInfo) -> usize {
+    info.canvas_inner_width as usize / (BASE_CHAR_WIDTH * info.scale).max(1) + 2
+}
+
+/// `text` up to its `max_chars`th char and the runs that color that part, also when the text came cut already
+/// (`view_line_text_prefix`) with the whole line's runs.
+fn drawn_prefix<'a>(text: std::borrow::Cow<'a, str>, mut runs: Vec<(usize, [u8; 3])>, max_chars: usize) -> (std::borrow::Cow<'a, str>, Vec<(usize, [u8; 3])>) {
+    let byte = text.char_indices().nth(max_chars).map_or(text.len(), |(byte, _)| byte);
+    if let Some(index) = runs.iter().position(|(end, _)| *end >= byte) {
+        runs.truncate(index + 1);
+        runs[index].0 = byte;
+    }
+    let text = match text {
+        std::borrow::Cow::Borrowed(text) => std::borrow::Cow::Borrowed(&text[..byte]),
+        std::borrow::Cow::Owned(mut text) => {
+            text.truncate(byte);
+            std::borrow::Cow::Owned(text)
+        }
+    };
+    (text, runs)
 }
 
 /// `InnerMinimap.renderLines`: the lines of `layout`, 1-based view lines, below `top_padding_line_count` empty rows.
 /// `line` gives a line's text and its color runs. As `_renderUntouchedLines`, a line `previous` drew in the same
 /// style with the same text and colors is copied from it; upstream drops a changed line from it on its change events.
-pub fn render_lines<'a>(info: &MinimapLayoutInfo, layout: &MinimapLayout, renderer: &CharRenderer, colors: &LinesColors, tab_size: usize, previous: Option<&RenderedLines>, line: impl Fn(usize) -> (std::borrow::Cow<'a, str>, Vec<(usize, [u8; 3])>)) -> RenderedLines {
+/// Returns None when only the slider or decorations need repainting.
+pub fn render_lines<'a>(info: &MinimapLayoutInfo, layout: &MinimapLayout, renderer: &CharRenderer, colors: &LinesColors, tab_size: usize, previous: Option<&RenderedLines>, line: impl Fn(usize) -> (std::borrow::Cow<'a, str>, Vec<(usize, [u8; 3])>)) -> Option<RenderedLines> {
     let style_key = (*info, colors.clone(), tab_size);
-    let mut image = MinimapImage::new(info.canvas_inner_width as usize, info.canvas_inner_height as usize, colors.background);
+    let line_height = info.line_height as usize;
+    let height = info.canvas_inner_height as usize;
+    let max_chars = drawn_chars(info);
+    let lines: Vec<_> = (layout.start_line_number..=layout.end_line_number).enumerate().map(|(i, number)| {
+        let (text, runs) = line(number);
+        let (text, runs) = drawn_prefix(text, runs, max_chars);
+        let dy = (layout.top_padding_line_count + i) * line_height;
+        ((text.into_owned(), runs), (dy + line_height <= height).then_some(dy))
+    }).collect();
+    let previous = previous.filter(|previous| previous.style == style_key);
+    if previous.is_some_and(|previous| {
+        previous.start_line_number == layout.start_line_number
+            && previous.top_padding_line_count == layout.top_padding_line_count
+            && previous.lines == lines
+    }) {
+        return None;
+    }
+    let mut image = MinimapImage::new(info.canvas_inner_width as usize, height, colors.background);
     let base_char_height = if info.render_characters { BASE_CHAR_HEIGHT } else { BASE_CHAR_HEIGHT + 1 };
     let render_line_height = (base_char_height * info.scale) as f64;
     let inner_line_padding = if info.line_height > render_line_height { ((info.line_height - render_line_height) / 2.).floor() as usize } else { 0 };
@@ -664,29 +708,23 @@ pub fn render_lines<'a>(info: &MinimapLayoutInfo, layout: &MinimapLayout, render
         minimap_line_height: info.line_height,
         tab_size,
     };
-    let line_height = info.line_height as usize;
     // A glyph taller than its line (blocks at line height 2) draws into the next line's rows, which a copy would miss.
-    let previous = previous.filter(|previous| previous.style == style_key && render_line_height <= info.line_height);
+    let previous = previous.filter(|_| render_line_height <= info.line_height);
     let row_bytes = line_height * image.width * 4;
-    let mut lines = Vec::new();
-    let mut dy = layout.top_padding_line_count * line_height;
-    for line_number in layout.start_line_number..=layout.end_line_number {
-        let (text, runs) = line(line_number);
-        let key = (text.into_owned(), runs);
-        let whole = dy + line_height <= image.height;
+    for (i, (key, row)) in lines.iter().enumerate() {
+        let line_number = layout.start_line_number + i;
+        let dy = (layout.top_padding_line_count + i) * line_height;
         let start = dy * image.width * 4;
         let drawn = previous.and_then(|previous| {
             let (drawn_key, source) = previous.lines.get(line_number.checked_sub(previous.start_line_number)?)?;
-            Some((previous, (*source)? * image.width * 4)).filter(|_| *drawn_key == key)
+            Some((previous, (*source)? * image.width * 4)).filter(|_| drawn_key == key)
         });
         match drawn {
-            Some((previous, source)) if whole => image.data[start..start + row_bytes].copy_from_slice(&previous.image.data[source..source + row_bytes]),
+            Some((previous, source)) if row.is_some() => image.data[start..start + row_bytes].copy_from_slice(&previous.image.data[source..source + row_bytes]),
             _ => render_line(&mut image, &style, dy + inner_line_padding, &key.0, &key.1),
         }
-        lines.push((key, whole.then_some(dy)));
-        dy += line_height;
     }
-    RenderedLines { image, style: style_key, start_line_number: layout.start_line_number, lines }
+    Some(RenderedLines { image, style: style_key, start_line_number: layout.start_line_number, top_padding_line_count: layout.top_padding_line_count, lines })
 }
 
 /// A range of view lines (1-based) and char columns (0-based), start before end.
@@ -959,10 +997,42 @@ mod tests {
             let text = if edited && number == 4 { "return c;" } else { lines[number - 1] };
             (std::borrow::Cow::Borrowed(text), vec![(4, [200, 100, 50]), (text.len(), [90, 180, 240])])
         };
-        let first = render_lines(&info, &layout(1), &renderer, &colors, 4, None, line(false));
-        let scrolled = render_lines(&info, &layout(2), &renderer, &colors, 4, Some(&first), line(true));
-        let whole = render_lines(&info, &layout(2), &renderer, &colors, 4, None, line(true));
+        let first = render_lines(&info, &layout(1), &renderer, &colors, 4, None, line(false)).unwrap();
+        let moved = MinimapLayout { slider_top: 2., scroll_top: 16., ..layout(1) };
+        let unchanged = render_lines(&info, &moved, &renderer, &colors, 4, Some(&first), line(false));
+        assert!(unchanged.is_none(), "moving only the slider should reuse the canvas");
+        assert!(render_lines(&info, &moved, &renderer, &colors, 4, Some(&first), line(true)).is_some());
+        let padded = MinimapLayout { top_padding_line_count: 2, ..moved };
+        assert!(render_lines(&info, &padded, &renderer, &colors, 4, Some(&first), line(false)).is_some());
+        let scrolled = render_lines(&info, &layout(2), &renderer, &colors, 4, Some(&first), line(true)).unwrap();
+        let whole = render_lines(&info, &layout(2), &renderer, &colors, 4, None, line(true)).unwrap();
         assert!(scrolled.image.data == whole.image.data);
         assert!(first.image.data != whole.image.data);
+    }
+
+    /// A line far wider than the canvas draws as before, and keeps only the start it can draw to compare with the next
+    /// frame.
+    #[test]
+    fn a_long_line_keeps_the_start_it_draws() {
+        let info = info(0., 60., true, false, 1, 2., (60., 40.));
+        let renderer = CharRenderer::create(1);
+        let colors = LinesColors { background: [30, 30, 30, 255], default_background: [30, 30, 30], foreground_alpha: 255, use_lighter_font: false };
+        let layout = MinimapLayout { scroll_top: 0., scroll_height: 0., slider_needed: false, computed_slider_ratio: 1., slider_top: 0., slider_height: 0., top_padding_line_count: 0, start_line_number: 1, end_line_number: 1 };
+        let long = format!("\t\u{e9}{}", "ab\u{1F600} ".repeat(50_000));
+        let runs = vec![(3, [200, 100, 50]), (long.len() / 2, [90, 180, 240]), (long.len(), [10, 20, 30])];
+        let rendered = render_lines(&info, &layout, &renderer, &colors, 4, None, |_| (std::borrow::Cow::Borrowed(long.as_str()), runs.clone())).unwrap();
+        let mut whole = MinimapImage::new(rendered.image.width, rendered.image.height, colors.background);
+        let style = LineStyle { renderer: &renderer, render_characters: true, background: [30, 30, 30], background_alpha: 255, foreground_alpha: 255, use_lighter_font: false, font_scale: 1, char_width: 1, minimap_line_height: info.line_height, tab_size: 4 };
+        render_line(&mut whole, &style, 0, &long, &runs);
+        assert!(rendered.image.data == whole.data, "the start draws what the whole line drew");
+        let (kept, kept_runs) = &rendered.lines[0].0;
+        assert!(kept.chars().count() <= drawn_chars(&info) && long.starts_with(kept.as_str()), "{} chars kept", kept.chars().count());
+        assert_eq!(kept_runs.last().map(|run| run.0), Some(kept.len()));
+        // `view_line_minimap_data` gives the text cut already, with the whole line's runs.
+        let cut = &long[..long.char_indices().nth(drawn_chars(&info)).unwrap().0];
+        let from_cut = render_lines(&info, &layout, &renderer, &colors, 4, None, |_| (std::borrow::Cow::Borrowed(cut), runs.clone())).unwrap();
+        assert!(from_cut.image.data == whole.data);
+        assert!(render_lines(&info, &layout, &renderer, &colors, 4, Some(&rendered), |_| (std::borrow::Cow::Borrowed(cut), runs.clone())).is_none());
+        assert_eq!(&from_cut.lines[0].0, &rendered.lines[0].0, "the same text and runs are kept");
     }
 }

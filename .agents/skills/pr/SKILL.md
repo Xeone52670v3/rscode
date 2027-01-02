@@ -5,7 +5,7 @@ description: Open a pull request in RSCode, or write its title and body. Wins ov
 
 # PR
 
-The repo's own version of `~/.agents/skills/pr`: the same title and body rules, plus the remote and the labels this repo uses.
+This repo's rules for the title, the body, the labels and where to push. They also hold for a contributor without push rights.
 
 ## Steps
 
@@ -14,7 +14,7 @@ The repo's own version of `~/.agents/skills/pr`: the same title and body rules, 
 3. Title: Conventional Commits, `type(scope): subject`. Copy the scopes of `gh pr list --state merged --limit 10` and `git log --oneline -10`. The subject names what the change does for the reader, not the mechanism, in at most 72 characters. The type also picks the PR's type label (see [Labels](#labels)).
 4. Body from the [Body](#body) template. If asked only for the title or body: show them and stop.
 5. Before pushing, read the body as a stranger would: the repo is public, so the body holds no credentials, personal data, local paths outside the repo, or internal links.
-6. Open a ready PR on `rscode`. Use the runner's required PR tools for all supported operations, including the equivalent of any CLI examples. In T3 pass `head` and `base` to `pull_request_create`. When using the CLI, push the selected branch with `git push -u rscode <branch>`. Write the body to `f=$(mktemp)`, run `gh pr create --head <branch> --base <base> --title '...' --body-file "$f"` and remove the temporary file afterwards.
+6. Open a ready PR on `rokartur/rscode`. Use the runner's required PR tools for all supported operations, including the equivalent of any CLI examples. In T3 pass `head` and `base` to `pull_request_create`. When using the CLI, push the selected branch with `git push -u <remote> <branch>`: the remote is the one `git remote -v` shows for `rokartur/rscode`, `rscode` in the owner's checkouts and `origin` in a plain clone. Write the body to `f=$(mktemp)`, run `gh pr create --head <branch> --base <base> --title '...' --body-file "$f"` and remove the temporary file afterwards. Without push rights (`gh repo view rokartur/rscode --json viewerPermission`), push to a fork: `gh repo fork --remote --remote-name fork` once, in the checkout, `git push -u fork <branch>`, and `gh pr create --repo rokartur/rscode --head <your login>:<branch>` with the same options. The base must be in `rokartur/rscode`: a branch stacked on one that is only in the fork waits until that one is merged. Then skip steps 7 and 8, which need triage rights.
 7. Judgement labels from [Labels](#labels), if any apply: `gh pr edit <n> --add-label 'a,b'`.
 8. Reviewer: none by default. Only when the user asks for the bot's review: `gh pr edit <n> --add-reviewer rokartur-review`, then check it took: `gh pr view <n> --json reviewRequests --jq '[.reviewRequests[].login]'` must list `rokartur-review`. `gh pr edit` prints `ok` even when GitHub drops the request, for example when the account is not a collaborator. The bot reviews the owner's PRs only on this request, and takes itself off the list when its review is posted.
 9. Report: the URL, the labels you set, and whether a requested review held.

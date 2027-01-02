@@ -94,9 +94,18 @@ fn log_entries_span_their_continuation_lines() {
     let entries = parse_log_entries(&text);
     assert_eq!(
         entries,
-        [LogEntry { lines: 0..2, timestamp: entries[0].timestamp, level: Level::Info, category: None }, LogEntry { lines: 2..3, timestamp: entries[0].timestamp + 1, level: Level::Error, category: Some("git".into()) }]
+        [LogEntry { lines: 0..2, timestamp: entries[0].timestamp, level: Level::Info, category: None }, LogEntry { lines: 2..3, timestamp: entries[0].timestamp.map(|timestamp| timestamp + 1), level: Level::Error, category: Some("git".into()) }]
     );
     assert_eq!(parse_log_entries(&lines("plain\n2025-01-02 03:04:05.678 [info] x")), []);
+}
+
+/// outputChannelModel.ts `parseLogEntryAt`: the header's date only has to look like one, `new Date` gives `NaN` for the rest.
+#[test]
+fn a_log_header_with_an_impossible_date_starts_an_entry() {
+    use filter::parse_log_entries;
+    let text = lines("0000-00-00 00:00:00.000 [info] one\n  at a\n2025-13-02 03:04:05.678 [error] two\n2025-01-02 24:30:00.000 [info] three\n２０２５-01-02 03:04:05.678 [info] not a header\n");
+    let entries: Vec<_> = parse_log_entries(&text).into_iter().map(|entry| (entry.lines, entry.timestamp)).collect();
+    assert_eq!(entries, [(0..2, None), (2..3, None), (3..5, None)]);
 }
 
 /// outputServices.ts `OutputViewFilters`: commas split, quotes keep commas, `!` excludes; matching ignores case.

@@ -204,6 +204,13 @@ mod tests {
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("work (/tmp/a.js:7)\nrun (/tmp/a.js:9)"));
         assert_eq!(run("workbench.action.debug.restartFrame", CallStackItem::Frame("s".into(), 2, 1), cx), Some((json!("restartFrame"), json!({ "frameId": 21 }))));
         assert_eq!(run("workbench.action.debug.stepOver", CallStackItem::Thread("s".into(), 2), cx), Some((json!("next"), json!({ "threadId": 2 }))), "the row's thread, not the focused one");
+        workbench.update_in(cx, |workbench, _, _| {
+            let mut peer = Session::new("peer".into(), 2, json!({ "request": "attach" }), json!({}), None, json!({}));
+            peer.compound_root = Some(Default::default());
+            peer.capabilities = json!({ "supportSuspendDebuggee": true });
+            workbench.debug.sessions.push(peer);
+        });
+        assert_eq!(run("workbench.action.debug.disconnectAndSuspend", CallStackItem::Session("peer".into()), cx), Some((json!("disconnect"), json!({ "restart": false, "suspendDebuggee": true }))));
         assert_eq!(run("workbench.action.debug.disconnectAndSuspend", CallStackItem::Session("s".into()), cx), Some((json!("disconnect"), json!({ "restart": false, "terminateDebuggee": false, "suspendDebuggee": true }))));
     }
 }

@@ -115,7 +115,7 @@ impl Workbench {
         for (group_index, group) in self.terminal_view.group_instances().iter().enumerate() {
             for (terminal_index, &id) in group.iter().enumerate() {
                 let Some(instance) = self.terminal_view.instance(id) else { continue };
-                let label = crate::nls::localize_args("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#terminalTitle", "{0}: {1}", &[&format!("{}.{}", group_index + 1, terminal_index + 1), &instance.title()]);
+                let label = crate::nls::localize_args("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#terminalTitle", "{0}: {1}", &[&format!("{}.{}", group_index + 1, terminal_index + 1), &self.terminal_title(instance)]);
                 picks.push(ViewPick { label, container_label: crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#terminals"), "Terminal").into_owned(), accept: Accept::Terminal(id) });
             }
         }

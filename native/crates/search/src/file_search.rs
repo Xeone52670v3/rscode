@@ -50,10 +50,12 @@ impl<'a> FileWalker<'a> {
             let root = &folder_query.folder;
             let mut nested = Vec::new();
             for other in &query.folder_queries {
-                if &other.folder != root && is_equal_or_parent(&other.folder, root, query.ignore_glob_case) {
-                    let relative = other.folder.strip_prefix(root).unwrap_or(&other.folder).to_string_lossy().into_owned();
-                    expression.insert(relative.clone(), Value::Bool(true));
-                    nested.push(relative);
+                if !files::paths_equal(&other.folder, root) && is_equal_or_parent(&other.folder, root, query.ignore_glob_case) {
+                    let relative = crate::query::relative_path(root, &other.folder, query.ignore_glob_case).expect("a nested folder is under its root");
+                    if !relative.is_empty() {
+                        expression.insert(relative.clone(), Value::Bool(true));
+                        nested.push(relative);
+                    }
                 }
             }
             nested_root_folders.insert(root.clone(), nested);
@@ -447,11 +449,7 @@ fn basename(path: &str) -> &str {
 
 /// `extpath.isEqualOrParent`.
 fn is_equal_or_parent(path: &Path, candidate: &Path, ignore_case: bool) -> bool {
-    if ignore_case {
-        let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-        return lower(path).starts_with(lower(candidate));
-    }
-    path.starts_with(candidate)
+    crate::query::relative_path(candidate, path, ignore_case).is_some()
 }
 
 #[cfg(test)]
@@ -492,6 +490,23 @@ mod tests {
         assert!(fuzzy_contains("src/vs/main.ts", "svmain"));
         assert!(!fuzzy_contains("src/main.ts", "mainx"));
         assert_eq!(prepare_query_lowercase("Ma*in \"x\"#"), "mainx");
+    }
+
+    #[test]
+    fn nested_search_roots_normalize_dot_and_repeated_separators() {
+        for outer in ["/repo/./src", "/repo//src"] {
+            let outer_path = PathBuf::from(outer);
+            let inner_path = PathBuf::from("/repo/src/lib");
+            let query = Query {
+                folder_queries: vec![
+                    FolderQuery { folder: outer_path.clone(), ..FolderQuery::default() },
+                    FolderQuery { folder: inner_path, ..FolderQuery::default() },
+                ],
+                ..Query::default()
+            };
+            let walker = FileWalker::new(&query);
+            assert_eq!(walker.nested_root_folders[&outer_path], ["lib"], "outer={outer}");
+        }
     }
 
     #[cfg(unix)]
@@ -554,5 +569,19 @@ mod tests {
         assert_eq!(tree["."], ["a", "d.ts"]);
         assert_eq!(tree["a"], ["a/b"]);
         assert_eq!(tree["a/b"], ["a/b/c.ts"]);
+    }
+
+    #[test]
+    fn nested_folder_queries_normalize_relative_excludes_when_ignoring_case() {
+        let query = Query {
+            folder_queries: vec![
+                FolderQuery { folder: PathBuf::from("/Workspace/Root"), ..FolderQuery::default() },
+                FolderQuery { folder: PathBuf::from("/workspace/root/Sub"), ..FolderQuery::default() },
+            ],
+            ignore_glob_case: true,
+            ..Query::default()
+        };
+        let walker = FileWalker::new(&query);
+        assert_eq!(walker.nested_root_folders[Path::new("/Workspace/Root")], ["Sub"]);
     }
 }

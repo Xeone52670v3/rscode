@@ -8,8 +8,8 @@ use super::replace_pattern::{ReplacePattern, parse_replace_string};
 use super::search::{FindMatch, SearchParams, find_matches_in_ranges, find_next_match, find_previous_match};
 use super::state::{FindState, FindStateChanged, MATCHES_LIMIT};
 use crate::editor::cursor::{last_position, line_len};
-use crate::editor::edit::{document_offset, document_position, track_decoration};
-use crate::editor::{ContentChanged, EditReason, OpenEditor, Position, Selection, VerticalReveal, Viewport, end_of, text_between};
+use crate::editor::edit::{TextCursor, document_offset, document_position, track_decoration};
+use crate::editor::{ContentChanged, EditReason, OpenEditor, Position, Selection, VerticalReveal, Viewport, end_of};
 
 /// `FindModelBoundToEditorModel` and the decorations it keeps.
 #[derive(Debug, Default)]
@@ -22,6 +22,9 @@ pub struct FindModel {
     pub range_highlight: Option<Range<Position>>,
     /// The find scope decorations as model offsets, so they follow edits.
     scopes: Vec<[usize; 2]>,
+    /// Like textModel.ts `_onBeforeEOLChange` and `_onAfterEOLChange`, read the ranges with the old EOL
+    /// width before `set` stores their offsets with the new one.
+    scope_eol_len: usize,
     /// Where the next search starts: the cursor when it last moved by the user or an edit.
     start_position: Position,
     /// `editor.find.cursorMoveOnType`.
@@ -67,7 +70,7 @@ impl FindModel {
     }
 
     pub fn find_scopes(&self, editor: &OpenEditor) -> Option<Vec<Range<Position>>> {
-        let (lines, eol_len) = (&editor.document().lines, editor.document().eol.len());
+        let (lines, eol_len) = (&editor.document().lines, self.scope_eol_len);
         let scopes: Vec<_> = self.scopes.iter().map(|&[start, end]| document_position(lines, eol_len, start)..document_position(lines, eol_len, end)).collect();
         (!scopes.is_empty()).then_some(scopes)
     }
@@ -126,6 +129,7 @@ impl FindModel {
         self.highlighted = None;
         self.range_highlight = None;
         let (lines, eol_len) = (&editor.document().lines, editor.document().eol.len());
+        self.scope_eol_len = eol_len;
         self.scopes = scopes.into_iter().flatten().map(|scope| [document_offset(lines, eol_len, scope.start), document_offset(lines, eol_len, scope.end)]).collect();
     }
 
@@ -425,13 +429,13 @@ fn large_replace_all(editor: &mut OpenEditor, pattern: &ReplacePattern, matches:
     let lines = &document.lines;
     let end = last_position(lines);
     let mut text = String::new();
-    let mut copied_to = Position::default();
+    let mut read = TextCursor::new(lines, 0);
     for found in matches {
-        text.push_str(&text_between(lines, copied_to, found.range.start));
+        read.read_to(found.range.start, &mut text);
         text.push_str(&pattern.build(found.matches.as_deref(), preserve_case));
-        copied_to = found.range.end;
+        read.read_to(found.range.end, &mut String::new());
     }
-    text.push_str(&text_between(lines, copied_to, end));
+    read.read_to(end, &mut text);
     let selection = editor.selection();
     drop(document);
     editor.execute_edits(vec![(Position::default(), end, text, false)], Some(vec![selection]), REPLACE_ALL)

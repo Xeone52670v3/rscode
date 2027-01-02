@@ -99,7 +99,10 @@ pub(crate) fn key_to_menu_equivalent(key: &str) -> Cow<'_, str> {
 }
 
 fn read_modifiers(native_event: &NSEvent) -> Modifiers {
-    let modifiers = native_event.modifierFlags();
+    modifiers_from_flags(native_event.modifierFlags())
+}
+
+pub(super) fn modifiers_from_flags(modifiers: NSEventModifierFlags) -> Modifiers {
     let control = modifiers.contains(NSEventModifierFlags::Control);
     let alt = modifiers.contains(NSEventModifierFlags::Option);
     let shift = modifiers.contains(NSEventModifierFlags::Shift);
@@ -112,6 +115,16 @@ fn read_modifiers(native_event: &NSEvent) -> Modifiers {
         shift,
         platform: command,
         function,
+    }
+}
+
+pub(super) fn flags_changed(flags: NSEventModifierFlags) -> ModifiersChangedEvent {
+    ModifiersChangedEvent {
+        modifiers: modifiers_from_flags(flags),
+        capslock: Capslock {
+            on: flags.contains(NSEventModifierFlags::CapsLock),
+        },
+        is_snapshot: false,
     }
 }
 
@@ -133,16 +146,9 @@ pub(crate) unsafe fn platform_input_from_native(
         }
 
         match event_type {
-            NSEventType::FlagsChanged => {
-                Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: read_modifiers(native_event),
-                    capslock: Capslock {
-                        on: native_event
-                            .modifierFlags()
-                            .contains(NSEventModifierFlags::CapsLock),
-                    },
-                }))
-            }
+            NSEventType::FlagsChanged => Some(PlatformInput::ModifiersChanged(flags_changed(
+                native_event.modifierFlags(),
+            ))),
             NSEventType::KeyDown => Some(PlatformInput::KeyDown(KeyDownEvent {
                 keystroke: parse_keystroke(native_event),
                 is_held: native_event.isARepeat(),

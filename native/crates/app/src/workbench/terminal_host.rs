@@ -24,14 +24,12 @@ use crate::terminal::{Processed, ShellLaunchConfig, TerminalInstance, injection}
 /// What the host last heard of a terminal, so a change is sent once.
 #[derive(Default, PartialEq)]
 pub(super) struct Reported {
-    title: String,
+    pub(super) title: String,
     dimensions: (usize, usize),
     shell_type: Option<&'static str>,
     selection: Option<String>,
     /// The command whose start was sent, so a double event is sent once (`currentCommand`).
     executing: Option<Command>,
-    /// The executing command's output, for `ITerminalCommandDto.output`.
-    output: String,
 }
 
 /// Stores the newest collections handed over, if any. The storage is locked before the value is taken, so the writes
@@ -240,7 +238,7 @@ impl Workbench {
         };
         let cwd = match &config["cwd"] {
             Value::String(cwd) => Some(PathBuf::from(cwd)),
-            Value::Object(uri) => uri.get("path").and_then(Value::as_str).map(PathBuf::from),
+            uri if uri["path"].is_string() => Some(PathBuf::from(crate::uri::json_fs_path(uri))),
             _ => None,
         };
         let cwd = cwd.unwrap_or_else(|| self.terminal_cwd_without_setting());
@@ -256,6 +254,7 @@ impl Workbench {
             name: config["name"].as_str().map(str::to_owned),
             executable: if extension_pty { PathBuf::new() } else { executable },
             args: if extension_pty { Vec::new() } else { args },
+            injected_args: None,
             cwd,
             env,
             icon: config["icon"]["id"].as_str().map(str::to_owned),
@@ -344,18 +343,19 @@ impl Workbench {
         let scripts = self.app_root.join(injection::SCRIPTS_DIR);
         let home = std::env::var("HOME").unwrap_or_default();
         let user_zdotdir = launch.env.get("ZDOTDIR").cloned().unwrap_or(home);
-        let user = std::env::var("USER").unwrap_or_default();
-        // terminalProcess.ts: `${tmpdir}/${username}-${applicationName}-zsh`.
-        let zdotdir = std::env::temp_dir().join(format!("{user}-rscode-zsh"));
+        // terminalEnvironment.ts uses the temp folder all users share. Absolute, as zsh starts in the terminal's folder.
+        let zdotdir = self.user_data().join("CachedData/shell-integration-zsh");
+        let zdotdir = std::path::absolute(&zdotdir).unwrap_or(zdotdir);
         let path_prefix = launch.env.get("VSCODE_PATH_PREFIX").cloned().unwrap_or_default();
         let Some(injection) = injection::injection(&launch.executable, &launch.args, &launch.nonce, &scripts, &path_prefix, &zdotdir, &user_zdotdir) else { return };
         for (source, dest) in &injection.files_to_copy {
-            let copied = dest.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(source, dest));
+            let copied = std::fs::read(source).and_then(|script| config::service::write_user_data_file(dest, &script));
             if let Err(error) = copied {
                 eprintln!("[terminal] shell integration: copying {} failed: {error}", source.display());
+                return;
             }
         }
-        launch.args = injection.args;
+        launch.injected_args = Some(injection.args);
         launch.env.extend(injection.env);
     }
 
@@ -383,7 +383,7 @@ impl Workbench {
             "cwd": launch.cwd,
             "hideFromUser": launch.hide_from_user,
         });
-        let (title, pid) = (instance.title(), instance.pid);
+        let (title, pid) = (self.terminal_title(instance), instance.pid);
         self.host.send("ExtHostTerminalService", "$acceptTerminalOpened", vec![json!(id), json!(launch.ext_host_terminal_id), json!(title), dto]);
         if let Some(pid) = pid {
             self.host.send("ExtHostTerminalService", "$acceptTerminalProcessId", vec![json!(id), json!(pid)]);
@@ -438,6 +438,9 @@ impl Workbench {
         let supports_execute_command = !instance.launch.is_feature_terminal;
         let shell_type = instance.shell_type;
         let cwd = instance.shell_integration.cwd().map(str::to_owned);
+        // `process` has already added the chunk's finished commands, in the order of their events.
+        let finishes = processed.shell_events.iter().filter(|event| matches!(event, ShellEvent::CommandFinished(_))).count();
+        let mut finished = instance.commands.len() - finishes;
         for event in processed.shell_events {
             match event {
                 ShellEvent::CommandDetectionAdded => {
@@ -458,24 +461,20 @@ impl Workbench {
                         continue;
                     }
                     reported.executing = Some(command.clone());
-                    reported.output.clear();
                     let args = vec![json!(id), json!(supports_execute_command), json!(command.command_line), json!(command.confidence), json!(command.is_trusted), json!(command.cwd)];
                     self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionStart", args);
                 }
-                ShellEvent::ExecutionData(data) => {
-                    self.terminal_view.host.reported.entry(id).or_default().output.push_str(&data);
-                    self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionData", vec![json!(id), json!(data)]);
-                }
+                ShellEvent::ExecutionData(data) => self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionData", vec![json!(id), json!(data)]),
                 ShellEvent::CommandFinished(command) => {
-                    let reported = self.terminal_view.host.reported.entry(id).or_default();
-                    reported.executing = None;
-                    let output = std::mem::take(&mut reported.output);
+                    self.terminal_view.host.reported.entry(id).or_default().executing = None;
                     let args = vec![json!(id), json!(command.command_line), json!(command.confidence), json!(command.is_trusted), json!(command.exit_code)];
                     self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionEnd", args);
                     if self.terminal_view.host.command_events {
+                        let output = self.terminal_view.instance(id).map(|instance| &instance.commands[finished].output);
                         let dto = json!({ "commandLine": command.command_line, "cwd": command.cwd, "exitCode": command.exit_code, "output": output });
                         self.host.send("ExtHostTerminalService", "$acceptDidExecuteCommand", vec![json!(id), dto]);
                     }
+                    finished += 1;
                 }
             }
         }
@@ -489,11 +488,12 @@ impl Workbench {
             self.terminal_view.host.active = active;
             self.host.send("ExtHostTerminalService", "$acceptActiveTerminalChanged", vec![json!(active)]);
         }
+        // The resolved `tabs.title`, so a `cd` renames the terminal for extensions as it does in the tabs list.
+        let titles: Vec<String> = self.terminal_view.instances.iter().map(|instance| self.terminal_title(instance)).collect();
         let mut messages = Vec::new();
-        for instance in &self.terminal_view.instances {
+        for (instance, title) in self.terminal_view.instances.iter().zip(titles) {
             let id = instance.id;
             let reported = self.terminal_view.host.reported.entry(id).or_default();
-            let title = instance.title();
             if reported.title != title {
                 messages.push(("$acceptTerminalTitleChange", vec![json!(id), json!(title)]));
                 reported.title = title;
@@ -540,7 +540,9 @@ impl Workbench {
         let started = Instant::now();
         cx.spawn_in(window, async move |workbench, cx| {
             loop {
-                let ready = workbench.read_with(cx, |workbench, _| workbench.terminal_view.instance(id).map(|instance| instance.prompt_input.state() == PromptInputState::Input));
+                let ready = workbench.read_with(cx, |workbench, _| workbench.terminal_view.instance(id).map(|instance| {
+                    matches!(instance.prompt_input.state(), PromptInputState::Input | PromptInputState::InputWithoutMarker)
+                }));
                 match ready {
                     Ok(Some(false)) if started.elapsed() < timeout => cx.background_executor().timer(Duration::from_millis(20)).await,
                     Ok(Some(_)) => break,
@@ -550,7 +552,7 @@ impl Workbench {
             // A ^C clears typed text first, then 100 ms keep its echo apart from the command.
             let interrupted = workbench.update(cx, |workbench, _| {
                 let Some(instance) = workbench.terminal_view.instance_mut(id) else { return false };
-                let interrupt = should_execute && (!instance.shell_integration.has_command_detection || !instance.prompt_input.value().is_empty());
+                let interrupt = should_execute && (!instance.shell_integration.has_command_detection || instance.prompt_input.has_pending_input());
                 if interrupt {
                     instance.send_text("\x03", false);
                 }

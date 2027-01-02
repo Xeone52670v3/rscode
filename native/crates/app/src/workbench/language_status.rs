@@ -294,9 +294,9 @@ impl Workbench {
             return self.status_item_hover(item, None);
         }
         let hover = self.color("statusBarItem.hoverBackground");
-        let item = if id == ID { item.rounded_l(px(4.)) } else { item.rounded_r(px(4.)) };
+        let item = if !self.modern_ui() { item } else if id == ID { item.rounded_l(px(4.)) } else { item.rounded_r(px(4.)) };
         let item = match self.language_status.compact_hover {
-            Some(hovered) if hovered == id => item.bg(over(self.color("statusBarItem.compactHoverBackground"), hover)).text_color(self.color("statusBarItem.hoverForeground")),
+            Some(hovered) if hovered == id => item.bg(if self.modern_ui() { over(self.color("statusBarItem.compactHoverBackground"), hover) } else { self.color("statusBarItem.compactHoverBackground") }).text_color(self.color("statusBarItem.hoverForeground")),
             Some(_) => item.bg(hover),
             None => item,
         };

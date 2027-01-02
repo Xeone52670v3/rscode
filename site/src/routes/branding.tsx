@@ -67,7 +67,7 @@ function Branding() {
                           href={downloadUrl(source)}
                           download
                           aria-label={`Download ${name}, ${size} ${format}`}
-                          className="group/download inline-flex min-h-8 items-center gap-1.5 text-[13px] text-panel-muted hover:text-fg hover:underline"
+                          className="group/download inline-flex min-h-8 items-center gap-1.5 text-[13px] text-muted hover:text-fg hover:underline"
                         >
                           <Icon name="download" className="size-4" /> {size} · {format}
                         </a>

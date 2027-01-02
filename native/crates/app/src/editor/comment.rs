@@ -1,9 +1,17 @@
 //! The comment actions of editor/contrib/comment/browser: comment.ts, lineCommentCommand.ts and
 //! blockCommentCommand.ts. Columns count chars where upstream counts UTF-16 code units.
 
+use std::collections::HashSet;
+use std::ops::RangeInclusive;
+
+use textmate::StandardTokenType;
+
 use super::edit::{Command, command};
 use super::{ContentChanged, OpenEditor, Position, Replace, Selection};
 use crate::languages::{Comments, Languages};
+
+/// Port feature (Artur), no upstream counterpart: `OpenEditor::block_comment_lines`.
+pub const BLOCK_COMMENT_LINES: &str = "editor.action.blockCommentLines";
 
 /// lineCommentCommand.ts `Type`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,9 +49,46 @@ impl OpenEditor {
         change
     }
 
+    /// Removes the block comment a cursor is in, else puts one around the whole lines of its selection, the tokens
+    /// on lines of their own. Of the cursors that share a line only the first one stays, and one with nothing to do
+    /// goes when another one edits.
+    pub fn block_comment_lines(&mut self, languages: &Languages) -> Option<ContentChanged> {
+        let mut taken = HashSet::new();
+        let mut selections = self.selections.clone();
+        selections.retain(|&selection| {
+            let free = selected_lines(selection).all(|line| !taken.contains(&line));
+            if free {
+                taken.extend(selected_lines(selection));
+            }
+            free
+        });
+        let (selections, commands): (Vec<Selection>, Vec<Command>) = {
+            let document = self.document();
+            let (lines, tokens) = (&document.lines, &document.tokens);
+            let block_tokens = |language: Option<std::rc::Rc<str>>| BlockTokens::of(languages, language.as_deref().unwrap_or(&document.language_id));
+            // Only tokens the lines already have: a scan that asked for new ones would tokenize the whole file.
+            let stored = |line: usize| block_tokens(tokens.stored_language(lines, line, 0));
+            let in_string = |line: usize, offset: usize| matches!(tokens.stored_token_type_at(lines, line, offset), StandardTokenType::String | StandardTokenType::RegEx);
+            let comments = block_comments(lines, *taken.iter().max().expect("a cursor"), &stored, &in_string);
+            let command = |selection: Selection| {
+                let around = block_tokens(tokens.language_at_if_cheap(lines, selection.start().line, 0));
+                Some((selection, block_comment_lines_command(lines, selection, &comments, around)?))
+            };
+            selections.into_iter().filter_map(command).unzip()
+        };
+        if commands.is_empty() {
+            return None;
+        }
+        self.set_selections(selections);
+        self.push_undo_stop();
+        let change = self.execute_commands(commands, command(BLOCK_COMMENT_LINES));
+        self.push_undo_stop();
+        change
+    }
+
     /// The comment tokens of the language at a position (`tokenizeIfCheap` and `getLanguageIdAtPosition`), an
     /// embedded one included.
-    fn comments_at<'a>(&self, languages: &'a Languages, line: usize, column: usize) -> Comments<'a> {
+    pub(crate) fn comments_at<'a>(&self, languages: &'a Languages, line: usize, column: usize) -> Comments<'a> {
         let text = &self.document().lines[line];
         let offset = text.char_indices().nth(column).map_or(text.len(), |(offset, _)| offset);
         match self.document().tokens.language_at_if_cheap(&self.document().lines, line, offset) {
@@ -362,6 +407,153 @@ fn block_comment_command(lines: &[String], selection: Selection, insert_space: b
         Selection::caret(Position::new(end.line, column))
     });
     Command { edits, tracked: None, cursor_state }
+}
+
+/// The lines a selection touches, without the one it only ends at the start of.
+fn selected_lines(selection: Selection) -> RangeInclusive<usize> {
+    let (start, end) = (selection.start(), selection.end());
+    let last = if end.line > start.line && end.column == 0 { end.line - 1 } else { end.line };
+    start.line..=last
+}
+
+/// Languages whose block comments nest, which a language configuration does not say.
+const NESTING_LANGUAGES: [&str; 9] = ["dart", "fsharp", "haskell", "julia", "kotlin", "ocaml", "rust", "scala", "swift"];
+
+#[derive(Clone, Copy)]
+struct BlockTokens<'a> {
+    start: &'a str,
+    end: &'a str,
+    nests: bool,
+}
+
+impl<'a> BlockTokens<'a> {
+    /// None when both tokens are the same, as Python's `"""`: a line does not tell whether it starts or ends a comment.
+    /// None too for an empty token, which an extension can configure: the scan would never get past it.
+    fn of(languages: &'a Languages, language: &str) -> Option<Self> {
+        let (start, end) = languages.block_comment(language).filter(|(start, end)| start != end && !start.is_empty() && !end.is_empty())?;
+        Some(BlockTokens { start, end, nests: NESTING_LANGUAGES.contains(&language) })
+    }
+}
+
+/// A block comment whose start token is the first text of its line, from that token to after the end token.
+struct BlockComment {
+    start: Position,
+    end: Position,
+    start_length: usize,
+    end_length: usize,
+}
+
+/// The block comments that start on a line up to `last_line`. A token after other text does not count: it can be
+/// in a string on a line without tokens yet, as in `"src/**/*.ts"`.
+fn block_comments<'a>(lines: &[String], last_line: usize, tokens_at: &dyn Fn(usize) -> Option<BlockTokens<'a>>, in_string: &dyn Fn(usize, usize) -> bool) -> Vec<BlockComment> {
+    let mut comments = Vec::new();
+    // End tokens the rest of the file has none of, so many unclosed comments do not each read it to its end.
+    let mut unclosed = Vec::new();
+    let mut line = 0;
+    while line <= last_line {
+        let text = &lines[line];
+        let indent = indentation(text).len();
+        let opened = tokens_at(line).filter(|tokens| text[indent..].starts_with(tokens.start) && !unclosed.contains(&tokens.end) && !in_string(line, indent));
+        let Some(tokens) = opened else {
+            line += 1;
+            continue;
+        };
+        let Ok((end_line, end)) = block_comment_end(lines, line, indent + tokens.start.len(), tokens) else {
+            unclosed.push(tokens.end);
+            line += 1;
+            continue;
+        };
+        comments.push(BlockComment {
+            start: Position::new(line, text[..indent].chars().count()),
+            end: Position::new(end_line, lines[end_line][..end].chars().count()),
+            start_length: tokens.start.chars().count(),
+            end_length: tokens.end.chars().count(),
+        });
+        line = end_line + 1;
+    }
+    comments
+}
+
+/// The line and byte after the end token of the comment whose text starts at (`line`, `from`), else how many comments
+/// are open at the end of `lines`.
+fn block_comment_end(lines: &[String], line: usize, mut from: usize, tokens: BlockTokens) -> Result<(usize, usize), usize> {
+    let mut depth = 1;
+    for (index, text) in lines.iter().enumerate().skip(line) {
+        // One pass in order: in `/*/` the start token takes the `*`.
+        while let Some(next) = text[from..].chars().next() {
+            let rest = &text[from..];
+            if rest.starts_with(tokens.end) {
+                depth -= 1;
+                from += tokens.end.len();
+                if depth == 0 {
+                    return Ok((index, from));
+                }
+            } else if tokens.nests && rest.starts_with(tokens.start) {
+                depth += 1;
+                from += tokens.start.len();
+            } else {
+                from += next.len_utf8();
+            }
+        }
+        from = 0;
+    }
+    Err(depth)
+}
+
+fn indentation(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// None when there is nothing to do: blank lines, no tokens, or tokens in the lines that would end the new comment
+/// early or, where comments nest, leave it open.
+fn block_comment_lines_command(lines: &[String], selection: Selection, comments: &[BlockComment], tokens: Option<BlockTokens>) -> Option<Command> {
+    let selected = selected_lines(selection);
+    let (first, last) = (*selected.start(), *selected.end());
+    let selected = &lines[selected];
+    let unbalanced = tokens.is_some_and(|tokens| block_comment_end(selected, 0, 0, tokens) != Err(1));
+    let touched = &comments[comments.partition_point(|comment| comment.end.line < first)..comments.partition_point(|comment| comment.start.line <= last)];
+    if let Some(comment) = touched.iter().find(|comment| unbalanced || comment.start.line <= first || comment.end.line >= last) {
+        let cursor_state = Box::new(|tracked: Option<Selection>, _: &[(Position, Position)]| tracked.expect("tracked"));
+        return Some(Command { edits: remove_block_comment_lines_edits(lines, comment), tracked: Some(selection), cursor_state });
+    }
+    let tokens = tokens.filter(|_| !unbalanced)?;
+    let indent = indentation(selected.iter().find(|line| !line.trim().is_empty())?);
+    let (before, after) = (Position::new(first, 0), Position::new(last, line_len(lines, last)));
+    let edits = vec![Replace::new(before, before, format!("{indent}{}\n", tokens.start)), Replace::new(after, after, format!("\n{indent}{}", tokens.end))];
+    let cursor_state = Box::new(move |_, inverse: &[(Position, Position)]| {
+        let moved = |position: Position| Position::new(position.line - first + inverse[0].1.line, position.column);
+        Selection { anchor: moved(selection.anchor), head: moved(selection.head) }
+    });
+    Some(Command { edits, tracked: None, cursor_state })
+}
+
+/// Deletes both tokens: with its line when a token is alone on it, else with the space between it and the text.
+fn remove_block_comment_lines_edits(lines: &[String], comment: &BlockComment) -> Vec<Replace> {
+    let (start, end) = (comment.start, comment.end);
+    let start_text: Vec<char> = lines[start.line].chars().collect();
+    let end_text: Vec<char> = lines[end.line].chars().collect();
+    let blank = |text: &[char]| text.iter().all(|c| c.is_whitespace());
+    let mut content_start = Position::new(start.line, start.column + comment.start_length);
+    let mut content_end = Position::new(end.line, end.column - comment.end_length);
+    let start_alone = start.line < end.line && blank(&start_text[content_start.column..]);
+    let end_alone = start.line < end.line && blank(&end_text[..content_end.column]) && blank(&end_text[end.column..]);
+
+    if content_start < content_end && start_text.get(content_start.column) == Some(&' ') {
+        content_start.column += 1;
+    }
+    if content_start < content_end && content_end.column > 0 && end_text[content_end.column - 1] == ' ' {
+        content_end.column -= 1;
+    }
+    let remove_start = match start_alone {
+        true => Replace::new(Position::new(start.line, 0), Position::new(start.line + 1, 0), ""),
+        false => Replace::new(start, content_start, ""),
+    };
+    // With nothing between the two token lines, removing both line breaks would overlap: an empty line stays.
+    let remove_end = match end_alone && !(start_alone && end.line == start.line + 1) {
+        true => Replace::new(Position::new(end.line - 1, line_len(lines, end.line - 1)), Position::new(end.line, end_text.len()), ""),
+        false => Replace::new(content_end, end, ""),
+    };
+    vec![remove_start, remove_end]
 }
 
 /// `_createRemoveBlockCommentOperations`: deletes the tokens before and after the range, or both at once

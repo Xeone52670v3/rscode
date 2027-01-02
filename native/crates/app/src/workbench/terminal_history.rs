@@ -51,6 +51,8 @@ pub(super) struct TerminalHistories {
     saved_scroll: Option<(u32, usize)>,
     /// The shell history file the picker's `{shell} history` header opens.
     shell_file: Option<PathBuf>,
+    /// The open picker's id and the pinned copies hidden while its filter has text.
+    pinned: Option<(i64, Vec<Entry>)>,
 }
 
 impl Workbench {
@@ -64,8 +66,7 @@ impl Workbench {
             Outcome::done()
         });
         self.commands.register("workbench.action.terminal.clearPreviousSessionHistory", |workbench, _, _, _| {
-            workbench.history(RecentKind::Command).clear();
-            workbench.save_history(RecentKind::Command);
+            workbench.update_history(RecentKind::Command, |history| history.clear());
             Outcome::done()
         });
     }
@@ -90,11 +91,12 @@ impl Workbench {
         history
     }
 
-    fn save_history(&mut self, kind: RecentKind) {
-        let (json, timestamp) = {
-            let history = self.history(kind);
-            (history.to_json(), history.timestamp())
-        };
+    /// history.ts `_saveState` saves the edited cache. Reloading after editing would
+    /// mistake the new timestamp for another window's change and discard the edit.
+    fn update_history(&mut self, kind: RecentKind, edit: impl FnOnce(&mut TerminalPersistedHistory<Value>)) {
+        let history = self.history(kind);
+        edit(history);
+        let (json, timestamp) = (history.to_json(), history.timestamp());
         let (entries_key, timestamp_key) = keys(kind);
         let mut storage = self.profile_storage.lock().unwrap();
         storage.set(entries_key, json);
@@ -108,12 +110,10 @@ impl Workbench {
         for event in events {
             match event {
                 ShellEvent::CommandFinished(command) if !command.command_line.trim().is_empty() => {
-                    self.history(RecentKind::Command).add(&command.command_line, json!({ "shellType": shell_type }));
-                    self.save_history(RecentKind::Command);
+                    self.update_history(RecentKind::Command, |history| history.add(&command.command_line, json!({ "shellType": shell_type })));
                 }
                 ShellEvent::Cwd(cwd) => {
-                    self.history(RecentKind::Cwd).add(cwd, json!({}));
-                    self.save_history(RecentKind::Cwd);
+                    self.update_history(RecentKind::Cwd, |history| history.add(cwd, json!({})));
                 }
                 _ => {}
             }
@@ -126,7 +126,10 @@ impl Workbench {
             self.open_terminal_view(window, cx);
             return;
         };
-        let (entries, picks) = self.recent_entries(kind, id, value.is_empty());
+        let (entries, mut picks) = match kind {
+            RecentKind::Command => self.recent_command_picks(id),
+            RecentKind::Cwd => self.recent_cwd_picks(id),
+        };
         if picks.is_empty() {
             return;
         }
@@ -138,25 +141,18 @@ impl Workbench {
         input.sort_by_label = false;
         input.match_on_label_contiguous = !fuzzy;
         input.buttons = vec![Button { handle: FUZZY_BUTTON, codicon: Some("search-fuzzy".into()), tooltip: Some(crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/history/browser/terminalRunRecentQuickPick#fuzzySearch"), "Fuzzy search").into_owned()), toggle: Some(fuzzy), location: Some(3), ..Button::default() }];
-        input.set_items(entries);
+        // quickPickPin.ts `showWithPinnedItems` keeps the same items and handles for
+        // the life of this picker, even if the terminal clears or runs more commands.
+        let (without, with_pinned) = quick_pick_pin::format_pinned(entries, &mut picks, &self.pinned_items(&self.pinned_key(id)));
+        let pinned = with_pinned[..with_pinned.len() - without.len()].to_vec();
+        input.set_items(if value.is_empty() { with_pinned } else { without });
         if !value.is_empty() {
             input.set_value(value);
         }
         let quick_input = self.quick_inputs.add(input, Owner::Terminal(TerminalInput::RunRecent { kind, picks, fuzzy, instance: id }));
+        self.terminal_view.history.pinned = (!pinned.is_empty()).then_some((quick_input, pinned));
         self.show_quick_input(quick_input, window, cx);
         self.flush_quick_input_events(window, cx);
-    }
-
-    /// The picks with quickPickPin.ts `showWithPinnedItems`: a Pin button first on every item, and while the filter
-    /// is empty the stored pinned items on top with a Pinned button. Pinned copies always get picks, so the
-    /// handles hold whether they show or not.
-    fn recent_entries(&mut self, kind: RecentKind, id: u32, show_pinned: bool) -> (Vec<Entry>, Vec<RecentPick>) {
-        let (entries, mut picks) = match kind {
-            RecentKind::Command => self.recent_command_picks(id),
-            RecentKind::Cwd => self.recent_cwd_picks(id),
-        };
-        let (without, with_pinned) = quick_pick_pin::format_pinned(entries, &mut picks, &self.pinned_items(&self.pinned_key(id)));
-        (if show_pinned { with_pinned } else { without }, picks)
     }
 
     fn pinned_key(&self, id: u32) -> String {
@@ -171,6 +167,11 @@ impl Workbench {
         let mut picks: Vec<RecentPick> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         for (index, command) in instance.commands.iter().enumerate().rev() {
+            // terminalRunRecentQuickPick.ts reads the command detection capability.
+            // Erased records still have stable indices but only persisted history can offer them.
+            if instance.command_start_row(command).is_none() {
+                continue;
+            }
             let label = command.command.trim().to_owned();
             if label.is_empty() || seen.contains(&label) {
                 continue;
@@ -190,16 +191,13 @@ impl Workbench {
             entries.insert(0, Entry::Header(header(&crate::nls::localize_key(Some("vs/workbench/contrib/terminal/common/terminalStrings#currentSessionCategory"), "current session"), None, Vec::new())));
         }
         let shell_type = instance.shell_type;
-        let previous: Vec<String> = self.terminal_view.history.commands.as_ref().map_or_else(Vec::new, |history| {
-            history.entries().iter().filter(|(_, info)| info["shellType"].as_str() == shell_type).map(|(label, _)| label.clone()).collect()
-        });
         let mut previous_entries = Vec::new();
-        for label in previous.into_iter().rev() {
-            if seen.contains(&label) {
+        for (label, info) in self.history(RecentKind::Command).entries().iter().rev() {
+            if info["shellType"].as_str() != shell_type || seen.contains(label) {
                 continue;
             }
             previous_entries.push((label.clone(), vec![button(REMOVE_BUTTON, "close", &crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/history/browser/terminalRunRecentQuickPick#removeCommand"), "Remove from Command History"))], true));
-            seen.push(label);
+            seen.push(label.clone());
         }
         push_section(&mut entries, &mut picks, Entry::Header(header(&crate::nls::localize_key(Some("vs/workbench/contrib/terminal/common/terminalStrings#previousSessionCategory"), "previous session"), None, Vec::new())), previous_entries);
         let file_history = shell_type.and_then(|shell_type| history::fetch_shell_file_history(shell_type, &PathBuf::from(&home), &|name| std::env::var(name).ok()).ok().flatten());
@@ -295,8 +293,7 @@ impl Workbench {
                         self.run_recent(kind, fuzzy, value, window, cx);
                     }
                     Some(REMOVE_BUTTON) if picks[handle as usize].previous_session => {
-                        self.history(kind).remove(&picks[handle as usize].raw_label);
-                        self.save_history(kind);
+                        self.update_history(kind, |history| history.remove(&picks[handle as usize].raw_label));
                         self.hide_quick_input_by_id(quick_input, window, cx);
                         self.run_recent(kind, fuzzy, value, window, cx);
                     }
@@ -307,13 +304,23 @@ impl Workbench {
             Event::ChangeActive(active) => self.preview_recent_command(instance, active.first().and_then(|handle| picks[*handle as usize].command), cx),
             // `showWithPinnedItems`: the pinned items show only while the filter is empty.
             Event::ChangeValue(value) => {
-                let (entries, _) = self.recent_entries(kind, instance, value.is_empty());
-                if let Some(input) = self.quick_inputs.get_mut(quick_input) {
-                    input.set_items(entries);
+                let Some((id, pinned)) = &self.terminal_view.history.pinned else { return };
+                if *id != quick_input {
+                    return;
                 }
+                let Some(input) = self.quick_inputs.get_mut(quick_input) else { return };
+                let items = input.items();
+                if items.starts_with(pinned) == value.is_empty() {
+                    return;
+                }
+                let entries = if value.is_empty() { pinned.iter().chain(items).cloned().collect() } else { items[pinned.len()..].to_vec() };
+                input.set_items(entries);
                 cx.notify();
             }
             Event::Hide => {
+                if self.terminal_view.history.pinned.as_ref().is_some_and(|(id, _)| *id == quick_input) {
+                    self.terminal_view.history.pinned = None;
+                }
                 self.restore_recent_scroll(cx);
                 self.quick_inputs.remove(quick_input);
             }
@@ -324,7 +331,8 @@ impl Workbench {
     /// The output button: the command's output in an editor (`TerminalOutputProvider`).
     fn open_command_output(&mut self, instance: u32, command: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(command) = command.and_then(|index| self.terminal_view.instance(instance)?.commands.get(index).cloned()) else { return };
-        let path = PathBuf::from(format!("{}... {}", command.command, crate::workbench::terminal_history::from_now(command.timestamp)));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+        let path = PathBuf::from(format!("{}... {}", command.command, crate::timeline::from_now_ago(command.timestamp as i64, now)));
         let document = TextDocument::from_text(TERMINAL_OUTPUT_SCHEME, &path, &command.output, "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
         self.leave_locked_group(TERMINAL_OUTPUT_SCHEME, &path);
         self.editors.open(document, false);
@@ -339,7 +347,7 @@ impl Workbench {
             self.restore_recent_scroll(cx);
             return;
         };
-        let Some(line) = command.prompt_line.or(command.command_line) else { return };
+        let Some(line) = terminal.command_start_row(command) else { return };
         let saved = &mut self.terminal_view.history.saved_scroll;
         let terminal = self.terminal_view.instances.iter_mut().find(|terminal| terminal.id == instance).expect("found above");
         saved.get_or_insert((instance, terminal.term.display_offset()));
@@ -407,22 +415,95 @@ pub(super) fn collapse_tilde_path(path: Option<&str>, home: &str) -> String {
     }
 }
 
-/// date.ts `fromNow(timestamp, true)` for the output editor's title.
-pub(super) fn from_now(timestamp: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64);
-    let seconds = now.saturating_sub(timestamp) / 1000;
-    match seconds {
-        0..30 => "now".into(),
-        30..60 => format!("{seconds} secs ago"),
-        60..3600 => format!("{} mins ago", seconds / 60),
-        3600..86400 => format!("{} hrs ago", seconds / 3600),
-        _ => format!("{} days ago", seconds / 86400),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// terminalInstance.ts `runCommand` interrupts pending input before executing a
+    /// selection, even if the buffer lost the start of the wrapped input.
+    #[gpui::test]
+    fn run_recent_interrupts_the_shell_after_the_input_marker_is_erased(cx: &mut gpui::TestAppContext) {
+        let (workbench, id, cx) = crate::workbench::terminal_view::tests::workbench_with_extension_terminal(cx);
+        for clear in [true, false] {
+            let written = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let sink = written.clone();
+            workbench.update_in(cx, |workbench, window, cx| {
+                let instance = workbench.terminal_view.instance_mut(id).unwrap();
+                instance.process_input = Some(Box::new(move |data: &str| sink.borrow_mut().push_str(data)));
+                let (rows, cols) = (instance.term.screen_lines(), instance.term.columns());
+                workbench.terminal_data(id, b"\x1b]633;A\x07$ \x1b]633;B\x07echo safe\r\n\x1b]633;E;echo safe\x07\x1b]633;C\x07\x1b]633;D;0\x07", window, cx);
+                workbench.terminal_data(id, &b"\r\n".repeat(rows), window, cx);
+                let mut input = b"\x1b]633;A\x07$ \x1b]633;B\x07".to_vec();
+                input.extend(std::iter::repeat_n(b'x', rows * cols));
+                if clear {
+                    workbench.terminal_data(id, &input, window, cx);
+                    assert!(!workbench.terminal_view.instance(id).unwrap().prompt_input.value().is_empty());
+                    workbench.execute_command("workbench.action.terminal.clear", Vec::new(), window, cx);
+                } else {
+                    // The erase precedes the first sync of the new input.
+                    input.extend_from_slice(b"\x1b[3J");
+                    workbench.terminal_data(id, &input, window, cx);
+                }
+                assert!(workbench.terminal_view.instance(id).unwrap().prompt_input.has_pending_input());
+                workbench.execute_command("workbench.action.terminal.runRecentCommand", Vec::new(), window, cx);
+                workbench.execute_command("workbench.action.acceptSelectedQuickOpenItem", Vec::new(), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(*written.borrow(), "\x03");
+            cx.executor().advance_clock(std::time::Duration::from_millis(200));
+            cx.run_until_parked();
+            assert_eq!(*written.borrow(), "\x03echo safe\r");
+        }
+    }
+
+    /// xtermTerminal.ts `clearBuffer` invalidates the session commands. An existing
+    /// terminalRunRecentQuickPick.ts picker keeps its output actions until it closes.
+    #[gpui::test]
+    fn clearing_the_terminal_keeps_open_picks_and_moves_commands_to_persisted_history(cx: &mut gpui::TestAppContext) {
+        fn rows(input: &QuickInput) -> Vec<(&str, i64, i64)> {
+            input.items().iter().filter_map(|entry| match entry {
+                Entry::Item(item) => Some((item.label.as_str(), item.handle, item.buttons[0].handle)),
+                _ => None,
+            }).collect()
+        }
+
+        let (workbench, id, cx) = crate::workbench::terminal_view::tests::workbench_with_extension_terminal(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.terminal_data(id, b"\x1b]633;A\x07$ \x1b]633;B\x07first\r\n\x1b]633;E;first\x07\x1b]633;C\x07old output\x1b]633;D;0\x07", window, cx);
+            let (entries, _) = workbench.recent_command_picks(id);
+            let Entry::Item(first) = &entries[1] else { panic!("expected a session command") };
+            workbench.toggle_pinned_item(&workbench.pinned_key(id), first, false);
+            workbench.execute_command("workbench.action.terminal.runRecentCommand", Vec::new(), window, cx);
+            let picker = workbench.quick_inputs.current().unwrap().id;
+            let pinned = [("first", 1, PINNED_BUTTON), ("first", 0, PIN_BUTTON)];
+            assert_eq!(rows(workbench.quick_inputs.get(picker).unwrap()), pinned);
+
+            workbench.execute_command("workbench.action.terminal.clear", Vec::new(), window, cx);
+            workbench.terminal_data(id, b"\r\n\x1b]633;A\x07$ \x1b]633;B\x07second\r\n\x1b]633;E;second\x07\x1b]633;C\x07new output\x1b]633;D;0\x07", window, cx);
+            workbench.with_current_quick_input(window, cx, |input| input.set_value("fir".into()));
+            assert_eq!(rows(workbench.quick_inputs.get(picker).unwrap()), [("first", 0, PIN_BUTTON)]);
+            workbench.with_current_quick_input(window, cx, |input| input.set_value(String::new()));
+            assert_eq!(rows(workbench.quick_inputs.get(picker).unwrap()), pinned);
+            let Some(Owner::Terminal(TerminalInput::RunRecent { picks, .. })) = workbench.quick_inputs.owner(picker) else { panic!("expected Run Recent") };
+            for pick in picks {
+                let command = &workbench.terminal_view.instance(id).unwrap().commands[pick.command.unwrap()];
+                assert_eq!(command.output, "old output");
+                assert_eq!(command.prompt_line, None);
+            }
+            workbench.dispose_quick_input(picker, window, cx);
+            assert!(workbench.terminal_view.history.pinned.is_none());
+
+            workbench.terminal_view.history.commands = None;
+            let (_, fresh) = workbench.recent_command_picks(id);
+            let sources: Vec<_> = fresh.iter().map(|pick| (pick.raw_label.as_str(), pick.command, pick.previous_session)).collect();
+            assert_eq!(sources, [("second", Some(1), false), ("first", None, true)]);
+
+            workbench.execute_command("workbench.action.terminal.clearPreviousSessionHistory", Vec::new(), window, cx);
+            workbench.terminal_data(id, b"\x1b[2J", window, cx);
+            assert!(workbench.recent_command_picks(id).1.is_empty(), "erased records alone cannot populate a new picker");
+        });
+        cx.run_until_parked();
+    }
 
     #[test]
     fn labels_show_line_breaks_and_long_space_runs() {

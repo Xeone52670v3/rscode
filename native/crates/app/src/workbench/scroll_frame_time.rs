@@ -420,6 +420,54 @@ fn editor_beside_expanded_explorer_scroll_frame_time() {
     fixture.measure("Editor, the Explorer's file focused", point(px(900.), px(500.)), 5000., |workbench| workbench.editors.active().unwrap().scroll.top);
 }
 
+/// A wrapped non-ASCII Markdown file open beside Source Control with 4500 changes in the file's repository, and views
+/// moved to generated containers: every `key_context` of a frame asks whether the open file is among the changes.
+fn wrapped_editor_beside_changes_fixture(name: &str) -> Fixture {
+    let mut fixture = fixture(name, r#"{ "editor.wordWrap": "on", "scm.repositories.explorer": true, "scm.defaultViewMode": "tree" }"#);
+    let folder = fixture.dir.join("folder");
+    let file = folder.join("notes.md");
+    let paragraph = "Zażółć gęślą jaźń, a potem sprawdź `cargo test` w katalogu projektu. ".repeat(6);
+    std::fs::write(&file, format!("## Punkt wyjścia\n\n{paragraph}\n\n").repeat(1000)).unwrap();
+    fixture
+        .window
+        .update(&mut fixture.cx, |workbench, window, cx| {
+            let generated = "workbench.views.service.auxiliarybar.moved";
+            let customizations = json!({ "viewContainerLocations": { generated: 2 }, "viewLocations": { "outline": generated, "timeline": generated } });
+            workbench.save_view_customizations(&customizations);
+            workbench.move_view_container("workbench.view.scm", super::layout::Part::AuxiliaryBar, window, cx);
+            let input = json!({ "scheme": "vscode-scm", "path": "git/scm0/input" });
+            drop(workbench.handle_scm_request("$registerSourceControl", &[json!(0), Value::Null, json!("git"), json!("Git"), crate::uri::Uri::file(&folder.to_string_lossy()).to_json(), Value::Null, input], window, cx));
+            let resources: Vec<Value> = (1..=4500).map(|index| json!([index, crate::uri::Uri::file(&folder.join(format!("docs/area{:02}/part{:04}/file{index}.md", index % 30, index % 1500)).to_string_lossy()).to_json(), [null, null], "Untracked", false, false, "", null, null, null])).collect();
+            drop(workbench.handle_scm_request("$registerGroups", &[json!(0), json!([[2, "workingTree", "Changes", {}, false]]), json!([[2, [[0, 0, resources]]]])], window, cx));
+            for worktree in 1..=54 {
+                let root = crate::uri::Uri::file(&folder.join(format!("worktrees/branch{worktree}")).to_string_lossy()).to_json();
+                let input = json!({ "scheme": "vscode-scm", "path": format!("git/scm{worktree}/input") });
+                drop(workbench.handle_scm_request("$registerSourceControl", &[json!(worktree), json!(0), json!("git"), json!("Git"), root, Value::Null, input], window, cx));
+            }
+            workbench.set_visible_scm_repositories(vec![0]);
+            workbench.open_file(file, true, window, cx);
+        })
+        .unwrap();
+    fixture.cx.run_until_parked();
+    fixture.frame(None);
+    fixture
+}
+
+#[test]
+#[ignore]
+fn wrapped_editor_beside_changes_scroll_frame_time() {
+    let fixture = wrapped_editor_beside_changes_fixture("wrapped-editor-changes");
+    fixture.measure("Wrapped editor beside 4500 changes", point(px(600.), px(500.)), 5000., |workbench| workbench.editors.active().unwrap().scroll.top);
+}
+
+#[test]
+#[ignore]
+fn changes_beside_wrapped_editor_scroll_frame_time() {
+    let mut fixture = wrapped_editor_beside_changes_fixture("changes-wrapped-editor");
+    let position = fixture.window.update(&mut fixture.cx, |workbench, _, _| workbench.scrollable_handle("scm-list").bounds().center()).unwrap();
+    fixture.measure("4500 changes beside a wrapped editor", position, 5000., |workbench| f32::from(-workbench.scrollable_handle("scm-list").offset().y));
+}
+
 /// A key typed in the terminal panel, echoed by the shell, then drawn: each frame is one byte of output through
 /// `terminal_data` and the draw, over a full 10000-line scrollback. The gate is 16 ms at p95, a 60 Hz frame.
 #[test]

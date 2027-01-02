@@ -34,7 +34,6 @@ const ROW_HEIGHT: f32 = 22.;
 const DETAIL_ROW_HEIGHT: f32 = 44.;
 /// quickInputList.ts `QuickInputItemDelegate.getHeight` of a `QuickPickSeparatorElement`.
 const HEADER_HEIGHT: f32 = 30.;
-const RADIUS: f32 = 8.;
 /// Whether `Window::paint_backdrop_blur` blurs: only GPUI's Metal renderer reads what is behind. Elsewhere it paints the
 /// tint alone, and at `frosted_glass_opacity` the text under a widget showed sharp through its own.
 const BLURS_BACKDROP: bool = cfg!(target_os = "macos");
@@ -153,6 +152,22 @@ impl QuickInputs {
 }
 
 impl Workbench {
+    /// quickInputController.ts previousFocusElement tracks the control that yielded focus on
+    /// entry. A picker kept open on blur may have lost focus to several controls since then.
+    pub(super) fn focus_quick_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_inputs.focus.contains_focused(window, cx) {
+            if let Some(previous) = window.focused(cx) {
+                self.quick_inputs.previous_focus = Some(previous);
+            }
+            // With no focus target the workbench can miss a modifier release. A fresh
+            // baseline prevents the next unrelated key from accepting a retained picker.
+            if let Some(input) = self.quick_inputs.current_mut() {
+                input.held_modifiers = window.modifiers();
+            }
+        }
+        window.focus(&self.quick_inputs.focus, cx);
+    }
+
     /// `QuickInputController.show`: the widget shows the input, hiding the one it showed before.
     pub fn show_quick_input(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let inputs = &mut self.quick_inputs;
@@ -166,7 +181,6 @@ impl Workbench {
                 }
             }
             None => {
-                inputs.previous_focus = window.focused(cx).filter(|focused| *focused != inputs.focus);
                 inputs.closing = None;
                 inputs.drag = None;
                 inputs.opened += 1;
@@ -178,7 +192,7 @@ impl Workbench {
         inputs.input.reset();
         inputs.hovered = None;
         inputs.revealed = None;
-        window.focus(&self.quick_inputs.focus, cx);
+        self.focus_quick_input(window, cx);
         if self.quick_inputs.focus_out.is_none() {
             let focus = self.quick_inputs.focus.clone();
             self.quick_inputs.focus_out = Some(cx.on_focus_out(&focus, window, |workbench, _, window, cx| workbench.quick_input_focus_lost(window, cx)));
@@ -196,17 +210,21 @@ impl Workbench {
     /// `QuickInputController.hide`: focus goes back where it was, unless the widget hid because it lost it.
     fn hide_quick_input(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.quick_inputs.visible.take() else { return };
+        // QuickInputController only retains a closing widget for a visible animation.
+        let animate = self.modern_ui() && !self.frosted_glass_enabled() && !self.is_motion_reduced();
         let Some(input) = self.quick_inputs.get_mut(id) else { return };
-        let closing = input.clone();
+        let closing = animate.then(|| input.clone());
         input.did_hide();
-        let close = cx.spawn(async move |workbench, cx| {
-            cx.background_executor().timer(Duration::from_millis(150)).await;
-            let _ = workbench.update(cx, |workbench, cx| {
-                workbench.quick_inputs.closing = None;
-                cx.notify();
+        self.quick_inputs.closing = closing.map(|closing| {
+            let close = cx.spawn(async move |workbench, cx| {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                let _ = workbench.update(cx, |workbench, cx| {
+                    workbench.quick_inputs.closing = None;
+                    cx.notify();
+                });
             });
+            (closing, close)
         });
-        self.quick_inputs.closing = Some((closing, close));
         // An item's hover lives in the list's hover host and goes with it.
         self.dismiss_hover(cx);
         self.quick_inputs.input.reset();
@@ -266,15 +284,33 @@ impl Workbench {
         }
     }
 
-    /// The `blur` of the widget: it hides unless it ignores focus out.
+    /// The `blur` of the widget: it hides unless it or `workbench.quickOpen.closeOnFocusLost` ignores focus out.
     fn quick_input_focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // GPUI reports a window deactivation as focus out; the DOM keeps the active element there (dom.ts trackFocus).
         if self.quick_inputs.focus.contains_focused(window, cx) {
             return;
         }
-        if self.quick_inputs.current().is_some_and(|input| !input.ignore_focus_out) {
+        let Some(input) = self.quick_inputs.current() else { return };
+        if !input.ignore_focus_out && self.setting("workbench.quickOpen.closeOnFocusLost") != false {
             self.hide_quick_input(false, window, cx);
             self.flush_quick_input_events(window, cx);
+        } else if self.quick_inputs.input.marked.take().is_some() {
+            // Keep the text, but a blurred input's IME no longer owns keyboard events.
+            cx.notify();
+        }
+    }
+
+    /// QuickPick.registerQuickNavigation listens for keyup on the picker itself. A focus snapshot
+    /// or a transition in a different control only updates the baseline for the next keyup.
+    pub(super) fn quick_input_modifiers_changed(&mut self, event: &gpui::ModifiersChangedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = window.is_window_active() && self.quick_inputs.focus.contains_focused(window, cx);
+        if let Some(input) = self.quick_inputs.current_mut() {
+            if event.is_snapshot || !focused {
+                input.held_modifiers = event.modifiers;
+            } else {
+                input.modifiers_changed(event.modifiers);
+                self.flush_quick_input_events(window, cx);
+            }
         }
     }
 
@@ -397,7 +433,7 @@ impl Workbench {
         }
         self.commands.register("workbench.action.focusQuickOpen", |workbench, _, window, cx| {
             if workbench.quick_inputs.current().is_some() {
-                window.focus(&workbench.quick_inputs.focus, cx);
+                workbench.focus_quick_input(window, cx);
             }
             Outcome::done()
         });
@@ -427,9 +463,13 @@ impl Workbench {
             (None, Some((input, _))) => (input.clone(), false),
             (None, None) => return None,
         };
-        // Modern UI frosted glass (frostedGlass.css), on outside high contrast themes, drops the widget's animations.
-        let frosted = !self.theme.kind.is_high_contrast();
-        if frosted && !interactive {
+        // quickInput.css gates both animations on Modern UI. frostedGlass.css suppresses
+        // motion only when glass is enabled, so the backdrop can be sampled underneath.
+        let modern = self.modern_ui();
+        let radius = if modern { 8. } else { 12. };
+        let frosted = self.frosted_glass_enabled();
+        let animate = modern && !frosted && !self.is_motion_reduced();
+        if !animate && !interactive {
             return None;
         }
         let viewport = window.viewport_size();
@@ -440,6 +480,7 @@ impl Workbench {
         };
         let widget = div()
             .id("quick-input-widget")
+            .debug_selector(|| "quick-input-widget".into())
             .absolute()
             // quickInput.css `-webkit-app-region: no-drag`: the widget can lie over the title bar.
             .occlude()
@@ -449,10 +490,10 @@ impl Workbench {
             .w(px(width + if self.theme.color("widget.border").is_some() { 2. } else { 0. }))
             .flex()
             .flex_col()
-            // cornerRadius.large under Modern UI (roundedCorners.css).
-            .rounded(px(RADIUS))
+            // quickInput.css uses xLarge, roundedCorners.css uses large.
+            .rounded(px(radius))
             .when(!frosted, |widget| widget.bg(self.color("quickInput.background")))
-            .when(frosted, |widget| widget.child(self.frosted_glass("quickInput.background", RADIUS)))
+            .when(frosted, |widget| widget.child(self.frosted_glass("quickInput.background", radius)))
             .when(interactive, |widget| widget.child(self.quick_input_drag_tracker(cx)))
             .text_color(self.foreground_or("quickInput.foreground"))
             .when_some(self.theme.color("widget.border"), |widget, border| widget.border_1().border_color(border))
@@ -473,9 +514,8 @@ impl Workbench {
             .when(input.kind == Kind::QuickPick && input.hide_input, |widget| widget.track_focus(&self.quick_inputs.focus))
             // The quick widget's element takes the focus from the widget's own handle, so focus inside it keeps it shown.
             .when(input.kind == Kind::Widget, |widget| widget.track_focus(&self.quick_inputs.focus).children(self.icon_picker_quick_widget(width, window, cx)));
-        // quickInput.css: the open and close animations are `.modern-ui.monaco-enable-motion` ones.
-        if frosted || self.is_motion_reduced() {
-            return interactive.then(|| widget.into_any_element());
+        if !animate {
+            return Some(widget.into_any_element());
         }
         // GPUI has no element transforms, so the open (250ms) and close (150ms) animations fade without their 0.97/0.99 scale.
         let ease = |t: f32| 1. - (1. - t).powi(4);
@@ -520,7 +560,8 @@ impl Workbench {
     /// (`workbench.reduceTransparency` on, or the macOS setting frostedGlass.css's `prefers-reduced-transparency`
     /// reads whatever the setting says) and no high contrast theme.
     pub(super) fn frosted_glass_enabled(&self) -> bool {
-        self.setting("workbench.modernUIFrostedGlass") != false
+        self.modern_ui()
+            && self.setting("workbench.modernUIFrostedGlass") != false
             && self.setting("workbench.reduceTransparency") != "on"
             && !system_reduces_transparency()
             && !self.theme.kind.is_high_contrast()
@@ -663,7 +704,7 @@ impl Workbench {
             .relative()
             .flex()
             .items_center()
-            .rounded_t(px(RADIUS))
+            .rounded_t(px(if self.modern_ui() { 8. } else { 12. }))
             .pt(px(2.))
             .bg(self.color("quickInputTitle.background"))
             .cursor_grab()
@@ -818,9 +859,8 @@ impl Workbench {
                 .mr(px(4.))
                 .px(px(4.))
                 .py(px(2.))
-                // modernUI roundedCorners.css and fontRamp.css: a round badge in the 10px label ramp.
-                .rounded_full()
-                .text_size(px(10.))
+                // countBadge.css and the Modern UI badge and label overrides.
+                .map(|badge| if self.modern_ui() { badge.rounded_full().text_size(px(10.)) } else { badge.rounded(px(11.)).text_size(px(11.)) })
                 .bg(self.color("badge.background"))
                 .text_color(self.color("badge.foreground"))
                 .when_some(self.theme.color("contrastBorder"), |badge, border| badge.border_1().border_color(border))
@@ -1045,10 +1085,11 @@ impl Workbench {
         // Dashed: GPUI has no dotted border.
         // quickInput.ts `update`: with the input box hidden the list has the DOM focus, and quickInput.css outlines
         // its focused row 1px solid list.focusOutline, inside the row.
+        let row_radius = px(if self.modern_ui() { 4. } else { 3. });
         let list_focused = input.hide_input && self.quick_inputs.focus.is_focused(window);
         let outline = match list_focused {
-            true => self.theme.color("list.focusOutline").filter(|_| focused).map(|color| div().absolute().inset_0().rounded(px(4.)).border_1().border_color(color)),
-            false => self.theme.color("contrastActiveBorder").filter(|_| focused).map(|color| div().absolute().inset_0().rounded(px(4.)).border_1().border_dashed().border_color(color)),
+            true => self.theme.color("list.focusOutline").filter(|_| focused).map(|color| div().absolute().inset_0().rounded(row_radius).border_1().border_color(color)),
+            false => self.theme.color("contrastActiveBorder").filter(|_| focused).map(|color| div().absolute().inset_0().rounded(row_radius).border_1().border_dashed().border_color(color)),
         };
         let header = row.header.clone();
         // quickInputList.ts `focusInsideSeparator`: the separator's buttons also show while an item of its section is active or under the pointer.
@@ -1061,7 +1102,7 @@ impl Workbench {
             .h(px(item_height(row)))
             // modernUI roundedCorners.css: list rows 4px, over quickInput.css's 3px.
             .cursor_pointer()
-            .rounded(px(4.))
+            .rounded(row_radius)
             .when_some(background, |row, background| row.bg(background))
             .when_some(foreground, |row, color| row.text_color(color))
             .child(entry)

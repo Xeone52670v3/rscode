@@ -90,9 +90,8 @@ const UNSET: &[&str] = &[
     "treestickyScrollFocused",
     // Open Editors selects one row (`listDoubleSelection` is false), so Compare Selected waits for multi-selection.
     "openEditorsSelectedFileOrUntitled",
-    // Set where the source cannot spell them: a webview page's `data-vscode-context` (webview_panels.rs), the
-    // built-in emmet extension's setting (registered with its manifest, which the test workbench does not load).
-    "config.emmet.triggerExpansionOnTab", "preventDefaultContextMenuItems",
+    // The built-in emmet extension's setting is registered with its manifest, which the test workbench does not load.
+    "config.emmet.triggerExpansionOnTab",
     // Unset reads as upstream's value here: a built product is no development build, a desktop window no iOS one,
     // upstream never sets `inSettingsJSONEditor` (preferences.ts declares it only) nor `neverMatch` (a clause that
     // must never hold).
@@ -198,10 +197,17 @@ fn source_literals(dir: &Path, out: &mut BTreeSet<String>) {
             }
             continue;
         }
-        if !name.ends_with(".rs") || name == "tests.rs" || NOT_SETTERS.contains(&name.as_str()) {
+        // The media preview pages set menu keys in `data-vscode-context` and `dataset.vscodeContext`.
+        // webview_panels.rs adds them to the context at the right click.
+        let text = if name.ends_with(".rs") && name != "tests.rs" && !NOT_SETTERS.contains(&name.as_str()) {
+            runtime_source(&path)
+        } else if name.ends_with(".html") && dir.ends_with("workbench/media_preview") {
+            std::fs::read_to_string(&path).unwrap().lines()
+                .filter(|line| line.contains("data-vscode-context") || line.contains("dataset.vscodeContext"))
+                .collect::<Vec<_>>().join("\n")
+        } else {
             continue;
-        }
-        let text = runtime_source(&path);
+        };
         let bytes = text.as_bytes();
         let key_char = |byte: u8| byte.is_ascii_alphanumeric() || b"_.-:/".contains(&byte);
         let mut index = 0;

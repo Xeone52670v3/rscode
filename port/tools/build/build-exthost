@@ -43,9 +43,9 @@ if (!lstatSync('node_modules', { throwIfNoEntry: false })?.isDirectory()) {
 	rmSync('node_modules', { force: true });
 	symlinkSync(join(vscodeSrc, 'node_modules'), 'node_modules', 'junction');
 }
-// The port's own built-ins (port/extensions) load their packages, at the exact version their package.json names, from
+// The port's own built-ins (extensions/builtin) load their packages, at the exact version their package.json names, from
 // the VS Code tree's pnpm store, as upstream's built-ins do: the same copy, and a package ships them as it ships those.
-for (const manifest of [...new Glob('port/extensions/*/package.json').scanSync()].sort()) {
+for (const manifest of [...new Glob('extensions/builtin/*/package.json').scanSync()].sort()) {
 	for (const [name, version] of Object.entries<string>(readJson(manifest).dependencies ?? {})) {
 		const stored = join(vscodeSrc, 'node_modules/.pnpm', `${name.replace('/', '+')}@${version}`, 'node_modules', name);
 		if (!existsSync(join(stored, 'package.json'))) {

@@ -6,13 +6,15 @@
 use std::borrow::Cow;
 use std::ops::{Range, RangeInclusive};
 
-use gpui::{AnyElement, Div, FontStyle, FontWeight, HighlightStyle, Rgba, StrikethroughStyle, UnderlineStyle, div, prelude::*, px};
+use gpui::{AnyElement, Div, FontStyle, FontWeight, HighlightStyle, ObjectFit, Rgba, StrikethroughStyle, UnderlineStyle, div, img, prelude::*, px};
 use serde_json::json;
 
 use super::Workbench;
 use super::css_color::css_color;
 use crate::editor::decoration_types::{ContentStyle, CssLength, CssValue, DecorationStyle, Stroke, TextDecoration, css_tokens, split_top_level};
+use crate::editor::gutter_icon::{BackgroundSize, GutterIcon};
 use crate::editor::injected_text::{InjectedText, InjectionOwner, LineLayout, WrapWidth};
+use crate::editor::word_wrap::Segment;
 use crate::editor::{OpenEditor, Position, expand_tabs};
 use crate::workbench::content_hover::{Anchor, Part, PartContent, Participant};
 use crate::theme::{color_mix, over};
@@ -129,6 +131,48 @@ impl Workbench {
     /// at these.
     pub(in crate::workbench) fn decorations_on(editor: &OpenEditor, lines: RangeInclusive<usize>) -> Vec<&TextDecoration> {
         editor.text_decorations.iter().filter(|decoration| decoration.start.line <= *lines.end() && *lines.start() <= decoration.end.line).collect()
+    }
+
+    /// The decorations among `decorations` with a `gutterIconPath`, taken once per frame: most editors have none.
+    pub(in crate::workbench) fn gutter_icon_decorations<'a>(&'a self, decorations: &[&'a TextDecoration]) -> Vec<(&'a TextDecoration, usize, &'a GutterIcon)> {
+        let dark = !self.theme.kind.is_light();
+        let icon = |decoration: &'a TextDecoration| {
+            let decoration_type = self.editors.decoration_types.get(&decoration.key)?;
+            Some((decoration, decoration_type.order, decoration_type.gutter_icon(dark)?))
+        };
+        decorations.iter().filter_map(|decoration| icon(decoration)).collect()
+    }
+
+    /// The icon in the glyph margin of a view line: glyphMargin.ts gives each view line of a range the class names of
+    /// all its types, whose CSS rules the more specific one wins, then the one registered first.
+    pub(super) fn gutter_icon_on<'a>(icons: &[(&TextDecoration, usize, &'a GutterIcon)], segment: &Segment) -> Option<&'a GutterIcon> {
+        let on_segment = |decoration: &TextDecoration| {
+            let (start, end) = (decoration.start, decoration.end);
+            // inlineDecorations.ts `_getOrCreateViewModelDecoration`: `isWholeLine` takes every view line of its lines.
+            let whole = decoration.is_whole_line;
+            let starts = start.line < segment.line || (start.line == segment.line && (whole || start.column < segment.end || segment.last));
+            // viewModelLines.ts `convertModelRangeToViewRange`: the end of a range that is not empty stays on the view
+            // line before a wrap.
+            let reaches = end.column > segment.start || (end.column == segment.start && (segment.first || start == end));
+            let ends = end.line > segment.line || (end.line == segment.line && (whole || reaches));
+            starts && ends
+        };
+        icons.iter().filter(|(decoration, ..)| on_segment(decoration)).min_by_key(|(_, order, icon)| (!icon.themed, *order)).map(|(_, _, icon)| *icon)
+    }
+
+    /// The icon as a `background ... center center no-repeat` of the glyph margin's cell, which clips it.
+    pub(in crate::workbench) fn gutter_icon_element(icon: &GutterIcon, width: f32, line_height: f32, metrics: (f32, f32)) -> Div {
+        let (font_size, char_width) = metrics;
+        let image = img(icon.image.clone()).flex_none();
+        let image = match icon.size {
+            BackgroundSize::Contain => image.w(px(width)).h(px(line_height)).object_fit(ObjectFit::Contain),
+            BackgroundSize::Cover => image.w(px(width)).h(px(line_height)).object_fit(ObjectFit::Cover),
+            BackgroundSize::Lengths(image_width, image_height) => image
+                .object_fit(ObjectFit::Fill)
+                .when_some(image_width, |image, length| image.w(px(length.px(font_size, char_width, width).max(0.))))
+                .when_some(image_height, |image, length| image.h(px(length.px(font_size, char_width, line_height).max(0.)))),
+        };
+        div().absolute().inset_0().flex().items_center().justify_center().overflow_hidden().child(image)
     }
 
     /// The boxes of the decorations on model line `line`: a range spans its chars, after the injected text at its
@@ -481,6 +525,32 @@ mod tests {
     use gpui::{FontWeight, HighlightStyle, Hsla, Rgba};
 
     use super::{font_weight, overlay_text_decoration_styles};
+    use crate::editor::Position;
+    use crate::editor::decoration_types::TextDecoration;
+    use crate::editor::gutter_icon::{BackgroundSize, GutterIcon};
+    use crate::editor::word_wrap::Segment;
+    use crate::workbench::Workbench;
+
+    /// The view lines of line 1, wrapped at columns 5 and 10, whose glyph margin shows the icon of a range.
+    #[test]
+    fn a_gutter_icon_shows_on_the_wrapped_lines_of_its_range() {
+        let icon = GutterIcon::new(b"<svg/>".to_vec(), BackgroundSize::Contain, false).unwrap();
+        let shown = |start: (usize, usize), end: (usize, usize), is_whole_line: bool| {
+            let decoration = TextDecoration { is_whole_line, ..TextDecoration::new("type", Position::new(start.0, start.1), Position::new(end.0, end.1)) };
+            [(0, 5), (5, 10), (10, 12)].map(|(start, end)| {
+                let segment = Segment { line: 1, start, end, start_injected: 0., end_injected: 0., indent: 0, first: start == 0, last: end == 12 };
+                Workbench::gutter_icon_on(&[(&decoration, 0, &icon)], &segment).is_some()
+            })
+        };
+        assert_eq!(shown((1, 6), (1, 7), false), [false, true, false]);
+        assert_eq!(shown((1, 6), (1, 7), true), [true; 3], "isWholeLine");
+        assert_eq!(shown((1, 0), (1, 5), false), [true, false, false], "a range that ends at the wrap");
+        assert_eq!(shown((1, 5), (1, 5), false), [false, true, false], "an empty range at the wrap");
+        assert_eq!(shown((1, 12), (1, 12), false), [false, false, true], "the line's end");
+        assert_eq!(shown((0, 3), (1, 0), false), [true, false, false], "a range that ends at the line's start");
+        assert_eq!(shown((0, 3), (2, 0), false), [true; 3]);
+        assert_eq!(shown((2, 0), (2, 1), true), [false; 3]);
+    }
 
     #[test]
     fn a_decorations_color_replaces_the_tokens_and_keeps_its_other_properties() {

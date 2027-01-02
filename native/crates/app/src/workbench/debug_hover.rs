@@ -361,8 +361,7 @@ impl Workbench {
     /// The focused frame's file is the editor's.
     fn focused_frame_in(&self, model_id: u32) -> bool {
         let (Some(frame), Some(editor)) = (self.debug.focused_frame(), self.editors.editor_by_id(model_id)) else { return false };
-        let document = editor.document();
-        document.scheme == "file" && frame.path() == Some(&*document.path.to_string_lossy())
+        frame.is_in(&editor.document())
     }
 
     /// `isInSafeTriangle`: the mouse is between where it showed the hover and the widget.

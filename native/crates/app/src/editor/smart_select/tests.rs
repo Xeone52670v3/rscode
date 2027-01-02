@@ -241,3 +241,50 @@ fn the_pattern_word_at_a_column_cuts_long_lines() {
     let shortened = "é ".repeat(550) + "cat";
     assert_eq!(pattern_word_at(&letters, &shortened, 1600), None);
 }
+
+/// `pattern_word_at` before rscode#1421, which indexed every char of the line: the oracle of the byte-aware lookup.
+fn indexed_pattern_word_at(pattern: &onig::Regex, line: &str, column: usize) -> Option<std::ops::Range<usize>> {
+    let mut offsets: Vec<usize> = line.char_indices().map(|(offset, _)| offset).collect();
+    offsets.push(line.len());
+    let char_count = offsets.len() - 1;
+    let first = if char_count > 1000 { (column + 1).saturating_sub(500) } else { 0 };
+    let last = if char_count > 1000 { (column + 1 + 500).min(char_count) } else { char_count };
+    let text = &line[offsets[first]..offsets[last]];
+    let offsets: Vec<usize> = offsets[first..=last].iter().map(|offset| offset - offsets[first]).collect();
+    let pos = column - first;
+    let mut stop = None;
+    let mut found = None;
+    for i in 1.. {
+        let window_start = pos as isize - (15 * i) as isize;
+        let this_match = match_enclosing(pattern, text, &offsets, window_start.max(0) as usize, pos, stop);
+        if this_match.is_none() && found.is_some() {
+            break;
+        }
+        found = this_match;
+        if window_start <= 0 {
+            break;
+        }
+        stop = Some(window_start as usize);
+    }
+    found.map(|word| first + word.start..first + word.end)
+}
+
+/// rscode#1421: the byte-aware lookup answers like the char-indexed one on multibyte lines, short and over 1000 chars,
+/// and its byte range slices the word out of the line.
+#[test]
+fn the_pattern_word_at_a_byte_offset_matches_the_char_indexed_lookup() {
+    let letters = onig::Regex::new("[^ ,]+").unwrap();
+    let long = format!("{}, 中文abc{}", "é".repeat(1500), "ü".repeat(1500));
+    let short = "ab, 中文é cd\u{1F600}x".to_string();
+    for line in [long, short] {
+        let chars = line.chars().count();
+        for column in [0, 1, 2, 5, 9, 11, 499, 500, 501, 750, 1499, 1501, 1503, 1505, 2000, 3000, chars - 1, chars].into_iter().filter(|column| *column <= chars) {
+            let byte = line.char_indices().nth(column).map_or(line.len(), |(offset, _)| offset);
+            let found = pattern_word_at_byte(&letters, &line, column, byte);
+            assert_eq!(found.clone().map(|(word, _)| word), indexed_pattern_word_at(&letters, &line, column), "column {column} of {chars}");
+            if let Some((word, bytes)) = found {
+                assert_eq!(line[bytes], line.chars().skip(word.start).take(word.len()).collect::<String>(), "column {column} of {chars}");
+            }
+        }
+    }
+}

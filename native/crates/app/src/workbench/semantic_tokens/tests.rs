@@ -184,11 +184,10 @@ fn a_typed_word_character_grows_the_token_it_touches() {
     let token = |line, start, end| SemanticToken { line, start, end, style: TokenStyle::default() };
     let change = |line, column, text: &str| ContentChange { start_line: line, start_column: column, end_line: line, end_column: column, range_offset: 0, range_length: 0, text: text.into() };
     let mut tokens = vec![token(0, 4, 7), token(1, 0, 3)];
-    apply_content_change(&mut tokens, &change(1, 8, "a"));
-    apply_content_change(&mut tokens, &change(2, 1, " "));
+    apply_content_changes(&mut tokens, &[change(1, 8, "a"), change(2, 1, " ")]);
     assert_eq!(tokens, [token(0, 4, 8), token(1, 1, 4)]);
     let deletion = ContentChange { start_line: 1, start_column: 6, end_line: 2, end_column: 2, range_offset: 0, range_length: 0, text: String::new() };
-    apply_content_change(&mut tokens, &deletion);
+    apply_content_changes(&mut tokens, &[deletion]);
     assert_eq!(tokens, [token(0, 4, 5), token(0, 5, 8)]);
 }
 

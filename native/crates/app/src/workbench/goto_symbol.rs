@@ -136,9 +136,9 @@ impl Workbench {
         }
         for (id, kind) in [("Definition", DEFINITION), ("Declaration", DECLARATION), ("TypeDefinition", TYPE_DEFINITION), ("Implementation", IMPLEMENTATION), ("Reference", REFERENCES)] {
             let command: &'static str = format!("_execute{id}Provider").leak();
-            self.commands.register(command, move |workbench, args, _, cx| workbench.execute_location_provider(kind, &args, cx));
+            self.register_model_command(command, move |workbench, args, cx| workbench.execute_location_provider(kind, &args, cx));
             let recursive: &'static str = format!("_execute{id}Provider_recursive").leak();
-            self.commands.register(recursive, move |workbench, args, _, cx| workbench.execute_location_provider(kind, &args, cx));
+            self.register_model_command(recursive, move |workbench, args, cx| workbench.execute_location_provider(kind, &args, cx));
         }
         self.commands.register_with_constraints("editor.action.goToLocations", LOCATIONS_ARGS, |workbench, args, window, cx| workbench.go_to_locations(&args, window, cx));
         self.commands.register_with_constraints("editor.action.peekLocations", LOCATIONS_ARGS, |workbench, args, window, cx| {

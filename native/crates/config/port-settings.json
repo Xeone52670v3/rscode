@@ -51,5 +51,25 @@
     "description": "RSCode: the look of the Dock icon. It follows the system's light or dark appearance; Finder and Launchpad keep the default icon.",
     "section": { "id": "window", "title": "Window", "order": 8 },
     "restricted": false
+  },
+  "window.glass.opacity": {
+    "type": "integer",
+    "minimum": 5,
+    "maximum": 100,
+    "default": 100,
+    "scope": 4,
+    "markdownDescription": "RSCode: the percentage of a glass theme's own transparency the window keeps. `100` keeps the theme's colors; a lower value lets more of the desktop through behind the blur. Only a theme with a translucent `modernUI.shellBackground` is affected.",
+    "section": { "id": "window", "title": "Window", "order": 8 },
+    "restricted": false
+  },
+  "window.glass.blur": {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 15,
+    "default": 0,
+    "scope": 2,
+    "markdownDescription": "RSCode: KWin's **Blur strength** (System Settings → Desktop Effects → Blur, `1` to `15`) while a glass theme is active. Lower is less blur; `0` leaves the desktop's setting alone. The desktop's own value comes back when the override ends. KDE Plasma only.",
+    "section": { "id": "window", "title": "Window", "order": 8 },
+    "restricted": false
   }
 }

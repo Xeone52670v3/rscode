@@ -29,10 +29,12 @@ use storage::state::FileStorage;
 
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
-use crate::main_thread::{HostEvent, HostRequest, WorkbenchMainThread};
+use crate::main_thread::{HostEvent, HostRequest, WorkbenchMainThread, WorkbenchOutbox};
 use crate::theme::ThemeKind;
 use crate::workbench::Workbench;
+use crate::workbench::command_line::normalize_path;
 use crate::workbench::extension_host_restart::{serve_host_requests, serve_main_thread_requests};
+use crate::workspace_trust::is_equal_or_parent_path;
 use crate::{main_thread_commands, main_thread_status_bar, perf, product};
 
 /// How a window's hosts run: set by `open_window`, the same for each restart.
@@ -66,6 +68,7 @@ impl HostStart {
         let host = HostSync::new(WakingSender::new(sender, inbox.waker()));
         host.send_color_theme(theme);
         host.send_language_ids(languages);
+        host.send_word_definitions(languages, languages.ids().iter().map(String::as_str));
         (HostStart { inbox, messages }, host)
     }
 }
@@ -82,7 +85,7 @@ impl Workbench {
         let (main_thread_sender, main_thread_requests) = unbounded::<HostRequest>();
         let user = self.extensions_viewlet.user.as_ref().expect("the user extensions are set at startup").clone_for_profile();
         let extensions = WindowExtensions { builtins: self.extensions_viewlet.builtins.clone(), user, running: self.extensions.clone(), proposed_api: self.proposed_api.clone() };
-        let main_thread = WorkbenchMainThread { events: request_sender, requests: main_thread_sender, messages, waiting: Vec::new(), content_providers: Default::default(), extensions };
+        let main_thread = WorkbenchMainThread { requests: main_thread_sender, outbox: WorkbenchOutbox::new(messages, request_sender), content_providers: Default::default(), extensions, waker: inbox.waker(), installer: None };
         let window_state = WindowState {
             launch,
             app_root: self.app_root.clone(),
@@ -248,7 +251,7 @@ fn run_extension_host(
             MainThreadSecretState::in_memory()
         }),
     });
-    let workbench_requests = main_thread.events.clone();
+    let workbench_requests = main_thread.outbox.lock().unwrap().events.clone();
     session.forward(main_thread_commands::path, move |request| {
         let _ = workbench_requests.unbounded_send(HostEvent::Request(request));
     }, workbench_replies);
@@ -300,15 +303,23 @@ const EXITED_LINE: &str = "extension host exited";
 const FAILED_PREFIX: &str = "extension host failed: ";
 const TESTS_EXIT_PREFIX: &str = "extension tests exit ";
 
-/// workspaceWatcher.ts `watchWorkspace`: each folder with its `files.watcherExclude` patterns set to true. The watch
-/// goes through `IFileService.watch`, which routes by scheme (fileService.ts `withProvider`), so a folder of another
-/// scheme is never watched on the disk.
+/// workspaceWatcher.ts `watchWorkspace`: each folder and its `files.watcherInclude` paths, with its
+/// `files.watcherExclude` patterns set to true. The watch goes through `IFileService.watch`, which routes by scheme
+/// (fileService.ts `withProvider`), so a folder of another scheme is never watched on the disk.
 pub(crate) fn workspace_watches(folders: &[WorkspaceFolder], settings: &Settings) -> Vec<(PathBuf, Vec<String>)> {
     let mut watched = Vec::new();
     for folder in folders.iter().filter_map(WorkspaceFolder::local_path) {
         let excludes = settings.get_value(Some("files.watcherExclude"), &Overrides { resource: Some(folder), ..Overrides::default() });
         let excludes: Vec<String> = excludes.as_ref().and_then(|excludes| excludes.as_object()).into_iter().flatten().filter(|(_, on)| **on == true).map(|(pattern, _)| pattern.clone()).collect();
-        watched.push((folder.to_path_buf(), excludes));
+        let includes = settings.get_value(Some("files.watcherInclude"), &Overrides { resource: Some(folder), ..Overrides::default() });
+        let includes = includes.as_ref().and_then(|includes| includes.as_array()).into_iter().flatten().filter_map(|include| include.as_str()).filter(|include| !include.is_empty());
+        let included = includes.filter(|include| !Path::new(include).has_root() || is_equal_or_parent_path(Path::new(include), folder)).map(|include| normalize_path(&folder.join(include)));
+        for path in std::iter::once(folder.to_path_buf()).chain(included) {
+            let request = (path, excludes.clone());
+            if !watched.contains(&request) {
+                watched.push(request);
+            }
+        }
     }
     watched
 }

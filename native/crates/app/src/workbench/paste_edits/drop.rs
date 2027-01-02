@@ -8,7 +8,7 @@ use futures::future::join_all;
 use gpui::{Context, Window};
 use serde_json::{Value, json};
 
-use super::{PasteEdit, Workbench, file_transfer_items, kind_contains, matches_mime, paste_edit, sort_by_yield_to, strings};
+use super::{CachedLists, PasteEdit, Workbench, cached_lists, file_transfer_items, kind_contains, matches_mime, paste_edit, sort_by_yield_to, strings};
 use crate::editor::{Position, Selection, utf16_column};
 use crate::language_features::Candidate;
 
@@ -65,11 +65,12 @@ impl Workbench {
                 }
                 edits.extend(defaults);
                 let edits = sort_by_yield_to(edits);
+                let lists = cached_lists(providers.iter().copied().zip(&answers));
                 let still = workbench.editors.active().is_some_and(|editor| editor.model_id == model_id && editor.text_model().version_id == version_id);
                 if edits.is_empty() || !still {
-                    return;
+                    return workbench.release_edits(lists, true);
                 }
-                workbench.finish_drop(edits, position, cx);
+                workbench.finish_drop(edits, position, lists, cx);
             });
         });
         self.paste_edits.operation = Some(operation);
@@ -77,7 +78,7 @@ impl Workbench {
     }
 
     /// `applyEditAndShowIfNeeded` with the `editor.dropIntoEditor.preferences` edit, the widget after it.
-    fn finish_drop(&mut self, edits: Vec<PasteEdit>, position: Position, cx: &mut Context<Self>) {
+    fn finish_drop(&mut self, edits: Vec<PasteEdit>, position: Position, lists: CachedLists, cx: &mut Context<Self>) {
         let editor = self.editors.active().expect("checked by the caller");
         let preferences = self.editor_setting_value(editor, "editor.dropIntoEditor.preferences");
         let active = strings(&preferences).iter().find_map(|kind| edits.iter().position(|edit| edit.kind.as_deref().is_some_and(|edit_kind| kind_contains(kind, edit_kind)))).unwrap_or(0);
@@ -85,9 +86,12 @@ impl Workbench {
         let edit = edits[active].clone();
         let ranges = vec![(position, position)];
         if show_widget && edits.len() > 1 {
-            self.show_paste_widget(edits, active, ranges.clone(), true);
+            self.show_paste_widget(edits, active, ranges.clone(), true, lists);
+            self.apply_paste_edit(edit, &ranges, cx);
+        } else {
+            self.apply_paste_edit(edit, &ranges, cx);
+            self.release_edits(lists, true);
         }
-        self.apply_paste_edit(edit, &ranges, cx);
     }
 
     /// editorDropTarget.ts lets a drag reach the text only with Shift held (`showDropIndicatorAt`); `None` is a drag

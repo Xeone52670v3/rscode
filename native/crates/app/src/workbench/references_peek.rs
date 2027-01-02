@@ -12,7 +12,7 @@ use crate::commands::Outcome;
 use crate::editor::decoration_types::{Stickiness, TextDecoration};
 use crate::editor::{OpenEditor, PeekOwner, Position, Selection, TextDocument, VerticalReveal, Viewport, char_column, utf16_column};
 use crate::references_model::{Location, ReferencesModel};
-use crate::workbench::editor_options::STABLE_PEEK;
+use crate::workbench::editor_options::{OCCURRENCES_HIGHLIGHT, STABLE_PEEK};
 
 /// referencesTree.ts `Delegate.getHeight`.
 const ROW_HEIGHT: f32 = 23.;
@@ -257,6 +257,10 @@ impl Workbench {
         let (languages, settings) = (&self.languages, &self.settings);
         let preview = self.editors.show_in_peek_editor(PeekOwner::References, &scheme, &path, || TextDocument::from_text("inmemory", std::path::Path::new("/model"), &crate::nls::localize_key(Some("vs/editor/contrib/gotoSymbol/browser/peek/referencesWidget#missingPreviewMessage"), "no preview available"), "utf8".into(), Some("plaintext"), languages, &settings.lock().unwrap())).editor.model_id;
         let viewport = Viewport { height: body_height, ..self.code_editor_viewport(preview) };
+        // The preview starts suppressed until the setting is applied, and the same-model share never
+        // reaches another file's preview: read its own `editor.occurrencesHighlight` before the
+        // mutable borrow, so `set_selections` below highlights the reference word without text focus.
+        let off = self.editors.peek_editor(PeekOwner::References).is_some_and(|preview| self.editor_option(preview, &OCCURRENCES_HIGHLIGHT) == "off");
         let peek = self.editors.peek_editors.iter_mut().find(|peek| peek.owner == PeekOwner::References).expect("just shown");
         peek.viewport = viewport;
         let preview = &mut peek.editor;
@@ -271,6 +275,7 @@ impl Workbench {
         let decorations = decorated.into_iter().map(|range| TextDecoration { stickiness: Stickiness::NeverGrowsWhenTypingAtEdges, ..TextDecoration::new(REFERENCE_DECORATION, position(range.start), position(range.end)) }).collect();
         let start = position(location.selection().start);
         preview.replace_decorations(REFERENCE_DECORATION, decorations);
+        preview.occurrences_highlight_off = off;
         preview.set_selections(vec![Selection::caret(start)]);
         preview.reveal_range(start, start, VerticalReveal::Center, viewport);
     }
@@ -615,6 +620,7 @@ impl Workbench {
             .right_0()
             .top(px(top))
             .h(px(ROW_HEIGHT))
+            .overflow_hidden()
             .cursor_pointer()
             .flex()
             .items_center()
@@ -644,9 +650,26 @@ impl Workbench {
             from -= 1;
         }
         let before: String = chars[from..start].iter().collect::<String>().trim_start().to_string();
-        let inside = match range.start.0 == range.end.0 {
-            true => chars[start..end.max(start)].iter().collect(),
-            false => document.lines[range.start.0 - 1..range.end.0].join("\n").chars().skip(start).collect::<String>(),
+        let inside = match range.start.0.cmp(&range.end.0) {
+            std::cmp::Ordering::Equal => chars[start..end.max(start)].iter().collect(),
+            std::cmp::Ordering::Less => {
+                // Upstream `FilePreview.preview` stops at `endColumn`; CSS `nowrap` collapses runs of whitespace and
+                // newlines to one space while keeping a single space at match boundaries.
+                let mut normalized = String::new();
+                let mut pending_space = false;
+                push_collapsed(&mut normalized, &mut pending_space, line.chars().skip(start));
+                for middle in &document.lines[range.start.0..range.end.0 - 1] {
+                    pending_space = true;
+                    push_collapsed(&mut normalized, &mut pending_space, middle.chars());
+                }
+                pending_space = true;
+                push_collapsed(&mut normalized, &mut pending_space, end_line.chars().take(end));
+                if pending_space {
+                    normalized.push(' ');
+                }
+                normalized
+            }
+            std::cmp::Ordering::Greater => String::new(),
         };
         let after: String = end_line.chars().skip(end).collect::<String>().trim_end().to_string();
         Some((before, inside, after))
@@ -658,6 +681,21 @@ enum Selected {
     Open,
     Side,
     Goto,
+}
+
+/// Appends `chars` to `out`, collapsing whitespace runs to a single space without trimming boundary whitespace.
+fn push_collapsed(out: &mut String, pending_space: &mut bool, chars: impl Iterator<Item = char>) {
+    for ch in chars {
+        if ch.is_whitespace() {
+            *pending_space = true;
+        } else {
+            if *pending_space {
+                out.push(' ');
+                *pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
 }
 
 /// `tree.reveal`: the row scrolled into the tree's view.

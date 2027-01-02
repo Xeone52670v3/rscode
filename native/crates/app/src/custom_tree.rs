@@ -3,6 +3,7 @@
 //! expanded, selected and focused items.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -94,8 +95,16 @@ pub struct CustomTree {
     pub has_roots: bool,
     pub children: HashMap<String, Vec<String>>,
     pub expanded: HashSet<String>,
-    pub selection: Vec<String>,
+    /// asyncDataTree.ts setChildren preserves the expansion of a surviving item by identity.
+    /// Keep just that bit while the provider replaces a subtree.
+    refreshing_expansion: HashMap<String, bool>,
+    /// Share a snapshot with draggable rows without copying every selected handle into each row.
+    pub selection: Rc<Vec<String>>,
     pub focus: Option<String>,
+    /// treeView.ts `lastActive` still accompanies selection events after the focused item has gone.
+    last_active: Option<String>,
+    /// listWidget.ts `getAnchor`: the row a Shift+click selects from, set by a click without it.
+    pub anchor: Option<String>,
     /// `TreeView.message`: a string, or an `IMarkdownString`.
     pub message: Option<Value>,
     pub title: Option<String>,
@@ -110,17 +119,66 @@ pub struct CustomTree {
     /// `TreeViewDragAndDropController`, made when the extension handles a drag or a drop.
     pub drag_and_drop: Option<DragAndDrop>,
     /// Parents whose children are being fetched, so a redraw does not ask again.
-    pub fetching: HashSet<Option<String>>,
+    pub fetching: HashMap<Option<String>, usize>,
     /// treeView.ts `TreeDataSource.getChildren`: parents whose last fetch failed, left unresolved and not asked
     /// again until a refresh or the view showing, so a redraw does not ask every frame.
     pub fetch_failed: HashSet<Option<String>>,
-    /// treeView.ts `elementsToRefresh`: the parents a `$refresh` asked for while the view's tree was hidden, `None`
-    /// for the whole tree. They are fetched again when the tree shows, which no other event does: a tree whose roots
-    /// came back empty keeps `has_roots` false, and with it the view's welcome content, until a refresh lands.
+    /// treeView.ts `elementsToRefresh`: parents waiting for a visible tree and any earlier fetches.
+    /// `None` refreshes the whole tree, superseding all requests for particular parents.
     pub to_refresh: Vec<Option<String>>,
+    /// `TreeView.doRefresh` compares the selection after all expanded descendants have been fetched again.
+    refreshing: bool,
 }
 
 impl CustomTree {
+    /// treeView.ts `onContextMenu` and `MultipleSelectionActionRunner`: only a selected item acts on the selection.
+    pub fn action_items<'a>(&'a self, item: &'a TreeItem) -> impl Iterator<Item = &'a TreeItem> {
+        let handles = if self.can_select_many && self.selection.len() > 1 && self.selection.contains(&item.handle) {
+            self.selection.as_slice()
+        } else {
+            std::slice::from_ref(&item.handle)
+        };
+        handles.iter().filter_map(move |handle| self.items.get(handle))
+    }
+
+    /// listWidget.ts `MouseController.changeSelection`: toggle one row, or replace the contiguous run at the
+    /// anchor with the range to the clicked row. A toggle sets the anchor even when removing the row.
+    pub fn change_selection(&mut self, handle: &str, range: bool) {
+        if !range {
+            let selection = Rc::make_mut(&mut self.selection);
+            if let Some(index) = selection.iter().position(|selected| selected == handle) {
+                selection.remove(index);
+            } else {
+                selection.push(handle.to_owned());
+            }
+            self.anchor = Some(handle.to_owned());
+            return;
+        }
+
+        // Borrow the visible rows. Each lookup in the old selection is constant time, including when a second
+        // Shift+click shrinks a range that covered the whole tree.
+        let rows = self.rows();
+        let index_of = |handle: &str| rows.iter().position(|(item, _)| item.handle == handle);
+        let Some(clicked) = index_of(handle) else { return };
+        let anchor = self.anchor.as_deref().and_then(index_of).or_else(|| self.focus.as_deref().and_then(index_of)).unwrap_or(clicked);
+        let selected: HashSet<&str> = self.selection.iter().map(String::as_str).collect();
+        let mut first = anchor;
+        let mut last = anchor;
+        while first > 0 && selected.contains(rows[first - 1].0.handle.as_str()) {
+            first -= 1;
+        }
+        while last + 1 < rows.len() && selected.contains(rows[last + 1].0.handle.as_str()) {
+            last += 1;
+        }
+        let new_range = anchor.min(clicked)..=anchor.max(clicked);
+        let selection = rows.iter().enumerate()
+            .filter(|(index, (item, _))| new_range.contains(index) || (!(first..=last).contains(index) && selected.contains(item.handle.as_str())))
+            .map(|(_, (item, _))| item.handle.clone())
+            .collect();
+        self.anchor = Some(rows[anchor].0.handle.clone());
+        self.selection = Rc::new(selection);
+    }
+
     /// `TreeViewDataProvider.getChildrenBatch` without a parent clears the items, then `postGetChildren` keeps the
     /// new ones; an item the host sent as Expanded starts expanded.
     /// treeView.ts `findCheckboxesUpdated`: unchecked children of a checked parent become checked; those are returned.
@@ -138,7 +196,9 @@ impl CustomTree {
                 item.dto["checkbox"]["isChecked"] = Value::Bool(true);
                 checked.push(item.handle.clone());
             }
-            if item.collapsible == Collapsible::Expanded && !self.items.contains_key(&item.handle) {
+            if !self.items.contains_key(&item.handle) && item.collapsible != Collapsible::None
+                && self.refreshing_expansion.remove(&item.handle).unwrap_or(item.collapsible == Collapsible::Expanded)
+            {
                 self.expanded.insert(item.handle.clone());
             }
             handles.push(item.handle.clone());
@@ -154,30 +214,89 @@ impl CustomTree {
         checked
     }
 
-    /// `getItemsToRefresh` and `updateTreeItem`: known items take the new properties; the parents whose children
-    /// changed (an item's handle changed, or the whole tree for `None`) are returned to fetch again.
+    /// `getItemsToRefresh` and `updateTreeItem`: update known items and refetch their children, or their parent's
+    /// children when the handle changed. A changed root handle refreshes the whole tree.
     pub fn refresh(&mut self, items: &serde_json::Map<String, Value>) -> Vec<Option<String>> {
         let mut refetch = Vec::new();
+        let mut queued = HashSet::new();
         let mut checkboxes = Vec::new();
         for (old_handle, dto) in items {
-            let Some(current) = self.items.get(old_handle) else { continue };
+            let Some(current) = self.items.get(old_handle) else {
+                // A full or ancestor refresh temporarily removes the target. Fetch its current
+                // state again once the outstanding reply has restored the tree.
+                if !self.fetching.is_empty() {
+                    return vec![None];
+                }
+                continue;
+            };
             let item = TreeItem::from_dto(dto.clone());
             if current.checked() != item.checked() {
                 checkboxes.push(item.handle.clone());
             }
-            if item.handle == *old_handle {
-                self.items.insert(item.handle.clone(), item);
-                continue;
+            let parent = if item.handle == *old_handle {
+                Some(old_handle.as_str())
+            } else {
+                self.items.remove(old_handle);
+                dto["parentHandle"].as_str()
+            };
+            if queued.insert(parent) {
+                refetch.push(parent.map(str::to_owned));
             }
-            self.items.remove(old_handle);
-            refetch.push(item.parent.clone());
             self.items.insert(item.handle.clone(), item);
         }
-        // treeView.ts `refresh`: a refreshed item's children are fetched again, so only its parents follow it.
         for handle in checkboxes {
             self.check_parents(&handle, &mut Vec::new());
         }
         refetch
+    }
+
+    /// asyncDataTree.ts `setChildren`: forget the replaced subtree, including descendants which a new batch
+    /// may omit. Keep selected handles until the replacement tree has loaded.
+    pub fn invalidate_children(&mut self, parent: Option<&str>) {
+        self.refreshing = true;
+        let Some(parent) = parent else {
+            self.roots = None;
+            for (handle, item) in self.items.drain() {
+                if item.collapsible != Collapsible::None {
+                    let expanded = self.expanded.contains(&handle);
+                    self.refreshing_expansion.insert(handle, expanded);
+                }
+            }
+            self.expanded.clear();
+            self.children.clear();
+            self.fetch_failed.clear();
+            return;
+        };
+        let mut removed = self.children.remove(parent).unwrap_or_default();
+        while let Some(child) = removed.pop() {
+            if let Some(descendants) = self.children.remove(&child) {
+                removed.extend(descendants);
+            }
+            self.fetch_failed.remove(&Some(child.clone()));
+            let expanded = self.expanded.remove(&child);
+            if self.items.remove(&child).is_some_and(|item| item.collapsible != Collapsible::None) {
+                self.refreshing_expansion.insert(child, expanded);
+            }
+        }
+    }
+
+    /// treeView.ts `doRefresh`: report a changed selection with the last active handle. Drop a missing focus
+    /// and anchor locally so a later item with the same handle does not inherit either.
+    pub fn finish_refresh(&mut self) -> Option<String> {
+        if !self.refreshing || !self.fetching.is_empty() {
+            return None;
+        }
+        self.refreshing = false;
+        self.refreshing_expansion.clear();
+        self.anchor.take_if(|handle| !self.items.contains_key(handle));
+        if let Some(removed) = self.focus.take_if(|handle| !self.items.contains_key(handle)) {
+            self.last_active = Some(removed);
+        }
+        if self.selection.iter().all(|handle| self.items.contains_key(handle)) {
+            return None;
+        }
+        Rc::make_mut(&mut self.selection).retain(|handle| self.items.contains_key(handle));
+        self.focus.as_ref().or(self.last_active.as_ref()).cloned()
     }
 
     /// checkbox.ts `setCheckbox`, then treeView.ts `setCascadingCheckboxUpdates` unless the extension manages its
@@ -268,6 +387,53 @@ mod tests {
         tree.set_children(Some("a"), vec![item("a/1", Some("a"), 0)]);
         let rows: Vec<_> = tree.rows().into_iter().map(|(item, depth)| (item.handle.clone(), depth)).collect();
         assert_eq!(rows, vec![("a".into(), 0), ("b".into(), 0), ("b/1".into(), 1), ("c".into(), 0)]);
+    }
+
+    #[test]
+    fn refreshing_a_parent_keeps_collapsed_children_until_their_handles_disappear() {
+        let mut tree = CustomTree::default();
+        let children = || vec![item("q", Some("p"), 2), item("r", Some("p"), 1)];
+        tree.set_children(None, vec![item("p", None, 2)]);
+        tree.set_children(Some("p"), children());
+        tree.expanded.remove("q");
+        tree.expanded.insert("r".into());
+        for parent in [Some("p"), None] {
+            tree.invalidate_children(parent);
+            if parent.is_none() {
+                tree.set_children(None, vec![item("p", None, 2)]);
+            }
+            tree.set_children(Some("p"), children());
+            assert_eq!(tree.missing_children(), ["r"]);
+            tree.set_children(Some("r"), Vec::new());
+            tree.finish_refresh();
+        }
+        tree.invalidate_children(Some("p"));
+        tree.set_children(Some("p"), Vec::new());
+        tree.finish_refresh();
+        tree.invalidate_children(Some("p"));
+        tree.set_children(Some("p"), children());
+        assert_eq!(tree.missing_children(), ["q"], "reused handles start with the provider's defaults");
+    }
+
+    #[test]
+    fn shift_replaces_the_anchors_run_and_skips_collapsed_children() {
+        let mut tree = CustomTree::default();
+        tree.set_children(None, vec![item("a", None, 0), item("b", None, 0), item("c", None, 1), item("d", None, 0), item("e", None, 0)]);
+        tree.set_children(Some("c"), vec![item("c/1", Some("c"), 0)]);
+        tree.change_selection("a", false);
+        tree.change_selection("d", false);
+        tree.change_selection("c", true);
+        assert_eq!(tree.selection.as_slice(), ["a", "c", "d"]);
+        tree.change_selection("e", true);
+        assert_eq!(tree.selection.as_slice(), ["a", "d", "e"]);
+        tree.change_selection("d", false);
+        tree.change_selection("b", true);
+        assert_eq!(tree.selection.as_slice(), ["a", "b", "c", "d"], "the unselected anchor joins its adjacent run");
+        tree.anchor = None;
+        tree.focus = Some("c".into());
+        tree.change_selection("d", true);
+        assert_eq!(tree.selection.as_slice(), ["c", "d"]);
+        assert_eq!(tree.anchor.as_deref(), Some("c"));
     }
 
     #[test]

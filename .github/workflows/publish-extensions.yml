@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - extensions/**
+      - '!extensions/builtin/**'
       - registry/**
       - port/tools/extensions/*.py
       - port/tools/extensions/registry.py.lock

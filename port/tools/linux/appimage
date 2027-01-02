@@ -24,7 +24,7 @@ if [[ ${BUNDLE_APPIMAGE:-0} == 1 ]]; then
   dir=$stage
   "$(dirname "$0")/bundle-appimage" "$dir" "$executable"
 fi
-sed "s/@@NAME@@/$executable/g" "$(dirname "$0")/AppRun" >"$apprun"
+sed -e "s/@@NAME@@/$executable/g" -e "s/@@ARCH@@/$arch/g" "$(dirname "$0")/AppRun" >"$apprun"
 curl -fsSL -o "$runtime" "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch"
 echo "$sum  $runtime" | sha256sum -c --quiet -
 # AppImageUpdate's GithubReleasesUpdateInformation::buildUrl selects a release before matching assets.

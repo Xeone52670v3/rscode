@@ -178,7 +178,11 @@ impl Workbench {
     pub(super) fn commenting_hover_moved(&mut self, line: Option<(u32, usize)>, cx: &mut Context<Self>) {
         if self.comments.commenting.hover_line != line {
             self.comments.commenting.hover_line = line;
-            cx.notify();
+            // Only a commenting range's lines show the hover (review.css `line-hover`): with none, a move from one line to
+            // the next changes nothing on screen and draws nothing.
+            if self.comments.commenting.ranges.iter().any(|controller| !controller.ranges.is_empty()) {
+                cx.notify();
+            }
         }
     }
 

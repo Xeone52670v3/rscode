@@ -30,7 +30,7 @@ pub mod serialize_html;
 pub mod shell_integration;
 pub mod skip_shell;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,6 +51,7 @@ pub struct ShellLaunchConfig {
     pub name: Option<String>,
     pub executable: PathBuf,
     pub args: Vec<String>,
+    pub injected_args: Option<Vec<String>>,
     pub cwd: PathBuf,
     pub env: HashMap<String, String>,
     pub icon: Option<String>,
@@ -112,7 +113,9 @@ pub struct TerminalInstance {
     /// `terminal.integrated.autoReplies` as last read, and its responders.
     auto_reply_setting: serde_json::Value,
     auto_responders: Vec<auto_replies::AutoResponder>,
-    launched: Instant,
+    pub(crate) launched: Instant,
+    #[cfg(any(target_os = "linux", test))]
+    pending_pastes: std::collections::VecDeque<PendingPaste>,
     /// `ProcessState.KilledByUser`: the kill command ended the process.
     pub killed_by_user: bool,
     pub shell_integration: ShellIntegration,
@@ -132,10 +135,29 @@ pub struct TerminalInstance {
     pub prompt_input: prompt_input::PromptInputModel,
     /// commandDetectionCapability.ts `commands`: the finished commands of this session, oldest first.
     pub commands: Vec<FinishedCommand>,
+    /// quickFixAddon.ts keeps the previous command's fixes across empty prompts.
+    pub(crate) last_nonempty_command: Option<usize>,
+    /// The cursor's logical row when the last quick fixes resolved.
+    quick_fix_marker: Option<i64>,
+    /// (Last surviving row, index in `commands`). The cursor can move up between commands.
+    /// The two ends give the commands lost to scrollback eviction and to a display erase.
+    marked_commands: BTreeSet<(i64, usize)>,
+    /// The logical row at the top of the buffer. Moving it shifts all markers at once.
+    command_origin: i64,
+    /// Oldest logical row that can still own a marker. Growing scrollback can expose
+    /// older rows that Ghostty kept on a page, but cannot restore their markers.
+    command_floor: i64,
+    #[cfg(test)]
+    erase_visits: usize,
+    /// The bytes of output that `commands` keep, and how many of the oldest keep none: a trim starts past them.
+    finished_output: usize,
+    trimmed_commands: usize,
     /// cwdDetectionCapability.ts `cwds`: each cwd once, the last one entered last.
     pub cwds: Vec<String>,
     /// The marks and output of the command being entered or run.
     current: FinishedCommand,
+    /// The CSI J scanner's state, kept across chunks the PTY split inside a sequence.
+    erase_scan: EraseScan,
     /// markNavigationAddon.ts `_currentMarker` and its temporary decoration.
     current_mark: marks::CurrentMark,
     pub navigation_highlight: Option<marks::NavigationHighlight>,
@@ -149,6 +171,46 @@ pub struct TerminalInstance {
     /// A handler from an earlier visit must not commit into this pane after a switch back.
     #[cfg(target_os = "macos")]
     pub ime_generation: u64,
+}
+
+/// Four pending commands retain at most four bounded selections and 1 MiB of
+/// subsequent input per terminal, including while a confirmation is open.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_PENDING_PASTES: usize = 4;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PASTE_INPUT_BUDGET: usize = 256 * 1024;
+
+/// At most one confirmation per earlier command in the bounded paste queue.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) type PasteConfirmations = Vec<std::ops::Range<Instant>>;
+
+/// One clipboard read, followed by the user input issued before the next read.
+/// The next paste may finish reading early, but waits for this one and its prompt.
+#[cfg(any(target_os = "linux", test))]
+struct PendingPaste {
+    read: futures::future::AbortHandle,
+    next: Option<futures::channel::oneshot::Sender<PasteConfirmations>>,
+    confirmations: PasteConfirmations,
+    /// None once pressure canceled this paste and released all the waiting input.
+    input: Option<Vec<PendingInput>>,
+    bytes: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum PendingInput {
+    Input(String),
+    SendText(String),
+    MouseMove(String),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PendingInput {
+    fn cost(&self) -> usize {
+        // Charge even empty messages, limiting replay to 512 events per paste.
+        match self {
+            Self::Input(data) | Self::SendText(data) | Self::MouseMove(data) => data.capacity().max(512),
+        }
+    }
 }
 
 /// The pump owns the receiving end for exactly one launch. Dropping its future also
@@ -173,7 +235,8 @@ pub struct TerminalStatus {
     pub tooltip: Option<std::borrow::Cow<'static, str>>,
 }
 
-/// `ITerminalCommand`: lines are absolute buffer lines, as `BufferPoint` counts them.
+/// `ITerminalCommand`: marker rows count from the start of the session. Resolve them
+/// through `TerminalInstance::command_row` before using them as buffer lines.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FinishedCommand {
     pub command: String,
@@ -181,6 +244,7 @@ pub struct FinishedCommand {
     pub exit_code: Option<i32>,
     /// Milliseconds since the Unix epoch when it finished.
     pub timestamp: u64,
+    /// The text between C and D as the process wrote it, less the alternate screen's and what `trim_output` dropped.
     pub output: String,
     /// The A (prompt start), B (command start), C (executed) and D (finished) lines.
     pub prompt_line: Option<i64>,
@@ -197,6 +261,78 @@ pub struct FinishedCommand {
     pub is_trusted: bool,
 }
 
+impl FinishedCommand {
+    fn lines_mut(&mut self) -> [&mut Option<i64>; 4] {
+        [&mut self.prompt_line, &mut self.command_line, &mut self.executed_line, &mut self.end_line]
+    }
+
+    fn last_line(&self) -> Option<i64> {
+        [self.prompt_line, self.command_line, self.executed_line, self.end_line].into_iter().flatten().max()
+    }
+
+    fn erase_lines(&mut self, erase: Erase, boundary: i64) {
+        match erase {
+            Erase::Display => {
+                for line in self.lines_mut() {
+                    *line = line.filter(|&row| row < boundary);
+                }
+            }
+            Erase::Scrollback => {
+                // Keep the logical C even below the disposal floor. Like a disposed
+                // executedMarker in terminalCommand.ts, it identifies a retained output
+                // tail. An absent C or one erased on the display has no such tail.
+                for line in [&mut self.prompt_line, &mut self.command_line, &mut self.end_line] {
+                    *line = line.filter(|&row| row >= boundary);
+                }
+            }
+        }
+    }
+}
+
+/// An erase the parser is about to apply: CSI `2J` (the display) or `3J` (the scrollback).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Erase {
+    Display,
+    Scrollback,
+}
+
+/// Ghostty accepts one parameter for ED. Extra parameters and subparameters leave the display intact. An ESC inside a
+/// string ends it or starts a new escape, so OSC, DCS and APC need no payload state here.
+#[derive(Clone, Copy, Default)]
+enum EraseScan {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    First(Erase),
+}
+
+impl EraseScan {
+    /// Yield the offset of each final J in this chunk. The PTY may split a CSI at any byte.
+    fn scan(&mut self, text: &str) -> impl Iterator<Item = (usize, Erase)> {
+        let skip = if matches!(self, Self::Ground) { text.find('\x1b').unwrap_or(text.len()) } else { 0 };
+        text.bytes().enumerate().skip(skip).filter_map(move |(offset, byte)| {
+            *self = match (*self, byte) {
+                (_, 0x1b) => Self::Escape,
+                // CAN and SUB cancel the sequence. Other controls can occur inside it.
+                (_, 0x18 | 0x1a) => Self::Ground,
+                (_, 0x00..=0x1f | 0x7f) => *self,
+                (Self::Escape, b'[') => Self::Csi,
+                (Self::Csi, b'0') => Self::Csi,
+                (Self::Csi, b'2') => Self::First(Erase::Display),
+                (Self::Csi, b'3') => Self::First(Erase::Scrollback),
+                (Self::First(erase), b'J') => {
+                    *self = Self::Ground;
+                    return Some((offset, erase));
+                }
+                // A private prefix, an intermediate or any other final disqualifies this CSI.
+                _ => Self::Ground,
+            };
+            None
+        })
+    }
+}
+
 /// What one chunk of process output did: its text (`onData`) and the shell integration events in stream order.
 pub struct Processed {
     pub text: String,
@@ -209,6 +345,9 @@ pub struct Processed {
 
 /// terminalProcessManager.ts `ErrorLaunchThresholdDuration`: an exit this soon after launch is a failed launch.
 const ERROR_LAUNCH_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// The raw output kept per cell of the scrollback: a character and its color sequences, the size of Ghostty's cell.
+const OUTPUT_BYTES_PER_CELL: usize = 8;
 
 impl TerminalInstance {
     pub fn new(id: u32, launch: ShellLaunchConfig, cols: u16, rows: u16, config: Config) -> (Self, Option<PtyReceiver>) {
@@ -245,6 +384,8 @@ impl TerminalInstance {
             auto_reply_setting: serde_json::Value::Null,
             auto_responders: Vec::new(),
             launched: Instant::now(),
+            #[cfg(any(target_os = "linux", test))]
+            pending_pastes: Default::default(),
             killed_by_user: false,
             shell_integration: ShellIntegration::new(nonce),
             utf8_tail: Vec::new(),
@@ -255,8 +396,18 @@ impl TerminalInstance {
             shell_type: None,
             prompt_input: prompt_input::PromptInputModel::default(),
             commands: Vec::new(),
+            last_nonempty_command: None,
+            quick_fix_marker: None,
+            marked_commands: BTreeSet::new(),
+            command_origin: 0,
+            command_floor: 0,
+            #[cfg(test)]
+            erase_visits: 0,
+            finished_output: 0,
+            trimmed_commands: 0,
             cwds: Vec::new(),
             current: FinishedCommand::default(),
+            erase_scan: EraseScan::default(),
             current_mark: marks::CurrentMark::Bottom,
             navigation_highlight: None,
             statuses: Vec::new(),
@@ -279,7 +430,8 @@ impl TerminalInstance {
         let (sender, receiver) = unbounded();
         let flow_control = FlowControl::new();
         let launch = &self.launch;
-        match Pty::spawn(&launch.executable, &launch.args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender, flow_control.clone()) {
+        let args = launch.injected_args.as_ref().unwrap_or(&launch.args);
+        match Pty::spawn(&launch.executable, args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender, flow_control.clone()) {
             Ok(pty) => {
                 self.pid = Some(pty.pid);
                 self.pty = Some(pty);
@@ -311,13 +463,26 @@ impl TerminalInstance {
         }
     }
 
+    /// Several panes share a focus handle. Leaving one cancels its pending selection reads
+    /// even if focus is back on that pane by the time the clipboard owner answers.
+    pub(crate) fn reset_input(&mut self) {
+        self.reset_ime();
+        #[cfg(any(target_os = "linux", test))]
+        for paste in &self.pending_pastes {
+            paste.read.abort();
+        }
+    }
+
     /// terminalInstance.ts `reuseTerminal`: the next process starts on a new line after `initial_text`, with input on
     /// again; the tab keeps its title and icon (`_staticTitle`, `_icon`) and shell integration its nonce.
     pub fn reuse(&mut self, launch: ShellLaunchConfig, initial_text: &str, colors: &colors::TerminalColors) -> Option<PtyReceiver> {
         self.term.release_render_hold();
         self.process(b"\n\x1b[G", colors);
         self.process(initial_text.as_bytes(), colors);
-        self.reset_ime();
+        // Keep the command history, but a delayed fix belongs to the previous process.
+        self.last_nonempty_command = None;
+        self.quick_fix_marker = None;
+        self.reset_input();
         self.osc99_sequences.clear();
         self.osc99 = Default::default();
         self.waiting_on_exit = false;
@@ -326,6 +491,8 @@ impl TerminalInstance {
         self.pid = None;
         self.killed_by_user = false;
         self.launched = Instant::now();
+        #[cfg(any(target_os = "linux", test))]
+        self.pending_pastes.clear();
         let previous = std::mem::take(&mut self.launch);
         self.launch = ShellLaunchConfig { name: previous.name, icon: previous.icon, color: previous.color, nonce: previous.nonce, ..launch };
         // terminalInstance.ts sets `initialText` on a reused terminal so terminalProcess.ts passes `conptyInheritCursor`.
@@ -376,13 +543,11 @@ impl TerminalInstance {
         }
         let mut shell_events = Vec::new();
         let mut fed = 0;
+        let input_state = self.prompt_input.state();
         let mut input_changed = false;
         let mut render_hold_released = false;
         for sequence in self.shell_integration.scan(&text) {
-            if self.shell_integration.executing() && sequence.start > fed {
-                self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..sequence.start].to_owned()));
-            }
-            render_hold_released |= self.feed(&text[fed..sequence.end], colors);
+            render_hold_released |= self.feed_output(&text[fed..sequence.end], sequence.start.saturating_sub(fed), &mut shell_events, colors);
             fed = sequence.end;
             if let Some(data) = sequence.payload.strip_prefix("99;") {
                 self.osc99_sequences.push(data.to_owned());
@@ -391,7 +556,7 @@ impl TerminalInstance {
                 self.clipboard_sequence(data);
             }
             let cursor = self.buffer_cursor();
-            let command_start = self.shell_integration.command_start_point();
+            let command_start = self.shell_integration.command_start_point(self.command_row(self.current.prompt_line), self.command_row(self.current.command_line));
             input_changed |= self.prompt_sequence(&sequence.payload, cursor);
             for event in self.shell_integration.handle(&sequence.payload, cursor) {
                 let event = match event {
@@ -408,10 +573,9 @@ impl TerminalInstance {
                 self.push_shell_event(&mut shell_events, event);
             }
         }
-        if self.shell_integration.executing() && fed < text.len() {
-            self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..].to_owned()));
-        }
-        render_hold_released |= self.feed(&text[fed..], colors);
+        render_hold_released |= self.feed_output(&text[fed..], text.len() - fed, &mut shell_events, colors);
+        // An erase can end input without an OSC command event.
+        input_changed |= self.prompt_input.state() != input_state;
         input_changed |= self.prompt_input.sync(&self.term);
         if input_changed && self.recording.is_some() {
             self.record(json!({ "type": "promptInputChange", "data": self.prompt_input.get_combined_string(false) }));
@@ -419,10 +583,26 @@ impl TerminalInstance {
         Processed { text, shell_events, input_changed, render_hold_released }
     }
 
+    /// Feeds `text` to the screen. While a command runs, the first `output` bytes are its output: the rest is the
+    /// sequence that ends the text. Returns what `feed` does.
+    fn feed_output(&mut self, text: &str, output: usize, events: &mut Vec<ShellEvent>, colors: &colors::TerminalColors) -> bool {
+        if !self.shell_integration.executing() || output == 0 {
+            return self.feed(text, colors);
+        }
+        let data = &text[..output];
+        let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let render_hold_released = self.feed(text, colors);
+        // terminalCommand.ts `getOutput` finds no line of vim's or less's screen in the buffer.
+        if !alternate || !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.keep_output(data);
+        }
+        events.push(ShellEvent::ExecutionData(data.to_owned()));
+        render_hold_released
+    }
+
     /// Keeps `commands` and `cwds` as the command and cwd detection capabilities do, then queues the event.
     fn push_shell_event(&mut self, events: &mut Vec<ShellEvent>, event: ShellEvent) {
         match &event {
-            ShellEvent::ExecutionData(data) => self.current.output.push_str(data),
             ShellEvent::CommandFinished(command) => {
                 let mut finished = std::mem::take(&mut self.current);
                 finished.command = command.command_line.clone();
@@ -431,16 +611,63 @@ impl TerminalInstance {
                 finished.exit_code = command.exit_code;
                 finished.timestamp = now_ms();
                 finished.duration = finished.executed_timestamp.map_or(0, |executed| finished.timestamp.saturating_sub(executed));
-                self.commands.push(finished);
+                finished.output.shrink_to_fit();
+                self.push_finished_command(finished);
             }
             ShellEvent::Cwd(cwd) => {
                 self.cwds.retain(|seen| seen != cwd);
                 self.cwds.push(cwd.clone());
             }
             ShellEvent::CommandExecuted(command) => self.current.command = command.command_line.clone(),
-            ShellEvent::CommandDetectionAdded => {}
+            ShellEvent::CommandDetectionAdded | ShellEvent::ExecutionData(_) => {}
         }
         events.push(event);
+    }
+
+    fn push_finished_command(&mut self, command: FinishedCommand) {
+        if !command.command.is_empty() {
+            self.last_nonempty_command = Some(self.commands.len());
+            self.quick_fix_marker = None;
+        }
+        if let Some(last) = command.last_line() {
+            self.marked_commands.insert((last, self.commands.len()));
+        }
+        self.finished_output += command.output.len();
+        self.commands.push(command);
+        self.trim_output();
+    }
+
+    fn keep_output(&mut self, data: &str) {
+        self.current.output.push_str(data);
+        // At twice the limit, so a trim moves no more bytes than came since the last one.
+        if self.current.output.len() / 2 > self.output_limit() {
+            self.trim_output();
+        }
+    }
+
+    /// The most raw output the commands keep together: what the full scrollback and the screen could hold.
+    fn output_limit(&self) -> usize {
+        let lines = self.term.max_history_size().saturating_add(self.term.screen_lines());
+        lines.saturating_mul(self.term.columns() * OUTPUT_BYTES_PER_CELL)
+    }
+
+    /// Drops the oldest output over the limit, as the scrollback drops its oldest lines.
+    fn trim_output(&mut self) {
+        let mut excess = (self.finished_output + self.current.output.len()).saturating_sub(self.output_limit());
+        while excess > 0 {
+            let finished = self.commands.get_mut(self.trimmed_commands);
+            let is_finished = finished.is_some();
+            let output = &mut finished.unwrap_or(&mut self.current).output;
+            let cut = output.ceil_char_boundary(excess.min(output.len()));
+            output.drain(..cut);
+            excess = excess.saturating_sub(cut);
+            // The running command fills its buffer again, and macOS caches each large block that a shrink frees.
+            if is_finished {
+                output.shrink_to_fit();
+                self.trimmed_commands += usize::from(output.is_empty());
+                self.finished_output -= cut;
+            }
+        }
     }
 
     /// The prompt input model's side of shellIntegrationAddon.ts: B starts the input, C and D end it, `P;Prompt=`
@@ -451,24 +678,25 @@ impl TerminalInstance {
             return false;
         }
         let mut args = pt.split(';');
+        let row = self.command_origin + cursor.line;
         match args.next() {
             Some("A") => {
-                self.current = FinishedCommand { prompt_line: Some(cursor.line), ..FinishedCommand::default() };
+                self.current = FinishedCommand { prompt_line: Some(row), ..FinishedCommand::default() };
                 false
             }
             Some("B") => {
-                self.current.command_line = Some(cursor.line);
+                self.current.command_line = Some(row);
                 self.prompt_input.command_start(&self.term, cursor)
             }
             Some("C") => {
-                self.current.executed_line = Some(cursor.line);
+                self.current.executed_line = Some(row);
                 self.current.executed_column = Some(cursor.column);
                 self.current.executed_timestamp.get_or_insert_with(now_ms);
                 self.prompt_input.command_executed();
                 true
             }
             Some("D") => {
-                self.current.end_line = Some(cursor.line);
+                self.current.end_line = Some(row);
                 self.prompt_input.command_finished();
                 true
             }
@@ -498,7 +726,29 @@ impl TerminalInstance {
         };
         self.term.set_default_colors(DefaultColors { palette: colors.palette.map(rgb), foreground: rgb(colors.foreground), background: rgb(colors.background), cursor: rgb(colors.cursor) });
         self.term.set_cell_size(self.cell_size.0 as u32, self.cell_size.1 as u32);
-        self.term.advance(text.as_bytes());
+        // Isolate J so the marker cut sees what the parser actually erased. A complete
+        // erase at an OSC 133 prompt can save the screen to scrollback (Ctrl+L).
+        let mut scan = self.erase_scan;
+        let bytes = text.as_bytes();
+        let mut fed = 0;
+        let mut previous = None;
+        for (offset, erase) in scan.scan(text) {
+            // The common unsplit CSI needs only one parser write.
+            let prefix = &bytes[fed..offset];
+            let start = if prefix.ends_with(b"\x1b[2") || prefix.ends_with(b"\x1b[3") { offset - 3 } else { offset };
+            if start == fed && previous == Some(erase) {
+                // Nothing has been written to the cleared rows since the preceding J.
+                // The parser still gets every CSI, without another eviction probe.
+                self.term.advance(&bytes[start..=offset]);
+            } else {
+                self.advance_output(&bytes[fed..start]);
+                self.advance_erase(&bytes[start..=offset], erase);
+            }
+            previous = Some(erase);
+            fed = offset + 1;
+        }
+        self.erase_scan = scan;
+        self.advance_output(&bytes[fed..]);
         let effects = self.term.take_effects();
         if !effects.pty_write.is_empty() {
             self.write_to_pty(effects.pty_write, Input::Reply);
@@ -508,6 +758,126 @@ impl TerminalInstance {
         }
         self.bell |= effects.bell;
         effects.render_hold_released
+    }
+
+    fn advance_erase(&mut self, bytes: &[u8], erase: Erase) {
+        let history = self.term.history_size();
+        if (erase == Erase::Scrollback && history == 0) || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.term.advance(bytes);
+            return;
+        }
+        match erase {
+            Erase::Display => {
+                let old_display = self.command_origin + history as i64;
+                // At most one screen can enter history. Track eviction only if that can
+                // exceed the limit, then cut at the first row still on the display.
+                if history + self.term.screen_lines() > self.term.max_history_size() {
+                    self.advance_output(bytes);
+                } else {
+                    self.term.advance(bytes);
+                }
+                // Ctrl+L can save the displayed prompt along with the completed commands.
+                // Its old B must yield to the redraw. A B already in history still anchors
+                // wrapped input, even when the history limit moved the origin during J.
+                if self.prompt_input.state() == prompt_input::PromptInputState::Input {
+                    self.current.erase_lines(erase, old_display);
+                }
+                self.erase_commands(erase, self.term.history_size() as i64);
+            }
+            Erase::Scrollback => {
+                self.term.advance(bytes);
+                let removed = history.saturating_sub(self.term.history_size());
+                if removed > 0 {
+                    self.erase_commands(erase, removed as i64);
+                }
+            }
+        }
+    }
+
+    fn advance_output(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.marked_commands.is_empty() && self.current.last_line().is_none()
+            && !matches!(self.current_mark, marks::CurrentMark::Line(_)) && self.navigation_highlight.is_none()
+        {
+            self.term.advance(bytes);
+            return;
+        }
+        let evicted = self.term.advance_with_eviction(bytes);
+        if evicted > 0 {
+            self.erase_commands(Erase::Scrollback, evicted as i64);
+        }
+    }
+
+    /// xterm.js markers follow the buffer and are disposed when their row falls off its top.
+    pub(crate) fn command_row(&self, marker: Option<i64>) -> Option<i64> {
+        marker.filter(|&row| row >= self.command_floor).map(|row| row - self.command_origin)
+    }
+
+    pub(crate) fn command_start_row(&self, command: &FinishedCommand) -> Option<i64> {
+        self.command_row(command.prompt_line).or_else(|| self.command_row(command.command_line))
+    }
+
+    /// Keep indices stable for terminal_output_to_host and open menus and pickers. A
+    /// scroll shifts every surviving row via the shared origin, even for a command
+    /// straddling the cut. Only visit records whose last marker was actually erased.
+    fn erase_finished_commands(&mut self, erase: Erase, boundary: i64) {
+        loop {
+            let (_, index) = match erase {
+                Erase::Display if self.marked_commands.last().is_some_and(|&(row, _)| row >= boundary) => self.marked_commands.pop_last().unwrap(),
+                Erase::Scrollback if self.marked_commands.first().is_some_and(|&(row, _)| row < boundary) => self.marked_commands.pop_first().unwrap(),
+                _ => break,
+            };
+            #[cfg(test)]
+            {
+                self.erase_visits += 1;
+            }
+            let command = &mut self.commands[index];
+            command.erase_lines(erase, boundary);
+            if let Some(last) = command.last_line().filter(|&row| row >= self.command_floor) {
+                self.marked_commands.insert((last, index));
+            }
+        }
+    }
+
+    /// commandDetectionCapability.ts `_clearCommandsInViewport`: CSI 2J erases the visible
+    /// rows. CSI 3J drops scrollback, shifting the surviving markers up by that many rows.
+    fn erase_commands(&mut self, erase: Erase, history: i64) {
+        let boundary = self.command_origin + history;
+        if erase == Erase::Scrollback {
+            self.command_origin = boundary;
+            self.command_floor = self.command_floor.max(boundary);
+        } else {
+            self.quick_fix_marker = self.quick_fix_marker.filter(|&row| row < boundary);
+        }
+        self.erase_finished_commands(erase, boundary);
+        self.current.erase_lines(erase, boundary);
+        self.prompt_input.move_command_start(self.command_row(self.current.command_line));
+        match erase {
+            Erase::Display => {
+                if matches!(self.current_mark, marks::CurrentMark::Line(line) if line >= history) {
+                    self.current_mark = marks::CurrentMark::Bottom;
+                }
+                // The highlight goes with the rows it covers, whatever mark anchored it; a highlight
+                // spanning the boundary keeps its scrollback rows.
+                self.navigation_highlight = self.navigation_highlight.take().and_then(|highlight| {
+                    let rows = highlight.rows;
+                    (*rows.start() < history).then(|| marks::NavigationHighlight { rows: *rows.start()..=(*rows.end()).min(history - 1), ..highlight })
+                });
+            }
+            Erase::Scrollback => {
+                self.current_mark = match self.current_mark {
+                    marks::CurrentMark::Line(line) if line >= history => marks::CurrentMark::Line(line - history),
+                    marks::CurrentMark::Line(_) => marks::CurrentMark::Top,
+                    mark => mark,
+                };
+                self.navigation_highlight = self.navigation_highlight.take().and_then(|highlight| {
+                    let rows = highlight.rows;
+                    (rows.end() >= &history).then(|| marks::NavigationHighlight { rows: (*rows.start()).max(history) - history..=*rows.end() - history, ..highlight })
+                });
+            }
+        }
     }
 
     /// ClipboardAddon's `_setOrReportClipboard`: `?` queries the clipboard, anything else is base64 text for it.
@@ -584,7 +954,9 @@ impl TerminalInstance {
     }
 
     pub fn exited(&mut self, code: Option<i32>) {
-        self.reset_ime();
+        self.reset_input();
+        #[cfg(any(target_os = "linux", test))]
+        self.pending_pastes.clear();
         self.exit_code = Some(code);
         self.pty = None;
     }
@@ -603,16 +975,123 @@ impl TerminalInstance {
         }
     }
 
-    /// `sendText` and typed input: the terminal follows the input (xterm.js `scrollOnUserInput`).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn has_pending_paste(&self) -> bool {
+        !self.pending_pastes.is_empty()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn paste_overflowed(&self) -> bool {
+        self.pending_pastes.front().is_some_and(|paste| paste.input.is_none())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn can_queue_paste(&self) -> bool {
+        self.pending_pastes.len() < MAX_PENDING_PASTES && !self.paste_overflowed()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn queue_paste(&mut self, read: futures::future::AbortHandle) -> Option<futures::channel::oneshot::Receiver<PasteConfirmations>> {
+        let turn = self.pending_pastes.back_mut().map(|previous| {
+            let (next, turn) = futures::channel::oneshot::channel();
+            previous.next = Some(next);
+            turn
+        });
+        self.pending_pastes.push_back(PendingPaste { read, next: None, confirmations: Vec::new(), input: Some(Vec::new()), bytes: 0 });
+        turn
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn replay_input(&mut self, input: PendingInput) {
+        match input {
+            PendingInput::Input(data) => self.input_now(&data),
+            PendingInput::SendText(text) => self.send_text_now(&text),
+            PendingInput::MouseMove(report) => self.write_input_now(&report),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn queue_input(&mut self, input: PendingInput) {
+        let paste = self.pending_pastes.back_mut().expect("a clipboard read is pending");
+        let Some(buffer) = &mut paste.input else { return self.replay_input(input) };
+        let motion = matches!(input, PendingInput::MouseMove(_));
+        if motion && matches!(buffer.last(), Some(PendingInput::MouseMove(_))) {
+            paste.bytes -= buffer.pop().unwrap().cost();
+        }
+        if input.cost() <= PASTE_INPUT_BUDGET - paste.bytes {
+            paste.bytes += input.cost();
+            buffer.push(input);
+            return;
+        }
+        if motion {
+            return;
+        }
+        // A producer can keep calling sendText even behind a modal prompt. Cancel
+        // the clipboard operations before releasing keys, preserving their order.
+        // Keep the command slots until their futures retire so a late answer cannot
+        // consume a new queue or deliver the canceled paste.
+        for index in 0..self.pending_pastes.len() {
+            let paste = &mut self.pending_pastes[index];
+            paste.read.abort();
+            for entry in paste.input.take().unwrap_or_default() {
+                self.replay_input(entry);
+            }
+        }
+        self.replay_input(input);
+    }
+
+    /// Only user input waits for clipboard data. Terminal protocol replies keep their
+    /// own flow-control budget and can still answer the process while a paste is pending.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn finish_paste(&mut self, confirmation: Option<std::ops::Range<Instant>>) -> bool {
+        let Some(paste) = self.pending_pastes.pop_front() else { return false };
+        let input = paste.input.unwrap_or_default();
+        let had_input = !input.is_empty();
+        for entry in input {
+            self.replay_input(entry);
+        }
+        if let Some(confirmation) = confirmation {
+            for waiting in &mut self.pending_pastes {
+                waiting.confirmations.push(confirmation.clone());
+            }
+        }
+        if let Some(next) = paste.next && let Some(waiting) = self.pending_pastes.front_mut() {
+            let _ = next.send(std::mem::take(&mut waiting.confirmations));
+        }
+        had_input
+    }
+
+    /// Typed input: the terminal follows the input (xterm.js `scrollOnUserInput`).
     pub fn input(&mut self, data: &str) {
+        #[cfg(any(target_os = "linux", test))]
+        if self.has_pending_paste() {
+            return self.queue_input(PendingInput::Input(data.to_owned()));
+        }
+        self.input_now(data);
+    }
+
+    fn input_now(&mut self, data: &str) {
         self.cursor_initialized = true;
         self.current_mark = marks::CurrentMark::Bottom;
+        self.write_input_now(data);
+        self.follow_input(data);
+    }
+
+    /// Hover reports still reach the process and recorder without acting as typed text.
+    pub(crate) fn write_input(&mut self, data: &str) {
+        #[cfg(any(target_os = "linux", test))]
+        if self.has_pending_paste() {
+            return self.queue_input(PendingInput::MouseMove(data.to_owned()));
+        }
+        self.write_input_now(data);
+    }
+
+    fn write_input_now(&mut self, data: &str) {
         if self.recording.is_some() {
             self.record(json!({ "type": "input", "data": data }));
         }
         self.last_input_event = Some(data.to_owned());
         self.write_to_pty(data.as_bytes().to_vec(), Input::User);
-        self.follow_input(data);
     }
 
     /// `record` of Record Terminal Session: the event goes to the recording, if one runs.
@@ -638,8 +1117,16 @@ impl TerminalInstance {
         if should_execute && !text.ends_with('\r') {
             text.push('\r');
         }
+        #[cfg(any(target_os = "linux", test))]
+        if self.has_pending_paste() {
+            return self.queue_input(PendingInput::SendText(text));
+        }
+        self.send_text_now(&text);
+    }
+
+    fn send_text_now(&mut self, text: &str) {
         self.write_to_pty(text.as_bytes().to_vec(), Input::User);
-        self.sent_text(&text);
+        self.sent_text(text);
     }
 
     /// terminal.notification.contribution.ts writeToProcess uses sendText(data, false).
@@ -661,8 +1148,18 @@ impl TerminalInstance {
     /// process asked for them, unless `ignoreBracketedPasteMode` (Clipboard.ts `paste`: `bracketedPasteMode &&
     /// ignoreBracketedPasteMode !== true`).
     pub fn paste(&mut self, text: &str, ignore_bracketed_paste_mode: bool) {
-        let data = paste_data(text, self.term.mode().contains(TermMode::BRACKETED_PASTE) && !ignore_bracketed_paste_mode);
+        let data = self.encode_paste(text, ignore_bracketed_paste_mode);
         self.input(&data);
+    }
+
+    /// Only the clipboard paste at the front of the queue precedes the buffered input.
+    pub(crate) fn paste_at_front(&mut self, text: &str, ignore_bracketed_paste_mode: bool) {
+        let data = self.encode_paste(text, ignore_bracketed_paste_mode);
+        self.input_now(&data);
+    }
+
+    fn encode_paste(&self, text: &str, ignore_bracketed_paste_mode: bool) -> String {
+        paste_data(text, self.term.mode().contains(TermMode::BRACKETED_PASTE) && !ignore_bracketed_paste_mode)
     }
 
     /// Answers the OSC 52 queries with the clipboard's text.
@@ -689,7 +1186,8 @@ impl TerminalInstance {
         if self.term.columns() == cols as usize && self.term.screen_lines() == rows as usize {
             return false;
         }
-        self.term.resize(cols, rows);
+        let change = self.term.resize(cols, rows);
+        self.apply_history_change(change);
         if let Some(pty) = &self.pty {
             pty.resize(cols, rows);
         }
@@ -750,8 +1248,28 @@ impl TerminalInstance {
 
     /// xterm.js `clear`: the cursor's line becomes the buffer's first and the scrollback goes.
     pub fn clear(&mut self) {
+        // The synthetic sequences below abort any sequence the PTY split at the parser; the scanner
+        // forgets it too, so its continuation in the next chunk is not read as a completed erase.
+        self.erase_scan = EraseScan::default();
         self.term.release_render_hold();
         let cursor = self.term.cursor().point;
+        // On the alternate screen the sequences below clear that screen only; the normal
+        // screen's rows survive underneath, so its command lines, mark and highlight stay,
+        // as they do for a PTY erase there.
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            // xtermTerminal.ts `clearBuffer` clears every finished command and keeps the prompt
+            // on the cursor's line, which becomes the buffer's first.
+            self.erase_finished_commands(Erase::Display, 0);
+            self.quick_fix_marker = None;
+            self.current_mark = marks::CurrentMark::Bottom;
+            self.navigation_highlight = None;
+            let kept = self.command_origin + self.term.history_size() as i64 + cursor.line.0 as i64;
+            self.command_origin = self.command_floor;
+            for line in self.current.lines_mut() {
+                *line = (*line == Some(kept)).then_some(self.command_origin);
+            }
+            self.prompt_input.move_command_start(self.command_row(self.current.command_line));
+        }
         self.scroll(Scroll::Bottom);
         // SU (no scrollback in a full scroll region), ED 3 and CUP, as xterm.js `clear` moves the lines.
         let lines = cursor.line.0;
@@ -762,7 +1280,28 @@ impl TerminalInstance {
 
     /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`, `vtExtensions`) changed.
     pub fn configure(&mut self, config: Config) {
-        self.term.set_options(config);
+        let change = self.term.set_options(config);
+        self.apply_history_change(change);
+    }
+
+    fn apply_history_change(&mut self, change: ghostty_vt::HistoryChange) {
+        if change.evicted > 0 {
+            self.erase_commands(Erase::Scrollback, change.evicted as i64);
+        }
+        let added = change.restored as i64;
+        if added == 0 {
+            return;
+        }
+        // The extra rows precede the old buffer. Keep the disposal floor fixed, even
+        // for an older prompt whose command's D marker survived the previous cut.
+        self.command_origin -= added;
+        self.prompt_input.move_command_start(self.command_row(self.current.command_line));
+        if let marks::CurrentMark::Line(line) = &mut self.current_mark {
+            *line += added;
+        }
+        if let Some(highlight) = &mut self.navigation_highlight {
+            highlight.rows = *highlight.rows.start() + added..=*highlight.rows.end() + added;
+        }
     }
 
     pub fn scroll(&mut self, scroll: Scroll) {
@@ -938,12 +1477,16 @@ pub enum PasteCheck {
 /// not run; the rest asks. A boolean is the legacy form (`true` is `auto`), anything else is `auto`.
 pub fn check_paste(text: &str, bracketed: bool, warning: &serde_json::Value) -> PasteCheck {
     // `text.split(/\r?\n/)`: a CR goes only with the LF after it.
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    let last = lines.len() - 1;
-    for line in &mut lines[..last] {
+    // Keep only the preview. A clipboard full of newlines otherwise allocates
+    // a slice descriptor per byte before we can ask for confirmation.
+    let mut lines = text.split('\n');
+    let mut preview: Vec<_> = lines.by_ref().take(PASTE_PREVIEW_LINES).collect();
+    let count = preview.len() + lines.count();
+    let terminated = (count - 1).min(preview.len());
+    for line in &mut preview[..terminated] {
         *line = line.strip_suffix('\r').unwrap_or(line);
     }
-    if lines.len() == 1 {
+    if count == 1 {
         return PasteCheck::Paste(text.to_owned());
     }
     let warning = match warning {
@@ -958,11 +1501,11 @@ pub fn check_paste(text: &str, bracketed: bool, warning: &serde_json::Value) -> 
         if bracketed {
             return PasteCheck::Paste(text.to_owned());
         }
-        if lines.len() == 2 && lines[1].chars().all(crate::fuzzy_scorer::is_js_whitespace) {
-            return PasteCheck::Paste(lines[0].to_owned());
+        if count == 2 && preview[1].chars().all(crate::fuzzy_scorer::is_js_whitespace) {
+            return PasteCheck::Paste(preview[0].to_owned());
         }
     }
-    PasteCheck::Ask { count: lines.len(), preview: lines.into_iter().take(PASTE_PREVIEW_LINES).map(str::to_owned).collect() }
+    PasteCheck::Ask { count, preview: preview.into_iter().map(str::to_owned).collect() }
 }
 
 /// terminalClipboard.ts `text.replace(/\r?\n/g, '')`: the text of a "Paste as one line".
@@ -991,7 +1534,7 @@ pub fn paste_prompt(count: usize, preview: &[String]) -> (String, String) {
     let mut detail = crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#preview"), "Preview:").into_owned();
     for line in preview.iter().take(PASTE_PREVIEW_LINES) {
         detail.push('\n');
-        if line.encode_utf16().count() <= PASTE_PREVIEW_LINE_LENGTH {
+        if line.encode_utf16().take(PASTE_PREVIEW_LINE_LENGTH + 1).count() <= PASTE_PREVIEW_LINE_LENGTH {
             detail.push_str(line);
             continue;
         }

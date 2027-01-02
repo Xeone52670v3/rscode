@@ -25,7 +25,7 @@ pub fn increment_file_name(name: &str, is_folder: bool, naming: IncrementalNamin
         let extension = if is_folder { "" } else { extname(name) };
         let prefix = &name[..name.len() - extension.len()];
         // name copy 5(.txt) => name copy 6(.txt), name copy(.txt) => name copy 2(.txt)
-        static SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.+ copy)( \d+)?$").unwrap());
+        static SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.+ copy)( [0-9]+)?$").unwrap());
         if let Some(captures) = SUFFIX.captures(prefix) {
             let copy = &captures[1];
             let number = captures.get(2).map_or(1., |number| parse_int(number.as_str().trim_start()));
@@ -39,11 +39,12 @@ pub fn increment_file_name(name: &str, is_folder: bool, naming: IncrementalNamin
         return format!("{prefix} copy{extension}");
     }
 
-    static SUFFIX_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(.*[\.\-_])(\d+)(\..*)$").unwrap());
-    static PREFIX_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)([\.\-_].*)(\..*)$").unwrap());
-    static PREFIX_FILE_NO_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)(\..*)$").unwrap());
-    static TRAILING_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)$").unwrap());
-    static PREFIX_FOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)(.*)$").unwrap());
+    // `[0-9]`, since JavaScript's `\d` is ASCII only.
+    static SUFFIX_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(.*[\.\-_])([0-9]+)(\..*)$").unwrap());
+    static PREFIX_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9]+)([\.\-_].*)(\..*)$").unwrap());
+    static PREFIX_FILE_NO_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9]+)(\..*)$").unwrap());
+    static TRAILING_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9]+)$").unwrap());
+    static PREFIX_FOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]+)(.*)$").unwrap());
     let last_dot = name.rfind('.');
     if !is_folder {
         // file.1.txt => file.2.txt
@@ -236,6 +237,8 @@ mod tests {
             ("test.js copy 5", true, "test.js copy 6"),
             ("test copy 0", true, "test copy"),
             ("test copy 1", true, "test copy 2"),
+            // JavaScript's `\d` is ASCII only.
+            ("test copy ２.js", false, "test copy ２ copy.js"),
         ];
         for (name, is_folder, expected) in cases {
             assert_eq!(increment_file_name(name, is_folder, IncrementalNaming::Simple), expected, "{name}");
@@ -276,6 +279,12 @@ mod tests {
             ("9007199254740992.test", true, "9007199254740992.test.1"),
             ("001.test", true, "002.test"),
             ("1-test", true, "2-test"),
+            // JavaScript's `\d` is ASCII only.
+            ("資料１.txt", false, "資料１.1.txt"),
+            ("test.٣.js", false, "test.٣.1.js"),
+            ("१", false, "१1"),
+            ("१ test", true, "१ test.1"),
+            ("test１", true, "test１.1"),
         ];
         for (name, is_folder, expected) in cases {
             assert_eq!(increment_file_name(name, is_folder, IncrementalNaming::Smart), expected, "{name}");

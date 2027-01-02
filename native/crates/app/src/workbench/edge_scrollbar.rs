@@ -9,6 +9,7 @@ use gpui::{Axis, Bounds, Context, Div, Hitbox, MouseButton, MouseDownEvent, Mous
 use serde_json::json;
 
 use super::Workbench;
+use super::editor_view::ScrollTarget;
 use super::list_scroll::ListId;
 use crate::editor::Scrollbar;
 
@@ -29,6 +30,7 @@ struct EdgeTrack {
     track: Bounds<Pixels>,
     probe: Hitbox,
     bar: Scrollbar,
+    editor: Option<ScrollTarget>,
 }
 
 #[derive(Default)]
@@ -45,10 +47,29 @@ pub(super) fn at_window_edge(track: Bounds<Pixels>, window: &Window) -> bool {
 impl Workbench {
     /// Notes `target`'s track as it paints at the window's edge, or forgets it.
     pub(super) fn note_edge_track(&mut self, target: EdgeTarget, track: Option<(Bounds<Pixels>, Hitbox, Scrollbar)>) {
+        self.set_edge_track(target, track, None);
+    }
+
+    /// Keep a single slot per group and kind of track, with the editor that supplied its geometry.
+    pub(super) fn note_editor_edge_track(&mut self, editor: ScrollTarget, overview: bool, track: Option<(Bounds<Pixels>, Hitbox, Scrollbar)>) {
+        let target = if overview { EdgeTarget::DiffOverview(editor.group) } else { EdgeTarget::Editor(editor.group) };
+        self.set_edge_track(target, track, Some(editor));
+    }
+
+    fn set_edge_track(&mut self, target: EdgeTarget, track: Option<(Bounds<Pixels>, Hitbox, Scrollbar)>, editor: Option<ScrollTarget>) {
+        if !self.modern_ui() {
+            return;
+        }
         match track {
-            Some((track, probe, bar)) => drop(self.edge_scrollbars.tracks.insert(target, EdgeTrack { track, probe, bar })),
+            Some((track, probe, bar)) => drop(self.edge_scrollbars.tracks.insert(target, EdgeTrack { track, probe, bar, editor })),
             None => drop(self.edge_scrollbars.tracks.remove(&target)),
         }
+    }
+
+    /// Disabling the modern UI removes the gutter without a pointer-leave event (edgeScrollbar.ts disposal).
+    pub(super) fn clear_edge_scrollbars(&mut self, cx: &mut Context<Self>) {
+        self.set_edge_hover(None, cx);
+        self.edge_scrollbars.tracks.clear();
     }
 
     /// The window's right card margin and the cards' border beside the parts at the right edge.
@@ -101,7 +122,7 @@ impl Workbench {
 
     fn set_target_edge_hover(&mut self, target: EdgeTarget, hovered: bool, cx: &mut Context<Self>) {
         match target {
-            EdgeTarget::Editor(_) | EdgeTarget::DiffOverview(_) => self.set_editor_edge_hover(hovered, cx),
+            EdgeTarget::Editor(group) | EdgeTarget::DiffOverview(group) => self.set_editor_edge_hover(group, hovered, cx),
             EdgeTarget::List(list) => self.set_list_edge_hover(list, hovered, cx),
             EdgeTarget::Terminal(id) => self.set_terminal_edge_hover(id, hovered, cx),
         }
@@ -113,17 +134,16 @@ impl Workbench {
         let edge = &self.edge_scrollbars.tracks[&target];
         let (offset, bar) = (f32::from(y - edge.track.top()), edge.bar);
         match target {
-            EdgeTarget::Editor(group) | EdgeTarget::DiffOverview(group) => {
-                if group != self.editors.id {
-                    self.focus_group(group, window, cx);
+            EdgeTarget::Editor(_) | EdgeTarget::DiffOverview(_) => {
+                if let Some(editor) = edge.editor {
+                    self.press_scrollbar(editor, Axis::Vertical, offset, f32::from(y), window, cx);
                 }
-                self.press_scrollbar(Axis::Vertical, offset, f32::from(y), cx);
             }
             EdgeTarget::List(list) => {
                 let scroll_by_page = self.setting("workbench.list.scrollByPage") == json!(true);
                 self.press_list_scrollbar(list, Axis::Vertical, bar, offset, f32::from(y), scroll_by_page, cx);
             }
-            EdgeTarget::Terminal(id) => self.press_terminal_scrollbar(id, offset, f32::from(y), cx),
+            EdgeTarget::Terminal(id) => self.press_terminal_scrollbar(id, offset, f32::from(y), window, cx),
         }
     }
 }

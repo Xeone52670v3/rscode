@@ -638,9 +638,13 @@ impl Workbench {
     /// `KeybindingsSearchWidget._onKeyDown` of a modifier key going down: GPUI reports it as a modifiers change, not a
     /// keystroke, so the recorders see it here. The modifiers held so far make an incomplete chord (`ctrl`,
     /// `ctrl+shift`) that the next key replaces; a modifier going up records nothing, as upstream listens to keydown only.
-    pub(super) fn keybindings_editor_modifiers_changed(&mut self, modifiers: gpui::Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn keybindings_editor_modifiers_changed(&mut self, event: &gpui::ModifiersChangedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.modifiers;
         let held = std::mem::replace(&mut self.keybindings_editor.held, modifiers);
-        // Only the recorders take a modifier: a press anywhere else returns before building a chord.
+        // A focus snapshot updates what is held without recording a press in either widget.
+        if event.is_snapshot {
+            return;
+        }
         let editor = &self.keybindings_editor;
         if !editor.define_focus.is_focused(window) && !editor.search_focus.is_focused(window) {
             return;
@@ -1473,6 +1477,7 @@ impl Workbench {
         let source = self.source_cell(entry, index, row_active, highlight, cx);
         div()
             .id(("keybinding-row", index))
+            .debug_selector(move || format!("keybinding-row-{index}"))
             .h(px(height))
             .flex()
             .items_center()
@@ -1495,6 +1500,8 @@ impl Workbench {
                     && let Some(entry) = workbench.keybindings_editor.entries.get(index).cloned()
                 {
                     workbench.define_keybinding(entry, false, window, cx);
+                    // The press would focus the table around the row and take the focus from the define widget.
+                    window.prevent_default();
                 }
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event, window, cx| workbench.show_keybinding_context_menu(index, event, window, cx)))

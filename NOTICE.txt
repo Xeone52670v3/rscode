@@ -26,7 +26,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-The landing page in site/ follows the layout and styles of poo's landing page (github.com/morajabi/poo), under the MIT License below.
+The buttons, footer and base styles in site/ follow poo's landing page (github.com/morajabi/poo), under the MIT License below.
 
 poo
 Copyright (c) 2026 Mo Rajabi

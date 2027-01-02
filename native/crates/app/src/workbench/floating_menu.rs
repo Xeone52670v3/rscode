@@ -28,31 +28,35 @@ impl Workbench {
     /// overlayWidgets.ts `BOTTOM_RIGHT_CORNER`: right of both scrollbars and the minimap, above twice the
     /// horizontal scrollbar; the widget is 28px high with one action, 26px with more.
     pub(super) fn floating_menu(&self, editor: &OpenEditor, height: f32, minimap_width: f32, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let actions = self.floating_menu_actions(editor, window);
+        // The editor draws this every frame; most windows have no EditorContent item to evaluate a context for.
+        if !self.is_user_keybindings(editor) && !self.menus.iter().any(|item| item.menu == MenuId::EditorContent) {
+            return None;
+        }
+        let context = self.key_context(window);
+        let actions = self.floating_menu_actions(editor, &context);
         let widget_height = if actions.len() == 1 { 28. } else { 26. };
-        let widget = self.floating_toolbar("floating-menu", actions, editor.document().uri(), window, cx)?;
+        let widget = self.floating_toolbar("floating-menu", actions, editor.document().uri(), &context, cx)?;
         let viewport = self.editors.viewport;
         Some(widget.right(px(2. * viewport.vertical_scrollbar_width + minimap_width)).top(px(height - widget_height - 2. * viewport.horizontal_scrollbar_height)).into_any_element())
     }
 
     /// multiDiffEditor.ts `MultiDiffEditorContentMenuOverlay` over the diffs' root, shown while the menu has actions;
     /// style.css `.multi-diff-root-floating-menu`: 28px from the right (`spacing-size280`), 24px from the bottom.
-    pub(super) fn multi_diff_floating_menu(&self, context: &crate::contextkey::KeyContext, resource: serde_json::Value, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn multi_diff_floating_menu(&self, context: &crate::contextkey::KeyContext, resource: serde_json::Value, cx: &mut Context<Self>) -> Option<AnyElement> {
         let actions = self.content_menu_actions(MenuId::MultiDiffEditorContent, context);
         let single = actions.len() == 1;
-        let widget = self.floating_toolbar("multi-diff-floating-menu", actions, resource, window, cx)?;
+        let widget = self.floating_toolbar("multi-diff-floating-menu", actions, resource, context, cx)?;
         // The reference's `.monaco-toolbar` over the diffs is 26px high, not 22px as in an editor: 30px with the padding.
         Some(widget.when(!single, |widget| widget.h(px(30.))).right(px(28.)).bottom(px(24.)).into_any_element())
     }
 
     /// The absolutely placed toolbar of `actions`, none without actions; the caller places it.
-    fn floating_toolbar(&self, id: &'static str, actions: Vec<FloatingAction>, resource: serde_json::Value, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+    fn floating_toolbar(&self, id: &'static str, actions: Vec<FloatingAction>, resource: serde_json::Value, context: &crate::contextkey::KeyContext, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
         if actions.is_empty() {
             return None;
         }
         let single = actions.len() == 1;
         let widget_height = if single { 28. } else { 26. };
-        let context = self.key_context(window);
         let mut widget = div()
             .id(id)
             .debug_selector(move || id.into())
@@ -73,7 +77,7 @@ impl Workbench {
             widget = widget.px(px(4.)).py(px(2.)).overflow_hidden().shadow(vec![BoxShadow { color: rgba(0x00000024).into(), offset: point(px(0.), px(0.)), blur_radius: px(12.), spread_radius: px(0.), inset: false }]);
         }
         for (index, action) in actions.into_iter().enumerate() {
-            let keybinding = self.keybindings.resolver.lookup_primary_keybinding(&action.command, &context).map(|item| keybindings::label(&item.keybinding));
+            let keybinding = self.keybindings.resolver.lookup_primary_keybinding(&action.command, context).map(|item| keybindings::label(&item.keybinding));
             widget = widget.child(self.floating_menu_action(action, keybinding, index, single, high_contrast, resource.clone(), cx));
         }
         Some(widget)
@@ -81,16 +85,12 @@ impl Workbench {
 
     /// Define Keybinding over the user keybindings.json (its `when` is the profile's keybindings resource), then the
     /// menu's commands; submenus and separators are left out of the primary group.
-    pub(super) fn floating_menu_actions(&self, editor: &OpenEditor, window: &Window) -> Vec<FloatingAction> {
+    pub(super) fn floating_menu_actions(&self, editor: &OpenEditor, context: &crate::contextkey::KeyContext) -> Vec<FloatingAction> {
         let mut actions = Vec::new();
         if self.is_user_keybindings(editor) {
-            actions.push(FloatingAction { command: DEFINE_KEYBINDING_COMMAND.into(), title: "Define Keybinding".into(), enabled: true });
+            actions.push(FloatingAction { command: DEFINE_KEYBINDING_COMMAND.into(), title: crate::nls::localize_key(Some("vs/workbench/contrib/preferences/browser/preferences.contribution#defineKeybinding.start"), "Define Keybinding").into(), enabled: true });
         }
-        // The editor draws this every frame; most windows have no EditorContent item to evaluate a context for.
-        if !self.menus.iter().any(|item| item.menu == MenuId::EditorContent) {
-            return actions;
-        }
-        actions.extend(self.content_menu_actions(MenuId::EditorContent, &self.key_context(window)));
+        actions.extend(self.content_menu_actions(MenuId::EditorContent, context));
         actions
     }
 
@@ -114,7 +114,7 @@ impl Workbench {
             _ => None,
         };
         let tooltip = match &keybinding {
-            Some(keybinding) => format!("{} ({keybinding})", action.title),
+            Some(keybinding) => crate::nls::localize_args("vs/platform/keybinding/common/abstractKeybindingService#keybindingLabel", "{0} ({1})", &[&action.title, keybinding]),
             None => action.title.clone(),
         };
         let label: Div = match &codicon {

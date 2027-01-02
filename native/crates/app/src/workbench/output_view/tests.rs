@@ -11,9 +11,11 @@ use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
 use crate::commands::Outcome;
+use crate::editor::{EditReason, Position};
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::output::OUTPUT_SCHEME;
+use crate::output::filter::{Level, parse_log_entries};
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
 
@@ -328,6 +330,138 @@ fn filters_hide_log_entries(cx: &mut TestAppContext) {
     cx.run_until_parked();
     run(&workbench, cx, "workbench.actions.workbench.panel.output.toggle.debug");
     assert_eq!(shown_text(&workbench, cx).unwrap().1, format!("{log}2025-01-01 10:00:00.003 [info] more\n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An append can go on in the last line and in the last entry, which it shows, hides or ends.
+#[gpui::test]
+fn an_append_goes_on_in_the_last_entry(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, dir) = open(cx);
+    let file = dir.join("1-hello.log");
+    let header = "2025-01-01 10:00:00.000 [info] ";
+    let mut text = format!("{header}keep a\n{header}b");
+    std::fs::write(&file, &text).unwrap();
+    let id = request(&workbench, cx, "MainThreadOutputService", "$register", json!(["hello", { "scheme": "file", "path": file }, null, "pub.ext"]));
+    request(&workbench, cx, "MainThreadOutputService", "$reveal", json!([id, true]));
+    workbench.update(cx, |workbench, cx| {
+        workbench.output.filters.set_text("keep,!drop");
+        workbench.output_filters_changed(cx);
+    });
+    let mut append = |added: &str| {
+        text.push_str(added);
+        std::fs::write(&file, &text).unwrap();
+        request(&workbench, cx, "MainThreadOutputService", "$update", json!([id, 1]));
+        let matches = workbench.read_with(cx, |workbench, _| workbench.output_editor().unwrap().text_decorations.iter().map(|decoration| decoration.start).collect::<Vec<_>>());
+        (shown_text(&workbench, cx).unwrap().1, matches)
+    };
+    let at = Position::new;
+    let a = format!("{header}keep a");
+    assert_eq!(append(" kee"), (a.clone(), vec![at(0, 31)]));
+    assert_eq!(append("p\n"), (format!("{a}\n{header}b keep\n"), vec![at(0, 31), at(1, 33)]), "the last line goes on");
+    assert_eq!(append("  drop\n"), (format!("{a}\n"), vec![at(0, 31)]), "the shown entry gets an excluded line");
+    assert_eq!(append("2025-01-01 10:0"), (a.clone(), vec![at(0, 31)]), "a cut header is a line of the hidden entry");
+    assert_eq!(append("0:00.000 [info] keep c\n"), (format!("{a}\n{header}keep c\n"), vec![at(0, 31), at(3, 31)]), "and then an entry of its own");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// xorshift, as in brackets/edits/tests.rs.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % end as u64) as usize
+    }
+}
+
+/// `FilterController.filterIncremental`: after any change the hidden lines and the matches are the ones the whole text
+/// gives. Appends end anywhere, a header included.
+#[gpui::test]
+fn appends_filter_as_the_whole_text_does(cx: &mut TestAppContext) {
+    const PIECES: [&str; 13] = ["2025-01-01 10:00:00.000 [info] ", "2025-01-01 10:00:00.000 [debug] [git] ", "2025-01-01 10:00:00.000 [error] ", "foo", "BAR", "b\u{e4}r", " ", "x", "\n", "\n", "\n", "\n", "\r\n"];
+    const FILTERS: [&str; 6] = ["", "foo", "!bar", "foo,!bar", "bar,x,b\u{e4}r", "!x"];
+    // The first line of a plain text and of a log, which every filter shows: a view without a line panics.
+    let first = ["foo b\u{e4}r\n".to_owned(), format!("{0}foo b\u{e4}r\n{0}", PIECES[2])];
+    let (workbench, cx, _receiver, dir) = open(cx);
+    let files = ["1-one.log", "2-two.log"].map(|name| dir.join(name));
+    let ids = files.each_ref().map(|file| {
+        std::fs::write(file, &first[0]).unwrap();
+        request(&workbench, cx, "MainThreadOutputService", "$register", json!(["hello", { "scheme": "file", "path": file }, null, "pub.ext"])).as_str().unwrap().to_owned()
+    });
+    let mut random = Random(2654435761);
+    // What the channel's writer has not written yet.
+    let mut pending = [String::new(), String::new()];
+    let mut shown = 0;
+    let mut checked = [0, 0];
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.show_output_channel(&ids[0], true, window, cx);
+        for step in 0..1500 {
+            let operation = random.below(40);
+            let channel = if random.below(8) == 0 { 1 - shown } else { shown };
+            let id = &ids[shown];
+            let mut log = std::fs::OpenOptions::new().append(true).open(&files[channel]).unwrap();
+            let written = log.metadata().unwrap().len();
+            let end = super::document_end(&workbench.output_editor().unwrap().document().lines);
+            match operation {
+                // Clear then append, and Replace.
+                0 | 1 => {
+                    let clear = operation == 0 && workbench.output.filters.include.is_empty();
+                    if clear {
+                        workbench.update_output_channel(&ids[channel], 3, Some(written), cx);
+                    }
+                    std::io::Write::write_all(&mut log, first[random.below(2)].as_bytes()).unwrap();
+                    workbench.update_output_channel(&ids[channel], if clear { 1 } else { 2 }, Some(written), cx);
+                }
+                2 => {
+                    shown = 1 - shown;
+                    workbench.show_output_channel(&ids[shown], true, window, cx);
+                }
+                // An extension's workspace edit, or filters that change while another channel is the active one: the next append filters.
+                3 => drop(workbench.editors.model_mut(OUTPUT_SCHEME, Path::new(id)).unwrap().execute_edits(vec![(Position::new(0, 0), end, first[random.below(2)].clone(), false)], None, EditReason::ApplyEdits)),
+                4..8 => {
+                    let filters = &mut workbench.output.filters;
+                    match random.below(4) {
+                        0 => *filters.level_mut(Level::Debug) ^= true,
+                        1 => *filters.level_mut(Level::Info) ^= true,
+                        2 => filters.toggle_category(&format!("{id}:git")),
+                        _ => filters.set_text(FILTERS[random.below(FILTERS.len())]),
+                    }
+                    if operation == 4 {
+                        workbench.output.active = None;
+                    }
+                    workbench.output_filters_changed(cx);
+                    workbench.output.active = Some(id.clone());
+                }
+                _ => {
+                    for _ in 0..random.below(6) {
+                        pending[channel].push_str(PIECES[random.below(PIECES.len())]);
+                    }
+                    let cut = random.below(pending[channel].chars().count() + 1);
+                    let added: String = pending[channel].chars().take(cut).collect();
+                    pending[channel].drain(..added.len());
+                    std::io::Write::write_all(&mut log, added.as_bytes()).unwrap();
+                    workbench.update_output_channel(&ids[channel], 1, None, cx);
+                }
+            }
+            if matches!(operation, 3 | 4) {
+                std::fs::OpenOptions::new().append(true).open(&files[shown]).and_then(|mut log| std::io::Write::write_all(&mut log, b"foo")).unwrap();
+                workbench.update_output_channel(&ids[shown], 1, None, cx);
+            }
+
+            let editor = workbench.output_editor().unwrap();
+            let lines = &editor.document().lines;
+            let entries = parse_log_entries(lines);
+            let (hidden, matches) = workbench.output.filters.compute(lines, &entries, &ids[shown]);
+            let expected: Vec<bool> = (0..lines.len()).map(|line| hidden.iter().any(|range| range.contains(&line))).collect();
+            let actual: Vec<bool> = (0..lines.len()).map(|line| editor.folding.is_hidden(line)).collect();
+            assert_eq!(actual, expected, "step {step}, operation {operation}: {lines:#?}");
+            assert_eq!(editor.text_decorations.iter().map(|decoration| decoration.start..decoration.end).collect::<Vec<_>>(), matches, "step {step}, operation {operation}: {lines:#?}");
+            checked[usize::from(entries.is_empty())] += usize::from(!hidden.is_empty() && !matches.is_empty());
+        }
+    });
+    assert!(checked.iter().all(|&steps| steps > 50), "steps with hidden lines and matches, in logs and in plain texts: {checked:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

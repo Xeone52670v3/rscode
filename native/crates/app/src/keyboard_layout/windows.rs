@@ -47,9 +47,23 @@ fn read_layout_info() -> Value {
 }
 
 /// `GetKeyMapImpl`: per DOM code with a Windows scan code, its virtual key (`VKeyToStr`) and four characters.
+/// Cached by the calling thread's HKL. Null means a pending dead key deferred the read. The caller must retry
+/// before recording the new layout as installed.
 pub fn current_raw_mapping() -> Value {
+    static READ: Mutex<Option<(usize, Value)>> = Mutex::new(None);
+    // SAFETY: reads the calling thread's active layout handle.
+    let layout = unsafe { GetKeyboardLayout(0) } as usize;
+    let mut read = READ.lock().expect("the layout cache lock is never poisoned");
+    if let Some((cached, mapping)) = read.as_ref()
+        && *cached == layout
+    {
+        return mapping.clone();
+    }
     // SAFETY: a table lookup of the calling thread's layout.
     let clear_scan_code = unsafe { MapVirtualKeyW(VK_DECIMAL.into(), MAPVK_VK_TO_VSC) };
+    if has_pending_dead_key(clear_scan_code) {
+        return Value::Null;
+    }
     let mut result = Map::new();
     for (code, scan_code) in WINDOWS_SCAN_CODES {
         // SAFETY: as above.
@@ -66,41 +80,61 @@ pub fn current_raw_mapping() -> Value {
             }),
         );
     }
-    Value::Object(result)
+    let mapping = Value::Object(result);
+    *read = Some((layout, mapping.clone()));
+    mapping
+}
+
+/// Probes whether the thread's keyboard state currently holds a pending dead key without modifying it.
+/// With flag `0x4` and an all-zero key state, `VK_DECIMAL` yields 1 UTF-16 unit on a clean layout; any other
+/// count (e.g. 2 for an uncombinable dead key plus decimal separator, or -1) indicates a pending dead key.
+fn has_pending_dead_key(clear_scan_code: u32) -> bool {
+    let mut chars = [0u16; 5];
+    // SAFETY: flag 0x4 tells ToUnicode not to modify keyboard state; buffers match the passed lengths.
+    let count = unsafe { ToUnicode(VK_DECIMAL.into(), clear_scan_code, [0u8; 256].as_ptr(), chars.as_mut_ptr(), 4, 0x4) };
+    is_pending_dead_key_probe(count)
+}
+
+fn is_pending_dead_key_probe(count: i32) -> bool {
+    count != 1
 }
 
 /// `GetStrFromKeyPress`: the characters the key types with `modifiers` held, a dead key's own character, none for a
-/// control character; then `ClearKeyboardBuffer` presses NumpadDecimal until the dead key state is gone.
+/// control character. Uses flag `0x4` (Windows 10 1607+) so keyboard state is not mutated; only clears if the OS
+/// ignored `0x4` and left a dead key pending from this call.
 fn key_press_text(key_code: u32, modifiers: &[u16], clear_scan_code: u32) -> String {
     let mut state = [0u8; 256];
     for modifier in modifiers {
         state[usize::from(*modifier)] |= 0x80;
     }
     let mut chars = [0u16; 5];
-    // SAFETY: a table lookup, then ToUnicode reads the 256 key states and writes at most 4 units of the 5.
+    // SAFETY: a table lookup, then ToUnicode with flag 0x4 (do not change keyboard state on Windows 10 1607+)
+    // reads the 256 key states and writes at most 4 units of the 5.
     let mut count = unsafe {
         let scan_code = MapVirtualKeyW(key_code, MAPVK_VK_TO_VSC);
-        ToUnicode(key_code, scan_code, state.as_ptr(), chars.as_mut_ptr(), 4, 0)
+        ToUnicode(key_code, scan_code, state.as_ptr(), chars.as_mut_ptr(), 4, 0x4)
     };
     let control = |unit: u16| char::from_u32(unit.into()).is_some_and(is_control);
     if count == -1 {
+        if has_pending_dead_key(clear_scan_code) {
+            let mut clear = [0u16; 5];
+            for _ in 0..8 {
+                // SAFETY: clears the dead-key state created by this call when the OS ignored flag 0x4.
+                let cleared = unsafe { ToUnicode(VK_DECIMAL.into(), clear_scan_code, [0u8; 256].as_ptr(), clear.as_mut_ptr(), 4, 0) };
+                if cleared >= 0 {
+                    break;
+                }
+            }
+        }
         if chars[0] == 0 || control(chars[0]) {
             return String::new();
         }
         count = 1;
     }
-    let mut clear = [0u16; 5];
-    loop {
-        // SAFETY: as above, with no key held.
-        let cleared = unsafe { ToUnicode(VK_DECIMAL.into(), clear_scan_code, [0u8; 256].as_ptr(), clear.as_mut_ptr(), 4, 0) };
-        if cleared >= 0 {
-            break;
-        }
-    }
     if count <= 0 || (count == 1 && control(chars[0])) {
         return String::new();
     }
-    String::from_utf16_lossy(&chars[..count as usize])
+    String::from_utf16_lossy(&chars[..(count as usize).min(chars.len())])
 }
 
 /// The virtual key of a character GPUI names (`VkKeyScanW` on the thread's layout) and whether it needs Shift; none
@@ -188,4 +222,28 @@ mod vkeys {
         (VK_EXSEL, "VK_EXSEL"), (VK_EREOF, "VK_EREOF"), (VK_PLAY, "VK_PLAY"), (VK_ZOOM, "VK_ZOOM"), (VK_NONAME, "VK_NONAME"),
         (VK_PA1, "VK_PA1"), (VK_OEM_CLEAR, "VK_OEM_CLEAR"),
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_key_probe_flags_non_single_unit_results() {
+        assert!(!is_pending_dead_key_probe(1));
+        assert!(is_pending_dead_key_probe(2));
+        assert!(is_pending_dead_key_probe(-1));
+        assert!(is_pending_dead_key_probe(0));
+    }
+
+    #[test]
+    fn raw_mapping_reads_space_and_key_a() {
+        let mapping = current_raw_mapping();
+        assert_eq!(mapping["Space"]["value"], " ");
+        // fr.win.ts: the physical KeyA is VK_Q on AZERTY. The runner's input language is not fixed.
+        // SAFETY: a table lookup of the calling thread's layout, with no pointers.
+        let key = unsafe { MapVirtualKeyW(0x001e, MAPVK_VSC_TO_VK) };
+        assert_ne!(key, 0);
+        assert_eq!(mapping["KeyA"]["vkey"], vkey_name(key));
+    }
 }

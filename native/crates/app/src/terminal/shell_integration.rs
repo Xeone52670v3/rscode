@@ -67,9 +67,9 @@ pub struct ShellIntegration {
     pub has_command_detection: bool,
     /// `ShellIntegrationStatus.VSCode`: a VS Code (`633`) sequence came.
     pub vscode: bool,
-    /// The partial command (`PartialTerminalCommand`).
-    prompt_start: Option<BufferPoint>,
-    command_start: Option<BufferPoint>,
+    /// The instance owns the A and B rows, which can move or disappear on an erase.
+    /// Remember B until D even if its row goes, so the command still finishes.
+    command_start_column: Option<usize>,
     command_line: Option<(String, bool)>,
     /// The line read from the buffer at execution when no E sequence set one, with its confidence.
     buffer_command_line: Option<(String, u8)>,
@@ -162,7 +162,7 @@ impl ShellIntegration {
         };
         let arg = |index: usize| args.get(index).copied();
         match command {
-            "A" => self.prompt_start(cursor),
+            "A" => self.ensure_command_detection(),
             "B" => self.command_start(cursor),
             "C" => self.command_executed(),
             "D" => self.command_finished(arg(0).and_then(|code| code.parse().ok())),
@@ -189,7 +189,7 @@ impl ShellIntegration {
         let command = parts.next().unwrap_or_default();
         let args: Vec<&str> = parts.collect();
         match command {
-            "A" => self.prompt_start(cursor),
+            "A" => self.ensure_command_detection(),
             "B" => self.command_start(cursor),
             "C" => self.command_executed(),
             "D" => self.command_finished(if args.len() == 1 { args[0].parse().ok() } else { None }),
@@ -205,15 +205,9 @@ impl ShellIntegration {
         vec![ShellEvent::CommandDetectionAdded]
     }
 
-    fn prompt_start(&mut self, cursor: BufferPoint) -> Vec<ShellEvent> {
-        let events = self.ensure_command_detection();
-        self.prompt_start = Some(cursor);
-        events
-    }
-
     fn command_start(&mut self, cursor: BufferPoint) -> Vec<ShellEvent> {
         let events = self.ensure_command_detection();
-        self.command_start = Some(cursor);
+        self.command_start_column = Some(cursor.column);
         self.executed = false;
         events
     }
@@ -250,11 +244,10 @@ impl ShellIntegration {
         if !self.executed {
             events.extend(self.command_executed());
         }
-        if self.command_start.is_some() {
+        if self.command_start_column.is_some() {
             events.push(ShellEvent::CommandFinished(self.current_command(exit_code)));
         }
-        self.prompt_start = None;
-        self.command_start = None;
+        self.command_start_column = None;
         self.command_line = None;
         self.buffer_command_line = None;
         self.executed = false;
@@ -272,14 +265,14 @@ impl ShellIntegration {
         Command { command_line, confidence, is_trusted, cwd: self.cwd.clone(), exit_code }
     }
 
-    /// Where the typed command line starts and whether a buffer read can be `medium` confidence (a prompt
-    /// start was seen and the command does not start at the left-most column).
-    pub fn command_start_point(&self) -> Option<(BufferPoint, bool)> {
+    /// Read from the live B marker only without an E sequence. Medium confidence
+    /// also needs a surviving prompt and a command past the leftmost column.
+    pub fn command_start_point(&self, prompt_line: Option<i64>, command_line: Option<i64>) -> Option<(BufferPoint, bool)> {
         if self.command_line.is_some() {
             return None;
         }
-        let start = self.command_start?;
-        Some((start, self.prompt_start.is_some() && start.column > 0))
+        let start = BufferPoint { line: command_line?, column: self.command_start_column? };
+        Some((start, prompt_line.is_some() && start.column > 0))
     }
 
     fn update_cwd(&mut self, value: &str) -> Vec<ShellEvent> {

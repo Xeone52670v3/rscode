@@ -68,7 +68,7 @@ impl Workbench {
                 let runtime = Rc::downgrade(&runtime);
                 let registration = self.commands.register(id, move |workbench, _, _, cx| {
                     if !workbench.workspace_trust.is_trusted() {
-                        return Outcome::error("Trust the workspace to run WebAssembly commands.");
+                        return Outcome::error(crate::nls::localize_args("rscode/workbench/extensions#trustForWasm", "Trust the workspace to run WebAssembly commands.", &[]));
                     }
                     let Some(runtime) = runtime.upgrade() else {
                         return Outcome::error("Extension disposed");

@@ -17,6 +17,9 @@ use serde_json::Value;
 
 const INDEX: &str = include_str!(concat!(env!("OUT_DIR"), "/nls_index.tsv"));
 
+/// The messages of this VS Code release that Microsoft's packs lack, by language, module and key.
+const PACK_GAPS: &str = include_str!("nls/pack-gaps.json");
+
 static TRANSLATIONS: OnceLock<HashMap<String, String>> = OnceLock::new();
 static CONTENTS: OnceLock<Value> = OnceLock::new();
 
@@ -24,9 +27,31 @@ static CONTENTS: OnceLock<Value> = OnceLock::new();
 pub fn init(nls: &Nls) {
     let main = nls.translations.get("vscode").and_then(Value::as_str);
     let Some(text) = main.and_then(|path| std::fs::read_to_string(path).ok()) else { return };
-    let Ok(pack) = serde_json::from_str::<Value>(&text) else { return };
-    let _ = TRANSLATIONS.set(translations_from(INDEX, &pack["contents"]));
-    let _ = CONTENTS.set(pack["contents"].clone());
+    let Some(contents) = pack_contents(&text, &nls.language) else { return };
+    let _ = TRANSLATIONS.set(translations_from(INDEX, &contents));
+    let _ = CONTENTS.set(contents);
+}
+
+/// The `contents` of a translation file with the gaps of `language` filled; none in a file that is no such object.
+fn pack_contents(text: &str, language: &str) -> Option<Value> {
+    let mut pack = serde_json::from_str::<Value>(text).ok()?;
+    let mut contents = pack.get_mut("contents")?.take();
+    fill_gaps(&mut contents, language);
+    Some(contents)
+}
+
+/// Adds the texts of `PACK_GAPS` for `language`, RSCode's own messages among them; a text the pack has stays.
+fn fill_gaps(contents: &mut Value, language: &str) {
+    // Raw: the file has 13 languages and the window shows one.
+    let gaps: HashMap<&str, &serde_json::value::RawValue> = serde_json::from_str(PACK_GAPS).expect("pack-gaps.json is valid");
+    let (Some(gaps), Some(contents)) = (gaps.get(language), contents.as_object_mut()) else { return };
+    let gaps: HashMap<String, serde_json::Map<String, Value>> = serde_json::from_str(gaps.get()).expect("pack-gaps.json is valid");
+    for (module, texts) in gaps {
+        let Some(translated) = contents.entry(module).or_insert_with(|| serde_json::json!({})).as_object_mut() else { continue };
+        for (key, text) in texts {
+            translated.entry(key).or_insert(text);
+        }
+    }
 }
 
 /// English message to translation; the first module translating a message wins.
@@ -65,6 +90,15 @@ fn unescape(literal: &str) -> String {
         }
     }
     text
+}
+
+/// platform.ts `Language.isDefaultVariant`: the workbench shows English.
+pub fn is_default_variant() -> bool {
+    #[cfg(test)]
+    if test_pack::CONTENTS.with_borrow(Option::is_some) {
+        return false;
+    }
+    CONTENTS.get().is_none()
 }
 
 /// `localize` of the call `key` (`module#key`) names: the pack's text for it, else `english`; with no key, the
@@ -179,9 +213,19 @@ pub fn localize_in<'a>(scope: &str, english: &'a str) -> Cow<'a, str> {
 }
 
 fn scoped<'a>(contents: &'a Value, scope: &str, english: &'a str) -> Cow<'a, str> {
-    match crate::command_palette::REFERENCE["nlsKeys"][scope][english].as_str() {
+    match crate::command_palette::REFERENCE["nlsKeys"][scope][english].as_str().or_else(|| on_demand_view_key(scope, english)) {
         Some(key) => keyed(contents, key, english),
         None => Cow::Borrowed(english),
+    }
+}
+
+/// The titles of the views VS Code registers on demand, which the reference's dump does not have.
+fn on_demand_view_key(scope: &str, english: &str) -> Option<&'static str> {
+    match (scope, english) {
+        ("workbench.explorer.fileView", "Folders") => Some("vs/workbench/contrib/files/browser/explorerViewlet#folders"),
+        ("workbench.notebook.variables", "Notebook Variables") => Some("vs/workbench/contrib/notebook/browser/contrib/notebookVariables/notebookVariables#notebookVariables"),
+        ("workbench.panel.comments", "Comments") => Some("vs/workbench/contrib/comments/browser/commentsTreeViewer#comments.view.title"),
+        _ => None,
     }
 }
 
@@ -305,6 +349,13 @@ pub mod test_pack {
     pub fn set(contents: Value) -> impl Drop {
         CONTENTS.set(Some(Rc::new(contents)));
         Reset
+    }
+
+    /// The texts of `PACK_GAPS` for `language`, as the `contents` of a pack.
+    pub fn gaps(language: &str) -> Value {
+        let mut contents = serde_json::json!({});
+        super::fill_gaps(&mut contents, language);
+        contents
     }
 
     struct Reset;

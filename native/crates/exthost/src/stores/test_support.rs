@@ -41,14 +41,35 @@ pub fn serve_gallery(entries: Vec<(String, Value)>) -> String {
 
 /// `serve_gallery` with the body of every request it answered.
 pub fn serve_logged_gallery(entries: Vec<(String, Value)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let url = serve_answers(move |_, body| {
+        let query = body.to_lowercase();
+        log.lock().unwrap().push(query.clone());
+        let searched = |id: &str| id.split_once('.').is_some_and(|(_, name)| query.contains(&format!("\"{name}\"")));
+        let named: Vec<&Value> = entries.iter().filter(|(id, _)| query.contains(id.as_str()) || searched(id)).map(|(_, entry)| entry).collect();
+        Answer::Body(json!({ "results": [{ "extensions": named, "resultMetadata": [{ "metadataType": "ResultCount", "metadataItems": [{ "name": "TotalCount", "count": named.len() }] }] }] }).to_string().into_bytes())
+    });
+    (url, requests)
+}
+
+/// What `serve_answers` sends for a request. `Cut` closes the connection in the middle of the body.
+pub enum Answer {
+    Body(Vec<u8>),
+    NotFound,
+    Cut,
+}
+
+/// An HTTP server on localhost that answers each request from its path and its body.
+pub fn serve_answers(answer: impl Fn(&str, &str) -> Answer + Send + 'static) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let log = requests.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
             let mut length = 0;
             loop {
                 let mut line = String::new();
@@ -64,16 +85,16 @@ pub fn serve_logged_gallery(entries: Vec<(String, Value)>) -> (String, Arc<Mutex
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            let query = String::from_utf8_lossy(&body).to_lowercase();
-            log.lock().unwrap().push(query.clone());
-            let searched = |id: &str| id.split_once('.').is_some_and(|(_, name)| query.contains(&format!("\"{name}\"")));
-            let named: Vec<&Value> = entries.iter().filter(|(id, _)| query.contains(id.as_str()) || searched(id)).map(|(_, entry)| entry).collect();
-            let body = json!({ "results": [{ "extensions": named, "resultMetadata": [{ "metadataType": "ResultCount", "metadataItems": [{ "name": "TotalCount", "count": named.len() }] }] }] }).to_string();
-            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            reader.into_inner().write_all(reply.as_bytes()).unwrap();
+            let (status, length, body) = match answer(request.split(' ').nth(1).unwrap_or_default(), &String::from_utf8_lossy(&body)) {
+                Answer::Body(body) => ("200 OK", body.len(), body),
+                Answer::NotFound => ("404 Not Found", 0, Vec::new()),
+                Answer::Cut => ("200 OK", 100, b"{".to_vec()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+            reader.into_inner().write_all(&[head.as_bytes(), &body].concat()).unwrap();
         }
     });
-    (url, requests)
+    url
 }
 
 /// A URL where nothing answers.

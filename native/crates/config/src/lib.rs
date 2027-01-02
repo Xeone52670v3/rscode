@@ -4,6 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(test))]
+#[macro_use(eprintln)]
+extern crate stdio;
+
 pub mod configuration;
 pub mod debuggers;
 pub mod external_terminal;

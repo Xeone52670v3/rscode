@@ -38,6 +38,33 @@ fn linux_machine_reads_proc() {
     assert!(!machine.release.is_empty());
 }
 
+/// `sdl_data` is declared 12 bytes, which a name longer than 6 leaves too short for a MAC address.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_link_address_is_read_inside_its_record() {
+    let record = |name: &str, address: &[u8]| {
+        let mut bytes = vec![0, libc::AF_LINK as u8, 0, 0, 0, name.len() as u8, address.len() as u8, 0];
+        bytes.extend(name.bytes());
+        bytes.extend(address);
+        bytes[0] = bytes.len() as u8;
+        bytes
+    };
+    let mac = [2, 0, 0, 0, 0, 1];
+    assert_eq!(link_address(&record("en0", &mac)), Some(&mac[..]));
+    assert_eq!(link_address(&record("bridge0", &mac)), Some(&mac[..]));
+    assert_eq!(link_address(&record("lo0", &[])), Some(&[][..]));
+    // The stated lengths end one byte after the record.
+    let bytes = record("bridge0", &mac);
+    assert_eq!(link_address(&bytes[..bytes.len() - 1]), None);
+    assert_eq!(link_address(&bytes[..4]), None);
+
+    // `network_interfaces` reads a record by its `sa_len`: this one is a byte longer than `sockaddr_dl`.
+    assert_eq!(bytes.len(), size_of::<libc::sockaddr_dl>() + 1);
+    // SAFETY: the vectors hold the `sa_len` bytes their records state.
+    let (bridge, loopback) = unsafe { (link_mac(bytes.as_ptr().cast()), link_mac(record("lo0", &[]).as_ptr().cast())) };
+    assert_eq!((bridge.as_deref(), loopback), (Some("02:00:00:00:00:01"), None));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_machine_reads_the_registry_memory_and_adapters() {

@@ -46,6 +46,10 @@ fn configure_args(key: &str) -> Value {
 
 type CopyData = Shared<Task<Option<Value>>>;
 
+/// Each provider's answer as the host cached it for the resolve: its handle and the list's cache id
+/// (`edits[0]._cacheId[0]`), what the result's `dispose` releases.
+type CachedLists = Vec<(u64, Value)>;
+
 #[derive(Default)]
 pub(super) struct PasteEdits {
     /// `_currentCopyOperation`: the handle written into the clipboard metadata and each provider's prepared data
@@ -55,8 +59,8 @@ pub(super) struct PasteEdits {
     operation: Option<Task<()>>,
     pub(super) progress: Option<InlineProgress>,
     widget: Option<PostEditWidget>,
-    /// The edits the Paste As pick shows, with the ranges they replace.
-    pick: Option<(Vec<PasteEdit>, Vec<(Position, Position)>)>,
+    /// The edits the Paste As pick shows, with the ranges they replace and the lists they came from.
+    pick: Option<(Vec<PasteEdit>, Vec<(Position, Position)>, CachedLists)>,
     /// What a cancelled paste falls back to: the clipboard text and its metadata.
     fallback: Option<(String, Value)>,
     /// The dotted `dnd-target` marker while files are dragged over the text with Shift.
@@ -91,6 +95,8 @@ struct PostEditWidget {
     active: usize,
     /// The post-drop widget (`dropWidgetVisible`, "Show drop options...") rather than the post-paste one.
     drop: bool,
+    /// `editSessionOwner.take()`: the widget keeps the providers' lists for the edit it may switch to.
+    lists: CachedLists,
 }
 
 /// `PastePreference`.
@@ -146,8 +152,18 @@ impl Workbench {
     }
 
     fn clear_paste_widget(&mut self, cx: &mut Context<Self>) {
-        if self.paste_edits.widget.take().is_some() {
+        if let Some(widget) = self.paste_edits.widget.take() {
+            self.release_edits(widget.lists, widget.drop);
             cx.notify();
+        }
+    }
+
+    /// The `dispose` of a provider's paste or drop result in mainThreadLanguageFeatures.ts: the host drops the list
+    /// it cached for the resolve.
+    fn release_edits(&self, lists: CachedLists, drop: bool) {
+        let method = if drop { "$releaseDocumentOnDropEdits" } else { "$releasePasteEdits" };
+        for (handle, cache_id) in lists {
+            self.host.send("ExtHostLanguageFeatures", method, vec![json!(handle), cache_id]);
         }
     }
 
@@ -212,6 +228,9 @@ impl Workbench {
         let ranges: Vec<(Position, Position)> = selections.iter().map(|selection| (selection.start(), selection.end())).collect();
         let range_dtos: Vec<Value> = ranges.iter().map(|(start, end)| range_dto(&editor.document().lines, *start, *end)).collect();
         self.clear_paste_widget(cx);
+        if let Some((_, _, lists)) = self.paste_edits.pick.take() {
+            self.release_edits(lists, false);
+        }
         let text = text.to_owned();
         let paste_as = preference.is_some();
         let trigger_kind = if paste_as { 1 } else { 0 };
@@ -257,15 +276,16 @@ impl Workbench {
                 for ((handle, _), answer) in supported.iter().zip(&answers) {
                     edits.extend(answer.as_array().into_iter().flatten().map(|dto| paste_edit(Some(*handle), dto)));
                 }
+                let lists = cached_lists(supported.iter().map(|(handle, _)| *handle).zip(&answers));
                 if text_provider {
                     edits.push(default_text_edit(&text));
                 }
                 edits = filter_by_preference(sort_by_yield_to(edits), preference.as_ref());
                 let still = workbench.editors.active().is_some_and(|editor| editor.model_id == model_id && editor.text_model().version_id == version_id && editor.selections == selections);
                 if !still {
-                    return;
+                    return workbench.release_edits(lists, false);
                 }
-                workbench.finish_paste(edits, ranges, preference, window, cx);
+                workbench.finish_paste(edits, ranges, preference, lists, window, cx);
             });
         });
         self.paste_edits.operation = Some(operation);
@@ -277,15 +297,17 @@ impl Workbench {
     }
 
     /// The edits are in: Paste As shows a pick (or takes the first for a preference), a paste applies the
-    /// preferred edit unless only the default text edit is left.
-    fn finish_paste(&mut self, edits: Vec<PasteEdit>, ranges: Vec<(Position, Position)>, preference: Option<Preference>, window: &mut Window, cx: &mut Context<Self>) {
+    /// preferred edit unless only the default text edit is left. The lists go once their edit is applied, unless the
+    /// pick or the widget still needs them.
+    fn finish_paste(&mut self, edits: Vec<PasteEdit>, ranges: Vec<(Position, Position)>, preference: Option<Preference>, lists: CachedLists, window: &mut Window, cx: &mut Context<Self>) {
         let fallback = self.paste_edits.fallback.take();
         self.paste_edits.operation = None;
         if matches!(preference, Some(Preference::Any)) && !edits.is_empty() {
-            return self.show_paste_as_pick(edits, ranges, window, cx);
+            return self.show_paste_as_pick(edits, ranges, lists, window, cx);
         }
         if let Some(preference) = &preference {
             let Some(edit) = edits.into_iter().next() else {
+                self.release_edits(lists, false);
                 let kind = match preference {
                     Preference::Only(kind) => kind.clone(),
                     Preference::Preferences(kinds) if kinds.is_empty() => crate::nls::localize_key(Some("vs/editor/contrib/dropOrPasteInto/browser/copyPasteController#noPreferences"), "empty").into_owned(),
@@ -296,10 +318,12 @@ impl Workbench {
                 self.show_editor_message(vec![super::editor_message::MessagePart::text(crate::nls::localize_args("vs/editor/contrib/dropOrPasteInto/browser/copyPasteController#pasteAsError", "No paste edits for '{0}' found", &[&kind]))], cx);
                 return;
             };
-            return self.apply_paste_edit(edit, &ranges, cx);
+            self.apply_paste_edit(edit, &ranges, cx);
+            return self.release_edits(lists, false);
         }
         let only_text = edits.is_empty() || (edits.len() == 1 && edits[0].handle.is_none());
         if only_text {
+            self.release_edits(lists, false);
             if let Some((text, metadata)) = fallback {
                 drop(self.default_paste(&text, &metadata, cx));
             }
@@ -310,13 +334,16 @@ impl Workbench {
         let show_widget = self.editor_string_setting(editor, "editor.pasteAs.showPasteSelector") != "never";
         let edit = edits[active].clone();
         if show_widget && edits.len() > 1 {
-            self.show_paste_widget(edits, active, ranges.clone(), false);
+            self.show_paste_widget(edits, active, ranges.clone(), false, lists);
+            self.apply_paste_edit(edit, &ranges, cx);
+        } else {
+            self.apply_paste_edit(edit, &ranges, cx);
+            self.release_edits(lists, false);
         }
-        self.apply_paste_edit(edit, &ranges, cx);
     }
 
     /// `showPasteAsPick`: the edits with their kinds, then "Configure preferred paste action...".
-    fn show_paste_as_pick(&mut self, edits: Vec<PasteEdit>, ranges: Vec<(Position, Position)>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_paste_as_pick(&mut self, edits: Vec<PasteEdit>, ranges: Vec<(Position, Position)>, lists: CachedLists, window: &mut Window, cx: &mut Context<Self>) {
         use super::editor_status::StatusPick;
         use crate::quick_input::{Entry, Kind, QuickInput};
         let mut rows = Vec::new();
@@ -328,7 +355,9 @@ impl Workbench {
         rows.push((Entry::Separator(None), StatusPick::Nothing));
         let configure = configure_args("editor.pasteAs.preferences");
         rows.push((Entry::Item(super::editor_status::label_item(&configure_label(false))), StatusPick::ExtensionCommand("workbench.action.openSettingsJson".into(), vec![configure])));
-        self.paste_edits.pick = Some((edits, ranges));
+        if let Some((_, _, replaced)) = self.paste_edits.pick.replace((edits, ranges, lists)) {
+            self.release_edits(replaced, false);
+        }
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.placeholder = Some(crate::nls::localize_key(Some("vs/editor/contrib/dropOrPasteInto/browser/copyPasteController#pasteAsPickerPlaceholder"), "Select Paste Action").into_owned());
         self.show_status_picker(input, rows, window, cx);
@@ -336,8 +365,9 @@ impl Workbench {
 
     /// The Paste As pick's edit applies.
     pub(super) fn accept_paste_as_pick(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some((edits, ranges)) = self.paste_edits.pick.take() else { return };
+        let Some((edits, ranges, lists)) = self.paste_edits.pick.take() else { return };
         self.apply_paste_edit(edits[index].clone(), &ranges, cx);
+        self.release_edits(lists, false);
     }
 
     /// `getInitialActiveEditIndex`: the first edit of the first `editor.pasteAs.preferences` kind that has one.
@@ -395,10 +425,12 @@ impl Workbench {
         cx.notify();
     }
 
-    fn show_paste_widget(&mut self, edits: Vec<PasteEdit>, active: usize, ranges: Vec<(Position, Position)>, drop: bool) {
+    fn show_paste_widget(&mut self, edits: Vec<PasteEdit>, active: usize, ranges: Vec<(Position, Position)>, drop: bool, lists: CachedLists) {
         let editor = self.editors.active().expect("an active editor pastes");
         let (model_id, version_id, selections, position) = (editor.model_id, editor.text_model().version_id, editor.selections.clone(), editor.selection().end());
-        self.paste_edits.widget = Some(PostEditWidget { model_id, version_id, selections, position, ranges, edits, active, drop });
+        if let Some(replaced) = self.paste_edits.widget.replace(PostEditWidget { model_id, version_id, selections, position, ranges, edits, active, drop, lists }) {
+            self.release_edits(replaced.lists, replaced.drop);
+        }
     }
 
     /// `showSelector`: the edits in the action widget, the active one checked, below the widget's button.
@@ -647,6 +679,11 @@ fn filter_by_preference(edits: Vec<PasteEdit>, preference: Option<&Preference>) 
             Preference::Provider(id) => *id == TEXT_PROVIDER_ID && edit.handle.is_none(),
         })
         .collect()
+}
+
+/// The lists the providers' answers cached, by mainThreadLanguageFeatures.ts' `typeof cacheId === 'number'`.
+fn cached_lists<'a>(answers: impl IntoIterator<Item = (u64, &'a Value)>) -> CachedLists {
+    answers.into_iter().filter_map(|(handle, answer)| Some(&answer[0]["_cacheId"][0]).filter(|cache_id| cache_id.is_number()).map(|cache_id| (handle, cache_id.clone()))).collect()
 }
 
 fn paste_edit(handle: Option<u64>, dto: &Value) -> PasteEdit {

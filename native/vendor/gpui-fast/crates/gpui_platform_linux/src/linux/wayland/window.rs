@@ -158,7 +158,7 @@ impl WaylandSurfaceState {
         surface: &wl_surface::WlSurface,
         globals: &Globals,
         params: &WindowParams,
-        parent: Option<WaylandWindowStatePtr>,
+        parent: Option<&WaylandWindowStatePtr>,
         popup_grab: Option<(u32, wl_seat::WlSeat)>,
         target_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<Self> {
@@ -209,7 +209,7 @@ impl WaylandSurfaceState {
         }
 
         if let WindowKind::AnchoredPopup(options) = &params.kind {
-            let Some(parent) = parent.as_ref() else {
+            let Some(parent) = parent else {
                 return Err(anyhow::anyhow!("popup parent window not found"));
             };
 
@@ -244,10 +244,6 @@ impl WaylandSurfaceState {
                 xdg_popup.grab(&seat, serial);
             }
 
-            // Non-blocking: the parent keeps its input so it can dismiss the popup on
-            // clicks in its own window.
-            parent.add_child(surface.id(), false);
-
             return Ok(WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
                 xdg_surface,
                 xdg_popup,
@@ -262,24 +258,18 @@ impl WaylandSurfaceState {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
 
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
-        let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
+        let xdg_parent = parent.and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
             toplevel.set_parent(xdg_parent.as_ref());
         }
 
         let dialog = if params.kind == WindowKind::Dialog {
-            let dialog = globals.dialog.as_ref().map(|dialog| {
+            globals.dialog.as_ref().map(|dialog| {
                 let xdg_dialog = dialog.get_xdg_dialog(&toplevel, &globals.qh, ());
                 xdg_dialog.set_modal();
                 xdg_dialog
-            });
-
-            if let Some(parent) = parent.as_ref() {
-                parent.add_child(surface.id(), true);
-            }
-
-            dialog
+            })
         } else {
             None
         };
@@ -873,7 +863,7 @@ impl WaylandWindow {
             &surface,
             &globals,
             &params,
-            parent.clone(),
+            parent.as_ref(),
             popup_grab,
             target_output,
         )?;
@@ -911,6 +901,21 @@ impl WaylandWindow {
         surface.commit();
 
         Ok((this, surface.id()))
+    }
+}
+
+/// A dialog can open mid-gesture. Let the parent unwind the contact without
+/// interpreting a release behind the dialog as a tap or fling.
+fn cancel_blocked_touch(input: &mut PlatformInput) -> bool {
+    let PlatformInput::Touch(touch) = input else {
+        return false;
+    };
+    match touch.phase {
+        gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
+            touch.phase = gpui::TouchPhase::Cancelled;
+            true
+        }
+        gpui::TouchPhase::Started | gpui::TouchPhase::Moved => false,
     }
 }
 
@@ -1634,8 +1639,8 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub(crate) fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
+    pub(crate) fn handle_input(&self, mut input: PlatformInput) {
+        if self.is_blocked() && !cancel_blocked_touch(&mut input) {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();
@@ -2641,6 +2646,33 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
     }
 
     bounds
+}
+
+#[test]
+fn blocked_window_only_forwards_touch_cancellation() {
+    use gpui::{TouchEvent, TouchId, TouchPhase};
+
+    let touch = |phase| {
+        PlatformInput::Touch(TouchEvent {
+            id: TouchId(7),
+            phase,
+            ..Default::default()
+        })
+    };
+    for phase in [TouchPhase::Ended, TouchPhase::Cancelled] {
+        let mut input = touch(phase);
+        assert!(cancel_blocked_touch(&mut input));
+        let PlatformInput::Touch(event) = input else {
+            panic!("expected a touch cancellation");
+        };
+        assert_eq!(event.id, TouchId(7));
+        assert_eq!(event.phase, TouchPhase::Cancelled);
+    }
+    assert!(!cancel_blocked_touch(&mut touch(TouchPhase::Started)));
+    assert!(!cancel_blocked_touch(&mut touch(TouchPhase::Moved)));
+    assert!(!cancel_blocked_touch(&mut PlatformInput::MouseMove(
+        Default::default()
+    )));
 }
 
 #[cfg(test)]

@@ -129,13 +129,14 @@ pub fn prioritize_mime(order: &mut Vec<String>, chosen: &str, others: &[&str]) {
     }
 }
 
-/// `MimeTypeDisplayOrder.sort`: each pattern of the order takes the first remaining mime it matches; the rest
-/// follow by their place in the default order.
+/// `MimeTypeDisplayOrder.sort`: each pattern of `notebook.displayOrder` takes the first remaining mime it matches; the
+/// rest follow by their place in the default order, one it does not have first (`indexOf` is -1): a GIF goes before
+/// the text that stands in for it.
 fn sort_mimes<'a>(display_order: &[String], mimes: &[&'a str]) -> Vec<&'a str> {
     let options = Options { ignore_case: false, ..Options::default() };
     let mut remaining: Vec<&str> = mimes.to_vec();
     let mut sorted = Vec::new();
-    for pattern in display_order.iter().map(String::as_str).chain(DISPLAY_ORDER) {
+    for pattern in display_order {
         if let Some(index) = remaining.iter().position(|mime| *mime == pattern || match_pattern(pattern, mime, options)) {
             sorted.push(remaining.remove(index));
         }
@@ -159,6 +160,7 @@ mod tests {
         let renderers = [renderer("vscode.builtin-renderer", &["text/plain", "image/png", "application/vnd.code.notebook.stdout"], true), renderer("other", &["image/*"], false)];
         let pick = |order: &[String], mimes: &[&'static str]| pick_output_renderer(order, mimes, &renderers, |_| None).map(|(mime, renderer)| (mime.to_owned(), renderer.id.clone()));
         assert_eq!(pick(&[], &["text/plain", "image/png"]), Some(("image/png".into(), "other".into())));
+        assert_eq!(pick(&[], &["text/plain", "image/gif"]), Some(("image/gif".into(), "other".into())), "a mime the default order lacks goes first");
         assert_eq!(pick(&["text/plain".into()], &["image/png", "text/plain"]), Some(("text/plain".into(), "vscode.builtin-renderer".into())));
         assert_eq!(pick(&[], &["application/vnd.code.notebook.stdout"]), Some(("application/vnd.code.notebook.stdout".into(), "vscode.builtin-renderer".into())));
         assert_eq!(pick(&[], &["application/x-unknown"]), None);

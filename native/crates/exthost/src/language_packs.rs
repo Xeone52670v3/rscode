@@ -57,6 +57,19 @@ pub fn nls() -> &'static Nls {
     NLS.get_or_init(|| Nls::english("en"))
 }
 
+/// Standalone hosts lack the app's OS locale. Mirror base/node/nls.ts and use the user's locale
+/// for both, keeping the resolved language separate for platform.ts and vscode-nls.
+pub(crate) fn nls_config_json(nls: &Nls) -> String {
+    let languages = if nls.language == "en" { json!({}) } else { json!({ "*": nls.language }) };
+    json!({
+        "userLocale": nls.user_locale,
+        "osLocale": nls.user_locale,
+        "resolvedLanguage": nls.language,
+        "locale": nls.user_locale,
+        "availableLanguages": languages,
+    }).to_string()
+}
+
 /// `LanguagePacksCache.languagePacksFilePath`.
 pub fn language_packs_file(user_data: &Path) -> PathBuf {
     user_data.join("languagepacks.json")
@@ -152,31 +165,41 @@ pub fn resolve_language(packs: &Map<String, Value>, locale: &str) -> Option<Stri
     }
 }
 
+/// The messages of a manifest: what its `%key%` placeholders take, and the `package.nls.json` a translation replaced.
+pub struct ManifestMessages {
+    pub messages: Map<String, Value>,
+    /// None when nothing is translated, so `messages` are the originals.
+    pub originals: Option<Map<String, Value>>,
+}
+
 /// `getLocalizedMessages`: the messages `%key%` placeholders take, the defaults of package.nls.json overlaid with
 /// the language pack's `contents.package` for this id, else with `package.nls.<locale>.json` (trying shorter locales).
-pub fn localized_messages(folder: &Path, id: &str, nls: &Nls) -> Option<Map<String, Value>> {
+pub fn localized_messages(folder: &Path, id: &str, nls: &Nls) -> Option<ManifestMessages> {
     let read = |path: &Path| std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok());
     let defaults_path = folder.join("package.nls.json");
     let translation = nls.translations.get(id).and_then(Value::as_str);
     if let Some(translation) = translation {
-        let mut messages = read(&defaults_path).unwrap_or_default();
+        let originals = read(&defaults_path).unwrap_or_default();
+        let mut messages = originals.clone();
         let bundle = read(Path::new(translation)).unwrap_or_default();
         if let Some(package) = bundle.get("contents").and_then(|contents| contents.get("package")).and_then(Value::as_object) {
             messages.extend(package.clone());
         }
-        return Some(messages);
+        return Some(ManifestMessages { messages, originals: Some(originals) });
     }
     let mut messages = read(&defaults_path)?;
+    let mut originals = None;
     let mut locale = nls.language.as_str();
     loop {
         if let Some(localized) = read(&folder.join(format!("package.nls.{locale}.json"))) {
+            originals = Some(messages.clone());
             messages.extend(localized);
             break;
         }
         let Some(index) = locale.rfind('-') else { break };
         locale = &locale[..index];
     }
-    Some(messages)
+    Some(ManifestMessages { messages, originals })
 }
 
 /// `MainThreadLocalization.$fetchBuiltInBundleUri`: the active pack's translation file of a built-in extension.
@@ -187,3 +210,26 @@ pub fn built_in_bundle_path(user_data: &Path, id: &str, language: &str) -> Optio
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn nls_config_json_serializes_required_fields() {
+        let english: Value = serde_json::from_str(&nls_config_json(&Nls::english("en-US"))).unwrap();
+        assert_eq!(english["userLocale"], "en-US");
+        assert_eq!(english["osLocale"], "en-US");
+        assert_eq!(english["resolvedLanguage"], "en");
+        assert_eq!(english["locale"], "en-US");
+        assert_eq!(english["availableLanguages"], json!({}));
+        assert!(english.get("languagePack").is_none());
+
+        let nls = Nls { user_locale: "fr-CA".into(), language: "fr".into(), translations: Map::new() };
+        let french: Value = serde_json::from_str(&nls_config_json(&nls)).unwrap();
+        assert_eq!(french["locale"], "fr-CA");
+        assert_eq!(french["resolvedLanguage"], "fr");
+        assert_eq!(french["availableLanguages"], json!({ "*": "fr" }));
+        assert!(french.get("languagePack").is_none());
+    }
+}

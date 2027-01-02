@@ -19,7 +19,7 @@ use crate::file_icons::FolderIcon;
 use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
 use crate::search_editor::SearchConfiguration;
-use crate::search_model::{MessageLink, PatternInfo, ReplacePattern, SearchResult, compare_paths};
+use crate::search_model::{LastSearch, MessageLink, PatternInfo, ReplacePattern, SearchResult, compare_paths};
 
 /// The view the side bar shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -135,6 +135,8 @@ pub struct SearchView {
     pub warnings: Vec<String>,
     pub(super) cancellation: Option<Arc<Cancellation>>,
     pub(super) run: Option<Task<()>>,
+    /// The last search: one typed after it is narrowed to its files.
+    pub(super) last: Option<LastSearch>,
     /// `triggerQueryDelayer`: a search typed into the inputs waits for `search.searchOnTypeDebouncePeriod`.
     pub(super) delayed: Option<Task<()>>,
     /// `addToSearchHistoryDelayer`: a search joins the histories of the search and pattern inputs after 2 seconds.
@@ -176,6 +178,7 @@ impl SearchView {
             warnings: Vec::new(),
             cancellation: None,
             run: None,
+            last: None,
             delayed: None,
             history_update: None,
             replace_history_update: None,

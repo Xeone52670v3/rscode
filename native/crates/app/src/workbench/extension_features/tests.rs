@@ -87,11 +87,11 @@ fn commands_list_their_keybindings_and_menus_with_the_implicit_command_palette()
     let Cell::Keybindings(keybindings) = &rows[1][2] else { panic!("the keybindings cell") };
     assert_eq!(keybindings.len(), 1);
     let platform_key = match crate::keybindings::OS {
-        crate::keybindings::Os::Macintosh => "⌘",
-        crate::keybindings::Os::Windows => "Alt",
-        crate::keybindings::Os::Linux => crate::keybindings::ui_modifier_labels(crate::keybindings::OS).0[1],
+        crate::keybindings::Os::Macintosh => "⌘".to_owned(),
+        crate::keybindings::Os::Windows => "Alt".to_owned(),
+        crate::keybindings::Os::Linux => crate::keybindings::ui_modifier_labels(crate::keybindings::OS).0[1].to_string(),
     };
-    assert!(keybindings[0][0].contains(&platform_key.to_owned()), "the platform's key wins: {keybindings:?}");
+    assert!(keybindings[0][0].contains(&platform_key), "the platform's key wins: {keybindings:?}");
     assert_eq!(rows[2][1], text(""));
 }
 

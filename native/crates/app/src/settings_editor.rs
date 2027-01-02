@@ -1,6 +1,7 @@
 //! The Settings editor's model: contrib/preferences/browser/settingsLayout.ts (`tocData`), settingsTree.ts
 //! (`resolveSettingsTree`, `createTocTreeForExtensionSettings`), settingsTreeModels.ts (the setting value types,
-//! labels, filters and `parseQuery`) and preferencesSearch.ts (`LocalSearchProvider`, `SettingMatches`).
+//! labels, filters and `parseQuery`) and preferencesSearch.ts (`LocalSearchProvider`, `SettingMatches`,
+//! `TfIdfSearchProvider`).
 
 #[cfg(test)]
 mod tests;
@@ -11,6 +12,7 @@ pub mod validation;
 use std::cmp::Ordering;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -24,6 +26,7 @@ use crate::command_palette::locale_compare;
 use crate::default_settings::{Setting, SettingsGroup};
 use crate::markdown::{Block, MarkdownString};
 use crate::filters::{matches_base_contiguous_sub_string, matches_contiguous_sub_string, matches_contiguous_words, matches_sub_string, matches_words};
+use crate::tf_idf::{Document, TfIdfCalculator};
 
 pub const MODIFIED_SETTING_TAG: &str = "modified";
 pub const ADVANCED_SETTING_TAG: &str = "advanced";
@@ -758,6 +761,7 @@ fn take_filter(query: &str, name: &str, parts: &mut Vec<String>) -> String {
 pub mod match_type {
     pub const NONE: u32 = 0;
     pub const LANGUAGE_TAG_SETTING_MATCH: u32 = 1 << 0;
+    pub const REMOTE_MATCH: u32 = 1 << 1;
     pub const NON_CONTIGUOUS_QUERY_IN_SETTING_ID: u32 = 1 << 2;
     pub const DESCRIPTION_OR_VALUE_MATCH: u32 = 1 << 3;
     pub const NON_CONTIGUOUS_WORDS_IN_SETTINGS_LABEL: u32 = 1 << 4;
@@ -768,12 +772,14 @@ pub mod match_type {
     pub const KEY_MATCH_TYPES: u32 = ALL_WORDS_IN_SETTINGS_LABEL | CONTIGUOUS_WORDS_IN_SETTINGS_LABEL | NON_CONTIGUOUS_WORDS_IN_SETTINGS_LABEL | NON_CONTIGUOUS_QUERY_IN_SETTING_ID | CONTIGUOUS_QUERY_IN_SETTING_ID;
 }
 
-/// One `ISettingMatch`: the setting, its `SettingMatchType` bits and the number of query words its key matched.
+/// One `ISettingMatch`: the setting, its `SettingMatchType` bits, the number of query words its key matched and
+/// the TF-IDF score of a remote match (`0` for local matches).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SettingMatch {
     pub index: usize,
     pub match_type: u32,
     pub key_match_score: usize,
+    pub score: f64,
 }
 
 /// `SettingMatches._doFindMatchesInSetting`, reduced to the match type and key score. `value` is the setting's
@@ -842,14 +848,14 @@ pub fn find_matches(search: &str, setting: &Setting, value: Option<&Value>) -> (
 
 /// `_keyToLabel`.
 fn key_to_label(key: &str) -> String {
-    let separators = regex::Regex::new(r"[-._]").expect("valid");
-    let label = separators.replace_all(key, " ");
-    let camel = regex::Regex::new(r"([a-z]+)([A-Z])").expect("valid");
-    let label = camel.replace_all(&label, "$1 $2");
-    let letters_digits = regex::Regex::new(r"([A-Za-z]+)(\d+)").expect("valid");
-    let label = letters_digits.replace_all(&label, "$1 $2");
-    let digits_letters = regex::Regex::new(r"(\d+)([A-Za-z]+)").expect("valid");
-    digits_letters.replace_all(&label, "$1 $2").to_lowercase()
+    static SEPARATORS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[-._]").expect("valid"));
+    static CAMEL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"([a-z]+)([A-Z])").expect("valid"));
+    static LETTERS_DIGITS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"([A-Za-z]+)(\d+)").expect("valid"));
+    static DIGITS_LETTERS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(\d+)([A-Za-z]+)").expect("valid"));
+    let label = SEPARATORS.replace_all(key, " ");
+    let label = CAMEL.replace_all(&label, "$1 $2");
+    let label = LETTERS_DIGITS.replace_all(&label, "$1 $2");
+    DIGITS_LETTERS.replace_all(&label, "$1 $2").to_lowercase()
 }
 
 /// `_toAlphaNumeric`.
@@ -881,7 +887,7 @@ pub fn local_search(filter: &str, model: &Model, groups: &[SettingsGroup], value
                 match_type = EXACT_MATCH;
             }
             if group_matched || match_type != NONE {
-                matches.push(SettingMatch { index, match_type, key_match_score });
+                matches.push(SettingMatch { index, match_type, key_match_score, score: 0.0 });
             }
             index += 1;
         }
@@ -894,9 +900,9 @@ pub fn local_search(filter: &str, model: &Model, groups: &[SettingsGroup], value
     Some((matches, exact))
 }
 
-/// `SearchResultModel.sortResults`: by TOC order with only filters, else by match type, key score and TOC order;
-/// duplicates dropped.
-pub fn sort_results(matches: &mut Vec<SettingMatch>, toc_order: &[Option<usize>], has_query: bool) {
+/// `SearchResultModel.sortResults`: by TOC order with only filters, else by match type, key score, remote score and
+/// TOC order; duplicates by setting key dropped, keeping the first.
+pub fn sort_results(matches: &mut Vec<SettingMatch>, model: &Model, toc_order: &[Option<usize>], has_query: bool) {
     use match_type::*;
     let toc = |found: &SettingMatch| toc_order[found.index].map(|order| order as f64);
     if has_query {
@@ -907,13 +913,153 @@ pub fn sort_results(matches: &mut Vec<SettingMatch>, toc_order: &[Option<usize>]
             if a.match_type & (NON_CONTIGUOUS_WORDS_IN_SETTINGS_LABEL | CONTIGUOUS_WORDS_IN_SETTINGS_LABEL) != 0 {
                 return b.key_match_score.cmp(&a.key_match_score).then_with(|| compare_nullable_numbers(toc(a), toc(b)));
             }
+            if a.match_type == REMOTE_MATCH {
+                return b.score.total_cmp(&a.score);
+            }
             compare_nullable_numbers(toc(a), toc(b))
         });
     } else {
         matches.sort_by(|a, b| compare_nullable_numbers(toc(a), toc(b)));
     }
     let mut seen = HashSet::new();
-    matches.retain(|found| seen.insert(found.index));
+    matches.retain(|found| seen.insert(model.settings[found.index].key.as_str()));
+}
+
+/// `TfIdfSearchProvider` of preferencesSearch.ts: local TF-IDF search over the settings' id, label and description.
+/// The index is rebuilt only when the settings model changes. The port keeps only this local provider: no
+/// embeddings, LLM or network provider.
+pub struct TfIdfSearchProvider {
+    calculator: TfIdfCalculator,
+    settings_record: HashMap<String, usize>,
+    fingerprint: Option<u64>,
+    index_builds: usize,
+}
+
+impl TfIdfSearchProvider {
+    const TF_IDF_PRE_NORMALIZE_THRESHOLD: f64 = 50.0;
+    const TF_IDF_POST_NORMALIZE_THRESHOLD: f64 = 0.7;
+    const TF_IDF_MAX_PICKS: usize = 5;
+
+    pub fn new() -> Self {
+        Self { calculator: TfIdfCalculator::default(), settings_record: HashMap::new(), fingerprint: None, index_builds: 0 }
+    }
+
+    /// Marks the index stale so the next search rebuilds it, even when the settings text is unchanged.
+    pub fn invalidate(&mut self) {
+        self.fingerprint = None;
+    }
+
+    /// Compares the groups with the indexed model once per settings configuration change; callers on the query path
+    /// use `search_indexed` after this sync or `invalidate`, so typing never hashes the whole corpus.
+    pub fn sync(&mut self, groups: &[SettingsGroup]) {
+        if self.fingerprint != Some(Self::model_fingerprint(groups)) {
+            self.fingerprint = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_builds(&self) -> usize {
+        self.index_builds
+    }
+
+    /// `settingItemToEmbeddingString`: the exact text indexed for one setting.
+    fn setting_item_to_embedding_string(setting: &Setting) -> String {
+        format!("Setting Id: {}\nLabel: {}\nDescription: {}\n", setting.key, key_to_label(&setting.key), setting.description.join(","))
+    }
+
+    fn build_documents(groups: &[SettingsGroup]) -> (Vec<Document>, HashMap<String, usize>) {
+        let mut documents = Vec::new();
+        let mut settings_record = HashMap::new();
+        let mut index = 0;
+        for group in groups {
+            for setting in &group.settings {
+                if group.id != "mostCommonlyUsed" {
+                    documents.push(Document { key: setting.key.clone(), text_chunks: vec![Self::setting_item_to_embedding_string(setting)] });
+                    settings_record.insert(setting.key.clone(), index);
+                }
+                index += 1;
+            }
+        }
+        (documents, settings_record)
+    }
+
+    fn model_fingerprint(groups: &[SettingsGroup]) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        groups.len().hash(&mut hasher);
+        for group in groups {
+            group.id.hash(&mut hasher);
+            group.settings.len().hash(&mut hasher);
+            for setting in &group.settings {
+                setting.key.hash(&mut hasher);
+                setting.description.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    fn rebuild_index(&mut self, groups: &[SettingsGroup], fingerprint: u64) {
+        let (documents, settings_record) = Self::build_documents(groups);
+        self.calculator = TfIdfCalculator::default();
+        self.calculator.update_documents(documents);
+        self.settings_record = settings_record;
+        self.fingerprint = Some(fingerprint);
+        self.index_builds += 1;
+    }
+
+    /// `search` with the index already synced by the view (`sync`/`invalidate`): no fingerprint pass per query.
+    pub fn search_indexed(&mut self, filter: &str, _model: &Model, groups: &[SettingsGroup]) -> Vec<SettingMatch> {
+        let filter = clean_filter(filter);
+        if filter.is_empty() {
+            return Vec::new();
+        }
+        if self.fingerprint.is_none() {
+            let fingerprint = Self::model_fingerprint(groups);
+            self.rebuild_index(groups, fingerprint);
+        }
+        self.rank(&filter)
+    }
+
+    /// Searches with TF-IDF, rebuilding the index only when the settings model changed. Standalone callers compare
+    /// the model fingerprint; the Settings editor uses `sync` + `search_indexed` on its query path.
+    pub fn search(&mut self, filter: &str, _model: &Model, groups: &[SettingsGroup]) -> Vec<SettingMatch> {
+        let filter = clean_filter(filter);
+        if filter.is_empty() {
+            return Vec::new();
+        }
+        let fingerprint = Self::model_fingerprint(groups);
+        if self.fingerprint != Some(fingerprint) {
+            self.rebuild_index(groups, fingerprint);
+        }
+        self.rank(&filter)
+    }
+
+    fn rank(&self, filter: &str) -> Vec<SettingMatch> {
+        let mut scores = self.calculator.calculate_scores(filter);
+        if scores.is_empty() {
+            // Upstream reads tfIdfRankings[0].score; with no scores it rejects every match.
+            return Vec::new();
+        }
+        scores.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let max_score = scores[0].score;
+        if max_score < Self::TF_IDF_PRE_NORMALIZE_THRESHOLD {
+            return Vec::new();
+        }
+        let mut picks = Vec::new();
+        for info in scores {
+            if info.score / max_score < Self::TF_IDF_POST_NORMALIZE_THRESHOLD || picks.len() == Self::TF_IDF_MAX_PICKS {
+                break;
+            }
+            let Some(&index) = self.settings_record.get(&info.key) else { continue };
+            picks.push(SettingMatch { index, match_type: match_type::REMOTE_MATCH, key_match_score: 0, score: info.score });
+        }
+        picks
+    }
+}
+
+impl Default for TfIdfSearchProvider {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// `settingsOrderByTocIndex`: each setting's position in a depth-first walk of the tree.
@@ -1157,21 +1303,68 @@ pub struct Filters<'a> {
 }
 
 /// `triggerSearch`: the settings found, in result order; `None` without a query or a filter, where the tree browses.
-/// `value_of` reads a setting's current value, `is_language` tells a known language id.
-pub fn search(model: &Model, groups: &[SettingsGroup], filters: &Filters, value_of: impl Fn(&str) -> Option<Value>, is_language: impl Fn(&str) -> bool) -> Option<Vec<usize>> {
+/// `value_of` reads a setting's current value, `is_language` tells a known language id. `natural_language_search`
+/// gates the local TF-IDF provider (`workbench.settings.enableNaturalLanguageSearch`).
+#[cfg(test)]
+pub fn search(
+    model: &Model,
+    groups: &[SettingsGroup],
+    filters: &Filters,
+    value_of: impl Fn(&str) -> Option<Value>,
+    is_language: impl Fn(&str) -> bool,
+    provider: &mut TfIdfSearchProvider,
+    natural_language_search: bool,
+) -> Option<Vec<usize>> {
+    search_with_provider_check(model, groups, filters, value_of, is_language, provider, natural_language_search, true)
+}
+
+/// `search` for a provider whose model was synced by the view (`TfIdfSearchProvider::sync`/`invalidate`), so the
+/// query path does not hash the whole corpus on every search.
+pub fn search_prepared(
+    model: &Model,
+    groups: &[SettingsGroup],
+    filters: &Filters,
+    value_of: impl Fn(&str) -> Option<Value>,
+    is_language: impl Fn(&str) -> bool,
+    provider: &mut TfIdfSearchProvider,
+    natural_language_search: bool,
+) -> Option<Vec<usize>> {
+    search_with_provider_check(model, groups, filters, value_of, is_language, provider, natural_language_search, false)
+}
+
+fn search_with_provider_check(
+    model: &Model,
+    groups: &[SettingsGroup],
+    filters: &Filters,
+    value_of: impl Fn(&str) -> Option<Value>,
+    is_language: impl Fn(&str) -> bool,
+    provider: &mut TfIdfSearchProvider,
+    natural_language_search: bool,
+    check_provider_model: bool,
+) -> Option<Vec<usize>> {
     let parsed = filters.parsed;
     let has_query = !parsed.query.is_empty() && parsed.query != "@";
     if !has_query && !parsed.has_filters() {
         return None;
     }
     let show_advanced = can_show_advanced(filters.always_show_advanced, parsed);
-    // `createFilterModel` keeps every setting; `triggerFilterPreferences` keeps the local matches.
-    let mut matches = match has_query {
-        true => local_search(&parsed.query, model, groups, value_of).map_or_else(Vec::new, |(matches, _)| matches),
-        false => (0..model.settings.len()).map(|index| SettingMatch { index, match_type: match_type::NONE, key_match_score: 0 }).collect(),
+    // `createFilterModel` keeps every setting; `triggerFilterPreferences` keeps the local matches and appends
+    // the remote TF-IDF matches unless a local exact match suppresses them.
+    let mut matches = if has_query {
+        let (mut matches, exact) = local_search(&parsed.query, model, groups, value_of).unwrap_or_default();
+        if !exact && natural_language_search {
+            let remote = if check_provider_model { provider.search(&parsed.query, model, groups) } else { provider.search_indexed(&parsed.query, model, groups) };
+            if !remote.is_empty() {
+                let local_keys: HashSet<&str> = matches.iter().map(|found| model.settings[found.index].key.as_str()).collect();
+                matches.extend(remote.into_iter().filter(|found| !local_keys.contains(model.settings[found.index].key.as_str())));
+            }
+        }
+        matches
+    } else {
+        (0..model.settings.len()).map(|index| SettingMatch { index, match_type: match_type::NONE, key_match_score: 0, score: 0.0 }).collect()
     };
     matches.retain(|found| show_advanced || should_show_setting(&model.settings[found.index], parsed, filters.raw_query));
-    sort_results(&mut matches, &toc_order(model), has_query);
+    sort_results(&mut matches, model, &toc_order(model), has_query);
     // `SearchResultModel.updateChildren`.
     let shown = matches.into_iter().map(|found| found.index).filter(|&index| {
         let setting = &model.settings[index];

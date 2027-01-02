@@ -184,6 +184,38 @@ fn accepting_replaces_the_typed_prefix(cx: &mut TestAppContext) {
     assert!(shown(&workbench, cx).is_empty());
 }
 
+/// suggest.ts `provideSuggestionItems` and suggestModel.ts `trigger`: only snippet insertions can use the clipboard.
+#[gpui::test]
+fn accepting_a_suggestion_reads_the_clipboard_only_for_clipboard_snippets(cx: &mut TestAppContext) {
+    use crate::workbench::goto_symbol::tests::{answer, open};
+
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("copied".into()));
+    for (name, rules, insert, cached, expected, reads) in [
+        ("word", 0, "hello", None, "hello", 0),
+        ("literal", 0, "$CLIPBOARD", None, "$CLIPBOARD", 0),
+        ("placeholder", INSERT_AS_SNIPPET, "hello ${1:name}", None, "hello name", 0),
+        ("variable", INSERT_AS_SNIPPET, "$CLIPBOARD", None, "copied", 1),
+        ("braced", INSERT_AS_SNIPPET | 1, "${CLIPBOARD:fallback}", None, "copied", 1),
+        ("cached", INSERT_AS_SNIPPET, "$CLIPBOARD", Some("saved"), "saved", 0),
+    ] {
+        let (workbench, cx, receiver, dir) = open(cx, &format!("suggest-clipboard-{name}"), "");
+        workbench.update(cx, |workbench, _| {
+            workbench.language_features.register("$registerCompletionsProvider", vec![json!(5), json!("*"), json!([]), json!(false)]);
+        });
+        run(&workbench, cx, "editor.action.triggerSuggest");
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        let at = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 });
+        answer(&receiver, "$provideCompletionItems", json!({ "a": at, "b": [{ "a": name, "h": insert, "i": rules }] }), cx);
+        assert_eq!(shown(&workbench, cx), [name]);
+        workbench.update(cx, |workbench, _| workbench.suggest.session.as_mut().unwrap().options.clipboard = cached.map(str::to_owned));
+        run(&workbench, cx, "acceptSelectedSuggestion");
+        assert_eq!(text(&workbench, cx), expected, "{name}");
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.suggest.clipboard_reads), reads, "{name}");
+    }
+}
+
 fn insert_snippet(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, template: &str) {
     workbench.update(cx, |workbench, cx| {
         let head = workbench.editors.active().unwrap().selection().head;

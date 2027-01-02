@@ -9,7 +9,7 @@ use std::time::Duration;
 pub(super) const PRESS_HANDLER: &str = "rscodePress";
 pub(super) const PRESS_WORLD: &str = "rscode-press";
 
-/// Reports each `mousedown` of a view's page, injected into every frame (the content frame's own frames too: Simple
+/// Reports a page's `mousedown` for keys and both button events for a sliding view, injected into every frame (Simple
 /// Browser shows its page in a frame of another origin) in an isolated world of each. A content frame's document is
 /// written after its frame loads (index.html `onFrameLoaded`), and `document.open` drops every listener of its window
 /// (Document.cpp `removeAllEventListeners`) while no script is injected again, so a frame's listener also goes on each
@@ -18,7 +18,13 @@ pub(super) const PRESS_WORLD: &str = "rscode-press";
 /// listener and its parent's one listener, so a press reports once.
 pub(super) const PRESS_SCRIPT: &str = r#"(() => {
   const handler = window.webkit.messageHandlers.rscodePress;
-  const watch = target => target.addEventListener('mousedown', target.rscodePressReport ??= () => handler.postMessage(0), true);
+  const watch = target => {
+    const report = target.rscodePressReport ??= event => {
+      if (event.isTrusted) handler.postMessage(event.type);
+    };
+    target.addEventListener('mousedown', report, true);
+    target.addEventListener('mouseup', report, true);
+  };
   watch(window);
   document.addEventListener('load', event => {
     const frame = event.target;

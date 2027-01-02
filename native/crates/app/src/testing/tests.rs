@@ -18,7 +18,50 @@ fn diffs_build_the_tree_and_remove_subtrees() {
     collection.apply(&[json!({ "op": 3, "itemId": "ctrl\0a" })]);
     assert!(!collection.items.contains_key("ctrl\0a\0x"));
     assert_eq!(collection.children_of("ctrl"), ["ctrl\0b".to_owned()]);
-    assert_eq!(collection.tests_in_file(&crate::uri::fs_path("file", "", "/w/a.test.js")).count(), 2);
+    assert_eq!(collection.tests_in_file(&crate::uri::fs_path("file", "", "/w/a.test.js")).map(BTreeSet::len), Some(2));
+}
+
+/// `tests_in_file` against the scan of every test it replaced, over random diffs: tests added twice, moved to another
+/// file or line, left without a range or a `file` uri, and removed with the tests under them.
+#[test]
+fn the_tests_of_a_file_follow_every_diff() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |end: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % end
+    };
+    let mut collection = TestCollection::default();
+    let mut most = 0;
+    for step in 0..4000 {
+        let id = (0..random(4)).fold(format!("c{}", random(2)), |id, _| format!("{id}\0{}", random(4)));
+        let uri = match random(6) {
+            0 => Value::Null,
+            1 => json!({ "scheme": "untitled", "path": "/w/0.js" }),
+            _ => json!({ "scheme": "file", "path": format!("/w/{}.js", random(3)) }),
+        };
+        let range = match random(5) {
+            0 => Value::Null,
+            _ => json!({ "startLineNumber": 1 + random(3), "startColumn": 1, "endLineNumber": 9, "endColumn": 1 }),
+        };
+        let op = match random(8) {
+            0..4 => json!({ "op": 0, "item": { "expand": 0, "item": { "extId": id, "label": id, "tags": [], "uri": uri, "range": range } } }),
+            4 => json!({ "op": 1, "item": { "extId": id, "item": { "uri": uri } } }),
+            5 => json!({ "op": 1, "item": { "extId": id, "item": { "range": range } } }),
+            6 => json!({ "op": 1, "item": { "extId": id, "expand": 1, "item": { "label": "renamed", "uri": uri, "range": range } } }),
+            _ => json!({ "op": 3, "itemId": id }),
+        };
+        collection.apply(&[op]);
+        for file in 0..3 {
+            let path = crate::uri::fs_path("file", "", &format!("/w/{file}.js"));
+            let mut scanned: Vec<(u32, String)> = collection.items.values().filter(|item| item.path().as_ref() == Some(&path)).filter_map(|item| Some((item.start_line()?, item.id.clone()))).collect();
+            scanned.sort();
+            most = most.max(scanned.len());
+            assert_eq!(collection.tests_in_file(&path).map(|tests| tests.iter().cloned().collect()), (!scanned.is_empty()).then_some(scanned), "step {step}, {path}");
+        }
+    }
+    assert!(most > 10, "the files held {most} tests at most");
 }
 
 /// testingExplorerView.ts `TreeSorter` by location: start line in one file, then sortText or label by `compareFileNames`.
@@ -91,4 +134,12 @@ fn default_profile_respects_tags() {
     let profiles = [profile(1, Some("fast"), true), profile(2, Some("slow"), false), profile(3, None, false)];
     assert_eq!(default_profile(&profiles, GROUP_RUN, &test).map(|profile| profile.profile_id), Some(2));
     assert_eq!(default_profile(&profiles, GROUP_DEBUG, &test), None);
+}
+
+#[test]
+fn a_run_without_a_single_test_is_named_in_the_display_language() {
+    let name = |ids: Value| TestResult::new("r".into(), json!({ "targets": [{ "testIds": ids }] })).name();
+    assert_eq!((name(json!([])), name(json!(["a", "b", "c"]))), ("Test Run".to_owned(), "a +2 more".to_owned()));
+    let _pack = crate::nls::test_pack::set(crate::nls::test_pack::gaps("de"));
+    assert_eq!((name(json!([])), name(json!(["a", "b", "c"]))), ("Testlauf".to_owned(), "a +2 weitere".to_owned()));
 }

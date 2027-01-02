@@ -454,17 +454,25 @@ impl Workbench {
 
     /// `TextModel.setLanguage`: the host hears the language and, for the visible editor, new indentation options.
     pub(super) fn set_model_language(&mut self, scheme: &str, path: &Path, language_id: &str, cx: &mut Context<Self>) {
-        let model = self.editors.model_mut(scheme, path).expect("the caller found the model");
-        if model.document().language_id == language_id {
-            return;
-        }
-        let before = model.document().indentation;
-        model.set_language(language_id, &self.languages, &self.settings.lock().unwrap());
-        if !model.document().too_large_for_syncing {
-            self.host.send("ExtHostDocuments", "$acceptModelLanguageChanged", vec![model.document().uri(), json!(language_id)]);
+        let (before, uri) = {
+            let model = self.editors.model_mut(scheme, path).expect("the caller found the model");
+            if model.document().language_id == language_id {
+                return;
+            }
+            let before = model.document().indentation;
+            model.set_language(language_id, &self.languages, &self.settings.lock().unwrap());
+            let uri = (!model.document().too_large_for_syncing).then(|| model.document().uri());
+            (before, uri)
+        };
+        // A language block can turn `editor.occurrencesHighlight` off or back on for this model alone, and
+        // a completed result of the old language is retired either way.
+        self.occurrences_highlight_language_changed(scheme, path, cx);
+        if let Some(uri) = uri {
+            self.host.send("ExtHostDocuments", "$acceptModelLanguageChanged", vec![uri, json!(language_id)]);
         }
         let active = self.editors.active().is_some_and(|editor| editor.document().scheme == scheme && editor.document().path == path);
         if active {
+            self.refresh_surrounding_lines();
             self.send_indentation_if_changed(Some(before));
             self.refresh_language_status(cx);
             self.linked_editing_reinitialize(true, cx);

@@ -1,7 +1,9 @@
+use std::sync::{Arc, Mutex};
+
 use serde_json::{Value, json};
 
 use super::*;
-use crate::stores::test_support::{VSCODE_YAML, gallery_entry, serve_gallery, vscode_store};
+use crate::stores::test_support::{Answer, VSCODE_YAML, gallery_entry, serve_answers, serve_gallery, vscode_store};
 use crate::stores::{Origin, extension_key};
 
 /// The client of the product's Open VSX store.
@@ -182,12 +184,28 @@ fn extension_identifiers() {
 }
 
 #[test]
+fn a_signature_without_a_gallery_key_explains_why_installation_failed() {
+    let gallery = open_vsx("1.147.0");
+    let raw: Value = serde_json::from_str(VSCODE_YAML).unwrap();
+    let mut extension = gallery.to_extension(&raw, &raw["versions"][1], &all_target_platforms(&raw));
+    assert!(extension.signature.is_some());
+    extension.public_key = None;
+    let folder = std::env::temp_dir().join(format!("gallery-key-{}", getrandom::u64().unwrap()));
+    let path = download_location(&extension, &folder).unwrap();
+    std::fs::write(&path, crate::zip::write_stored(&[("extension/package.json", b"{}")])).unwrap();
+    let error = gallery.download(&extension, Operation::Install, &folder, true).unwrap_err();
+    assert!(!path.exists());
+    std::fs::remove_dir_all(folder).unwrap();
+    assert!(error.to_string().contains("public key"), "{error}");
+}
+
+#[test]
 fn verification_failures_refuse_the_install() {
-    assert!(check_verification(None, true).is_ok());
-    assert!(check_verification(Some(VerificationCode::Success), true).is_ok());
-    assert!(check_verification(Some(VerificationCode::NotSigned), false).is_ok());
-    assert_eq!(check_verification(Some(VerificationCode::NotSigned), true).unwrap_err().to_string(), "Signature verification failed with 'NotSigned' error.");
-    assert!(check_verification(Some(VerificationCode::EntryIsTampered), false).is_err());
+    assert!(check_verification(None, true, false).is_ok());
+    assert!(check_verification(Some(VerificationCode::Success), true, true).is_ok());
+    assert!(check_verification(Some(VerificationCode::NotSigned), false, false).is_ok());
+    assert_eq!(check_verification(Some(VerificationCode::NotSigned), true, false).unwrap_err().to_string(), "Signature verification failed with 'NotSigned' error.");
+    assert!(check_verification(Some(VerificationCode::EntryIsTampered), false, true).is_err());
 }
 
 /// abstractExtensionManagementService.ts `getAllDepsAndPackExtensions`: dependencies and pack members, recursively,
@@ -242,4 +260,187 @@ fn a_store_url_for_an_asset_must_be_https() {
         let error = gallery.get(url, "*/*").unwrap_err().to_string();
         assert_eq!(error, format!("The store 'local' sent the URL '{url}', which is not https."));
     }
+}
+
+/// `a.<name>` with all its versions, newest first.
+fn served(name: &str, versions: Vec<Value>) -> Value {
+    json!({ "extensionId": format!("uuid-{name}"), "extensionName": name, "publisher": { "publisherName": "a" }, "versions": versions })
+}
+
+fn served_version(number: u64, platform: Option<&str>, pre_release: bool, engine: &str, flags: &str) -> Value {
+    let properties = json!([{ "key": "Microsoft.VisualStudio.Code.Engine", "value": engine }, { "key": "Microsoft.VisualStudio.Code.PreRelease", "value": pre_release.to_string() }]);
+    json!({ "version": format!("1.{number}.0"), "targetPlatform": platform, "files": [], "flags": flags, "properties": properties })
+}
+
+/// `count` extensions `a.e<index>` with the release 1.1.0; the first `pre_releases` also have the pre-release 1.2.0.
+fn served_releases(count: usize, pre_releases: usize) -> Vec<Value> {
+    let extension = |index: usize| {
+        let mut versions = vec![served_version(1, None, false, "^1.90.0", "")];
+        if index < pre_releases {
+            versions.insert(0, served_version(2, None, true, "^1.90.0", ""));
+        }
+        served(&format!("e{index}"), versions)
+    };
+    (0..count).map(extension).collect()
+}
+
+fn installed_infos(count: usize) -> Vec<ExtensionInfo> {
+    (0..count).map(|index| ExtensionInfo { id: format!("a.e{index}"), uuid: Some(format!("uuid-e{index}")), version: None, pre_release: false }).collect()
+}
+
+/// Open VSX over `extensions`: the latest-version resource lists the newest release and pre-release of each platform, the
+/// query for the newest versions one per platform, or every version when the gallery `ignores_flags`. The log names each
+/// request: `newest` and `all` are the two queries. A request that `cut` picks loses its connection.
+fn serve_open_vsx(extensions: Vec<Value>, ignores_flags: bool, cut: impl Fn(&str) -> bool + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    let newest = |raw: &Value, of_each_kind: bool| {
+        let mut seen = Vec::new();
+        let mut raw = raw.clone();
+        raw["versions"].as_array_mut().unwrap().retain(|version| {
+            let slot = (target_platform_of(version), of_each_kind && is_pre_release_version(version));
+            let is_newest = !seen.contains(&slot);
+            seen.push(slot);
+            is_newest
+        });
+        raw
+    };
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let url = serve_answers(move |path, body| {
+        let query: Value = serde_json::from_str(body).unwrap_or_default();
+        let newest_only = query["flags"].as_u64().is_some_and(|flags| flags & u64::from(flag::INCLUDE_LATEST_VERSION_ONLY) != 0);
+        let request = match path {
+            "/extensionquery" if newest_only => "newest",
+            "/extensionquery" => "all",
+            path => path,
+        };
+        log.lock().unwrap().push(request.to_owned());
+        if cut(request) {
+            return Answer::Cut;
+        }
+        if let Some(name) = path.strip_prefix("/vscode/a/").and_then(|path| path.strip_suffix("/latest")) {
+            let raw = extensions.iter().find(|raw| raw["extensionName"] == name);
+            return raw.map_or(Answer::NotFound, |raw| Answer::Body(newest(raw, true).to_string().into_bytes()));
+        }
+        let criteria = query["filters"][0]["criteria"].as_array().unwrap();
+        let is_asked = |raw: &&Value| criteria.iter().any(|criterion| criterion["value"] == raw["extensionId"] || criterion["value"] == raw_id(raw));
+        let found: Vec<Value> = extensions.iter().filter(is_asked).map(|raw| if newest_only && !ignores_flags { newest(raw, false) } else { raw.clone() }).collect();
+        Answer::Body(json!({ "results": [{ "extensions": found }] }).to_string().into_bytes())
+    });
+    (url, requests)
+}
+
+/// `getExtensions` with one latest-version resource after another and no query before them.
+fn one_by_one(gallery: &Gallery, infos: &[ExtensionInfo]) -> Vec<GalleryExtension> {
+    let mut result = Vec::new();
+    let mut to_query = Vec::new();
+    for info in infos {
+        match gallery.latest_gallery_extension(info, true, CURRENT_TARGET_PLATFORM).unwrap() {
+            Some(extension) => result.push(extension),
+            None => to_query.push(info.clone()),
+        }
+    }
+    result.extend(gallery.get_extensions_using_query_api(&to_query, true, CURRENT_TARGET_PLATFORM).unwrap());
+    let is_missing = |info: &&ExtensionInfo| !result.iter().any(|extension| Some(&extension.uuid) == info.uuid.as_ref());
+    let by_name: Vec<ExtensionInfo> = infos.iter().filter(is_missing).map(|info| ExtensionInfo { uuid: None, ..info.clone() }).collect();
+    result.extend(gallery.get_extensions_using_query_api(&by_name, true, CURRENT_TARGET_PLATFORM).unwrap());
+    result
+}
+
+/// What the newest version of each platform does not tell: a release under a newer pre-release of its platform, and
+/// the highest number of a store that does not list the newest version first.
+#[test]
+fn an_answer_that_hides_the_choice_leaves_it_to_the_resource() {
+    let hidden_release = vec![
+        served_version(3, Some(UNIVERSAL), true, "^1.90.0", ""),
+        served_version(2, Some(UNIVERSAL), false, "^1.90.0", ""),
+        served_version(1, Some(CURRENT_TARGET_PLATFORM), false, "^1.90.0", ""),
+    ];
+    let oldest_first = vec![served_version(2, Some(UNIVERSAL), true, "^1.90.0", ""), served_version(3, Some(CURRENT_TARGET_PLATFORM), false, "^1.90.0", "")];
+    for (what, versions, pre_release, expected) in [("hidden release", hidden_release, false, "1.2.0"), ("oldest first", oldest_first, true, "1.3.0")] {
+        let count = OVERLAP + 1;
+        let extensions = (0..count).map(|index| served(&format!("e{index}"), versions.clone())).collect();
+        let infos: Vec<ExtensionInfo> = installed_infos(count).into_iter().map(|info| ExtensionInfo { pre_release, ..info }).collect();
+        let (url, _) = serve_open_vsx(extensions, false, |_| false);
+        let found = local(&url, "1.147.0").get_extensions(&infos, true).unwrap();
+        assert_eq!(found.iter().map(|extension| extension.version.as_str()).collect::<Vec<_>>(), vec![expected; count], "{what}");
+    }
+}
+
+/// Random platforms, pre-releases, engines, blocked versions, foreign uuids and missing extensions: the one query
+/// changes which requests run, not which version an extension updates to.
+#[test]
+fn one_query_chooses_the_versions_the_resources_choose() {
+    const PLATFORMS: [&[Option<&str>]; 5] = [&[None], &[Some(UNIVERSAL)], &[Some("alpine-x64"), Some(CURRENT_TARGET_PLATFORM)], &[Some(UNIVERSAL), Some(CURRENT_TARGET_PLATFORM)], &[Some("alpine-x64")]];
+    let mut seed: u64 = 1;
+    let mut random = |limit: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % limit
+    };
+    let sorted = |mut extensions: Vec<GalleryExtension>| {
+        extensions.iter_mut().for_each(|extension| extension.all_target_platforms.sort());
+        extensions.sort_by(|a, b| a.id.cmp(&b.id));
+        extensions
+    };
+    let mut found = 0;
+    for round in 0..12 {
+        let mut extensions = Vec::new();
+        for index in 0..40 {
+            let platforms = PLATFORMS[random(5) as usize];
+            let mut versions = Vec::new();
+            for number in (0..=random(5)).rev() {
+                let pre_release = random(3) == 0;
+                for platform in platforms {
+                    let engine = if random(4) == 0 { "^9.0.0" } else { "^1.90.0" };
+                    let flags = if random(10) == 0 { "blocked" } else { "" };
+                    if random(5) > 0 {
+                        versions.push(served_version(number, *platform, pre_release, engine, flags));
+                    }
+                }
+            }
+            extensions.push(served(&format!("e{index}"), versions));
+        }
+        let mut infos = installed_infos(43);
+        for info in &mut infos {
+            info.pre_release = random(3) == 0;
+            if random(15) == 0 {
+                info.uuid = Some("uuid-of-another-gallery".into());
+            }
+        }
+        let (url, _) = serve_open_vsx(extensions, round % 3 == 0, |_| false);
+        let gallery = local(&url, "1.147.0");
+        let expected = sorted(one_by_one(&gallery, &infos));
+        found += expected.len();
+        assert_eq!(sorted(gallery.get_extensions(&infos, true).unwrap()), expected, "round {round}");
+    }
+    assert!(found > 200, "{found} of 516 extensions have a version to compare");
+}
+
+/// 40 installed extensions take one query, and a latest-version resource only where the newest version is a pre-release.
+#[test]
+fn an_update_check_asks_for_every_extension_at_once() {
+    let (url, requests) = serve_open_vsx(served_releases(40, 2), false, |_| false);
+    let gallery = local(&url, "1.147.0");
+    let found = gallery.get_extensions(&installed_infos(40), true).unwrap();
+    assert_eq!(found.iter().map(|extension| extension.id.clone()).collect::<Vec<_>>(), (0..40).map(|index| format!("a.e{index}")).collect::<Vec<_>>());
+    assert!(found.iter().all(|extension| extension.version == "1.1.0"));
+    let mut asked = std::mem::take(&mut *requests.lock().unwrap());
+    asked.sort();
+    assert_eq!(asked, ["/vscode/a/e0/latest", "/vscode/a/e1/latest", "newest"]);
+
+    gallery.get_extensions(&installed_infos(OVERLAP), true).unwrap();
+    assert!(requests.lock().unwrap().iter().all(|request| request.ends_with("/latest")), "one round of resources needs no query");
+}
+
+/// A connection that drops in the middle of a body loses nothing while another request answers for its extension.
+#[test]
+fn a_dropped_request_leaves_the_others_standing() {
+    let updates = |cut: fn(&str) -> bool| {
+        let (url, requests) = serve_open_vsx(served_releases(40, 2), false, cut);
+        let found = local(&url, "1.147.0").get_extensions(&installed_infos(40), true).map(|found| found.len());
+        (found.ok(), requests.lock().unwrap().len())
+    };
+    assert_eq!(updates(|request| request == "newest"), (Some(40), 41), "the resources answer for a dropped query");
+    assert_eq!(updates(|request| request == "/vscode/a/e0/latest").0, Some(40), "the query answers for a dropped resource");
+    assert_eq!(updates(|request| request == "/vscode/a/e0/latest" || request == "all").0, None, "an extension nothing answers for is an error, not a shorter answer");
+    assert_eq!(updates(|_| true), (None, 1 + OVERLAP + 1), "a dead store is asked for one query, one round of resources and the last query");
 }

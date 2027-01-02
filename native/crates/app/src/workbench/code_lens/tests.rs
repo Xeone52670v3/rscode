@@ -14,13 +14,17 @@ use crate::theme::load_theme;
 
 /// A folder with `a.ts` holding three lines, open, with one code lens provider.
 fn open(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext, Receiver<HostMessage>) {
+    open_with_text("function a() {}\n  function b() {}\nc\n", cx)
+}
+
+fn open_with_text<'a>(text: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext, Receiver<HostMessage>) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
     // A folder per test: one test's b.ts would show in the explorer of another running at once.
     let dir = std::env::temp_dir().join(format!("code-gpui-code-lens-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("a.ts"), "function a() {}\n  function b() {}\nc\n").unwrap();
+    std::fs::write(dir.join("a.ts"), text).unwrap();
     let workspace = config::workspace::Workspace::folder(dir.clone());
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -123,6 +127,43 @@ fn the_execute_command_sends_cancellable_requests(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let resolve = receiver.try_iter().find(|message| message.method == "$resolveCodeLens").unwrap();
     assert!(resolve.cancellable);
+}
+
+/// contentWidgets.ts `_layoutBoxInViewport`: a lens follows its anchor until it reaches the left edge of the text.
+#[gpui::test]
+fn a_code_lens_stops_at_the_text_edge_when_scrolling_horizontally(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver) = open_with_text(&format!("  function b() {{}}\n// {}", "x".repeat(2000)), cx);
+    reply(&receiver, "$provideCodeLenses", |_| json!({ "lenses": [lens(1, 3, Some("1 reference"))] }), cx);
+    let text_left = cx.debug_bounds("editor-view-lines").unwrap().left();
+    let initial = cx.debug_bounds("code-lens .SystemUIFont").unwrap().left();
+    let scroll_to = |columns: f32, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| {
+            let viewport = workbench.editors.viewport;
+            assert!(workbench.editors.active_mut().unwrap().set_scroll(0., columns * viewport.char_width, viewport));
+            workbench.editor_scrolled(cx);
+        });
+        cx.run_until_parked();
+        cx.debug_bounds("code-lens .SystemUIFont").unwrap().left()
+    };
+    let partial = scroll_to(1., cx);
+    assert!(text_left < partial && partial < initial);
+    assert_eq!(scroll_to(10., cx), text_left);
+}
+
+#[gpui::test]
+fn a_code_lens_moves_with_the_text_edge_when_the_minimap_moves_left(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver) = open(cx);
+    reply(&receiver, "$provideCodeLenses", |_| json!({ "lenses": [lens(1, 1, Some("1 reference"))] }), cx);
+    let text_left = cx.debug_bounds("editor-view-lines").unwrap().left();
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_setting("editor.minimap.enabled", json!(true));
+        workbench.update_setting("editor.minimap.side", json!("left"));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let shifted_left = cx.debug_bounds("editor-view-lines").unwrap().left();
+    assert!(shifted_left > text_left);
+    assert_eq!(cx.debug_bounds("code-lens .SystemUIFont").unwrap().left(), shifted_left);
 }
 
 /// codelensController.ts `_updateLensStyle` and codelensWidget.ts `withCommands`: `editor.codeLensFontFamily` sets the

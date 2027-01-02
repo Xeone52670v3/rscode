@@ -29,6 +29,8 @@ fn open_workspace(workspace: config::workspace::Workspace, user: PathBuf, cx: &m
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user, Some(workspace.clone()))));
+    // The watcher's thread wakes the window from outside the test scheduler, on Windows before this returns.
+    cx.executor().allow_parking();
     cx.add_window_view(|_, cx| {
         let mut workbench = Workbench::new(theme, app_root.clone(), Some(workspace), Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
         workbench.start_file_watcher(cx);
@@ -153,7 +155,11 @@ fn a_watch_that_failed_at_startup_prompts_in_a_user_namespace(cx: &mut TestAppCo
     let folder = std::env::temp_dir().join(format!("code-gpui-enospc-fresh-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let (workbench, cx) = open(&folder, cx);
-    workbench.update(cx, |workbench, _| workbench.restore_workspace_state(Arc::new(Mutex::new(storage::Storage::in_memory()))));
+    workbench.update(cx, |workbench, _| {
+        workbench.restore_workspace_state(Arc::new(Mutex::new(storage::Storage::in_memory())));
+        // The watch fails on the watcher's queue thread, which `run_until_parked` does not wait for.
+        workbench.text_files.watcher.as_ref().unwrap().roots();
+    });
     cx.run_until_parked();
     let prompted = prompts(&workbench, cx).len();
     std::fs::remove_dir_all(&folder).unwrap();
@@ -287,7 +293,6 @@ fn a_folder_that_leaves_while_the_queue_is_busy_does_not_hold_the_others(cx: &mu
         let folders: Vec<_> = opened.iter().map(|folder| json!({ "path": folder })).collect();
         std::fs::write(&file, json!({ "folders": folders }).to_string()).unwrap();
         let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join(format!("user {case}")), cx);
-        cx.executor().allow_parking();
         let (held, holding) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = Mutex::new(Some(released));
@@ -334,7 +339,6 @@ fn folders_that_leave_with_the_one_above_them_are_not_watched_again(cx: &mut Tes
     let folders: Vec<_> = std::iter::once("a").chain(leaving).map(|folder| json!({ "path": folder })).collect();
     std::fs::write(&file, json!({ "folders": folders }).to_string()).unwrap();
     let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
-    cx.executor().allow_parking();
     let coverage_changes = Arc::new(Mutex::new(0));
     let counted = coverage_changes.clone();
     let _subscription = workbench.read_with(cx, |workbench, _| {
@@ -366,7 +370,6 @@ fn a_folder_added_above_another_one_reports_what_that_one_excludes(cx: &mut Test
     let file = root.join("w.code-workspace");
     std::fs::write(&file, r#"{ "folders": [{ "path": "above/below" }] }"#).unwrap();
     let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
-    cx.executor().allow_parking();
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.update_workspace_folders(0, 0, vec![file_folder_to_add(root.join("above"), None)], false, window, cx).unwrap();
         assert_eq!(workbench.text_files.watcher.as_ref().unwrap().roots().len(), 2);
@@ -393,8 +396,6 @@ fn a_folder_change_keeps_the_watches_of_the_other_folders(cx: &mut TestAppContex
     let file = root.join("w.code-workspace");
     std::fs::write(&file, r#"{ "folders": [{ "path": "a" }] }"#).unwrap();
     let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
-    // The watcher's thread wakes the window from outside the test scheduler.
-    cx.executor().allow_parking();
     let watcher = |workbench: &Workbench| workbench.text_files.watcher.as_ref().map(Watcher::roots).unwrap();
     // Only this watcher has it: another one would report to the window's handler.
     let handler: OnError = Arc::new(|_: &_| {});
@@ -410,17 +411,62 @@ fn a_folder_change_keeps_the_watches_of_the_other_folders(cx: &mut TestAppContex
         workbench.update_workspace_folders(1, 1, Vec::new(), false, window, cx).unwrap();
         assert_eq!(watcher(workbench), [root.join("a")]);
     });
-    let (changes, reported) = std::sync::mpsc::channel();
-    let _subscription = workbench.read_with(cx, |workbench, _| {
+    workbench.read_with(cx, |workbench, _| {
         let same = workbench.text_files.watcher.as_ref().unwrap().error_handler().is_some_and(|current| Arc::ptr_eq(&current, &handler));
         assert!(same, "the folder change made another watcher");
         assert_eq!(workbench.text_files.watched_folders, before, "the first folder was watched again");
-        workbench.file_changes.subscribe(move |batch| _ = changes.send(batch.to_vec()))
     });
-    let written = root.join("a/sub/a.txt");
-    std::fs::write(&written, "x").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let seen = std::iter::from_fn(|| reported.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()).any(|batch| batch.iter().any(|change| change.path == written));
+    assert!(reports(&workbench, &root.join("a/sub/a.txt"), cx), "the first folder still reports its changes");
     std::fs::remove_dir_all(&root).unwrap();
-    assert!(seen, "the first folder still reports its changes");
+}
+
+/// Writes `file` and waits until the window's watcher publishes its change.
+fn reports(workbench: &gpui::Entity<Workbench>, file: &Path, cx: &mut VisualTestContext) -> bool {
+    let (changes, reported) = std::sync::mpsc::channel();
+    let _subscription = workbench.read_with(cx, |workbench, _| workbench.file_changes.subscribe(move |batch| _ = changes.send(batch.to_vec())));
+    std::fs::write(file, "x").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    std::iter::from_fn(|| reported.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()).any(|batch| batch.iter().any(|change| change.path == file))
+}
+
+/// workspaceWatcher.ts `onDidChangeConfiguration`: `files.watcherExclude` and `files.watcherInclude` apply without a
+/// reload (rscode#1644). An include is relative to the folder or an absolute path inside it.
+#[gpui::test]
+fn the_watcher_settings_apply_without_a_reload(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("code-gpui-watcher-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let folder = root.join("a");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(outside.join("sub")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, folder.join("link")).unwrap();
+    let (workbench, cx) = open_workspace(config::workspace::Workspace::folder(folder.clone()), root.join("user"), cx);
+    let set = |key: &str, value: serde_json::Value, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| {
+            let before = workbench.model_creation_options();
+            let change = workbench.settings.lock().unwrap().update_value(key, Some(&value), config::service::Target::User, None, &[]).unwrap();
+            workbench.configuration_changed(&change, before, cx);
+            let mut watched: Vec<_> = workbench.text_files.watched_folders.keys().cloned().collect();
+            watched.sort();
+            let mut roots = workbench.text_files.watcher.as_ref().unwrap().roots();
+            roots.sort();
+            assert_eq!(roots, watched.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>());
+            watched
+        })
+    };
+    let watched = set("files.watcherExclude", json!({ "**/build/**": true, "**/kept/**": false }), cx);
+    let [(path, excludes)] = &watched[..] else { panic!("one watch: {watched:?}") };
+    assert_eq!(path, &folder);
+    assert!(excludes.contains(&"**/build/**".to_owned()) && !excludes.contains(&"**/kept/**".to_owned()), "{excludes:?}");
+    let includes = json!(["", ".", "link/", "./x/../link", folder.join("inside"), outside]);
+    let paths: Vec<_> = set("files.watcherInclude", includes, cx).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, [folder.clone(), folder.join("inside"), folder.join("link")]);
+    #[cfg(unix)]
+    {
+        let written = folder.join("link/sub/a.txt");
+        assert!(reports(&workbench, &written, cx), "a folder that is a symbolic link reports its changes");
+    }
+    assert_eq!(set("files.watcherInclude", json!([]), cx), watched);
+    std::fs::remove_dir_all(&root).unwrap();
 }

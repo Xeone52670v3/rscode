@@ -98,6 +98,10 @@ impl WindowsWindowInner {
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_CANCELMODE | WM_CAPTURECHANGED => {
+                self.state.nc_button_pressed.set(None);
+                None
+            }
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
@@ -561,6 +565,9 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         crate::fast::pointer_exit::release_capture();
+        if button == MouseButton::Left {
+            self.state.nc_button_pressed.set(None);
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -840,6 +847,9 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        if !activated {
+            self.state.nc_button_pressed.set(None);
+        }
         crate::fast::popup_host::activated(self, activated);
 
         let events = self
@@ -858,20 +868,14 @@ impl WindowsWindowInner {
             this.state.cursor_visible.store(true, Ordering::Relaxed);
         }
 
-        // When the window is activated (gains focus), reset the modifier tracking state.
-        // This fixes the issue where Alt-Tab away and back leaves stale modifier state
-        // (especially the Alt key) because Windows doesn't always send key-up events to
-        // windows that have lost focus.
+        // WM_ACTIVATE reports keys held across an application switch. Windows
+        // can deliver the matching key down or key up to the other window.
         if activated {
             this.state.last_reported_modifiers.set(None);
             this.state.last_reported_capslock.set(None);
 
             if let Some(mut func) = this.state.callbacks.input.take() {
-                let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                func(input);
+                func(activation_modifiers(current_modifiers(), current_capslock()));
                 this.state.callbacks.input.set(Some(func));
             }
         }
@@ -1179,6 +1183,9 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if button == MouseButton::Left {
+            self.state.nc_button_pressed.set(None);
+        }
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1199,11 +1206,10 @@ impl WindowsWindowInner {
             let handled = !func(input).propagate;
             self.state.callbacks.input.set(Some(func));
 
-            if handled {
+            if handled || self.state.fast_teardown.destroyed() {
                 return Some(0);
             }
-        } else {
-        };
+        }
 
         // Since these are handled in handle_nc_mouse_up_msg we must prevent the default window proc
         if button == MouseButton::Left {
@@ -1243,15 +1249,16 @@ impl WindowsWindowInner {
             let handled = !func(input).propagate;
             self.state.callbacks.input.set(Some(func));
 
-            if handled {
+            if handled || self.state.fast_teardown.destroyed() {
+                if button == MouseButton::Left {
+                    self.state.nc_button_pressed.set(None);
+                }
                 return Some(0);
             }
-        } else {
         }
 
-        let last_pressed = self.state.nc_button_pressed.take();
         if button == MouseButton::Left
-            && let Some(last_pressed) = last_pressed
+            && let Some(last_pressed) = self.state.nc_button_pressed.take()
         {
             let handled = match (wparam.0 as u32, last_pressed) {
                 (HTMINBUTTON, HTMINBUTTON) if self.is_minimizable => {
@@ -1719,6 +1726,22 @@ impl Drop for ImeContext {
     }
 }
 
+fn activation_modifiers(modifiers: Modifiers, capslock: Capslock) -> PlatformInput {
+    PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+        modifiers,
+        capslock,
+        is_snapshot: true,
+    })
+}
+
+fn modifier_key_input(modifiers: Modifiers, capslock: Capslock) -> PlatformInput {
+    PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+        modifiers,
+        capslock,
+        is_snapshot: false,
+    })
+}
+
 fn handle_key_event<F>(
     wparam: WPARAM,
     lparam: LPARAM,
@@ -1741,10 +1764,7 @@ where
                 return None;
             }
             state.last_reported_modifiers.set(Some(modifiers));
-            Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                modifiers,
-                capslock: current_capslock(),
-            }))
+            Some(modifier_key_input(modifiers, current_capslock()))
         }
         VK_PACKET => None,
         VK_CAPITAL => {
@@ -1757,10 +1777,7 @@ where
                 return None;
             }
             state.last_reported_capslock.set(Some(capslock));
-            Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                modifiers,
-                capslock,
-            }))
+            Some(modifier_key_input(modifiers, capslock))
         }
         vkey => {
             let keystroke = parse_normal_key(vkey, lparam, modifiers)?;
@@ -1814,6 +1831,12 @@ fn parse_immutable(vkey: VIRTUAL_KEY) -> Option<String> {
             VK_F22 => "f22",
             VK_F23 => "f23",
             VK_F24 => "f24",
+            VK_MULTIPLY => "multiply",
+            VK_ADD => "add",
+            VK_SEPARATOR => "separator",
+            VK_SUBTRACT => "subtract",
+            VK_DECIMAL => "decimal",
+            VK_DIVIDE => "divide",
             _ => return None,
         }
         .to_string(),
@@ -2041,6 +2064,31 @@ mod tests {
     };
 
     #[test]
+    fn only_activation_reports_a_focus_snapshot() {
+        use gpui::{Capslock, Modifiers, PlatformInput};
+
+        let capslock = Capslock { on: true };
+        for modifiers in [Modifiers::alt(), Modifiers::none()] {
+            let PlatformInput::ModifiersChanged(activation) =
+                super::activation_modifiers(modifiers, capslock)
+            else {
+                panic!("expected the modifier state on WM_ACTIVATE");
+            };
+            assert!(activation.is_snapshot);
+            assert_eq!(
+                (activation.modifiers, activation.capslock),
+                (modifiers, capslock)
+            );
+            let PlatformInput::ModifiersChanged(key) = super::modifier_key_input(modifiers, capslock)
+            else {
+                panic!("expected a modifier key transition");
+            };
+            assert!(!key.is_snapshot);
+            assert_eq!((key.modifiers, key.capslock), (modifiers, capslock));
+        }
+    }
+
+    #[test]
     fn modified_numpad_digits_keep_their_key_identity() {
         use gpui::Modifiers;
         use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_0, VK_NUMPAD0};
@@ -2062,6 +2110,35 @@ mod tests {
             let ctrl = Modifiers { control: true, ..Default::default() };
             let (regular, _) = super::parse_normal_key(top_row, LPARAM(0), ctrl).unwrap();
             assert_eq!(regular.key, digit.to_string());
+        }
+    }
+
+    #[test]
+    fn numpad_operators_map_to_immutable_names() {
+        use gpui::Modifiers;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_ADD, VK_DECIMAL, VK_DIVIDE, VK_MULTIPLY, VK_SEPARATOR, VK_SUBTRACT,
+        };
+
+        for (vkey, expected) in [
+            (VK_MULTIPLY, "multiply"),
+            (VK_ADD, "add"),
+            (VK_SEPARATOR, "separator"),
+            (VK_SUBTRACT, "subtract"),
+            (VK_DECIMAL, "decimal"),
+            (VK_DIVIDE, "divide"),
+        ] {
+            for modifiers in [
+                Modifiers::default(),
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+            ] {
+                let (stroke, _) = super::parse_normal_key(vkey, LPARAM(0), modifiers).unwrap();
+                assert_eq!(stroke.key, expected);
+                assert_eq!(stroke.modifiers, modifiers);
+            }
         }
     }
 

@@ -5,8 +5,8 @@
 //! windows). A compositor offers the selection only to the client with the keyboard focus (`wl_data_device.selection`),
 //! and takes `wl_data_device.set_selection` only with the serial of a recent input event of that client: Mutter, KWin
 //! and wlroots compositors immediately answer a stale serial with `wl_data_source.cancelled`, which makes GTK clear its
-//! own `GtkClipboard`. As a result, neither putting GPUI's clipboard into GTK's before Paste nor reading GTK's after
-//! WebKit's Copy survives on those compositors (rscode#1332).
+//! own `GtkClipboard`, while Hyprland takes GTK's selection directly (rscode#1528). As a result, neither putting GPUI's
+//! clipboard into GTK's before Paste nor reading GTK's after WebKit's Copy works reliably across compositors (rscode#1332).
 //!
 //! Instead, when GDK runs on Wayland (`bridged`):
 //! - Paste reads GPUI's clipboard in `sync` and dispatches a DOM `ClipboardEvent('paste')` directly into the focused
@@ -273,10 +273,10 @@ pub(super) fn sync(cx: &mut App) {
         if !should_deliver_paste(view.committed.get(), view.document_generation.get(), view.web.uri().as_deref(), queued.generation, queued.uri.as_deref()) {
             continue;
         }
-        let script = match Offer::of(cx.read_from_clipboard().as_ref()) {
-            Offer::Empty => continue,
-            Offer::Text(text) => paste_script(None, Some(&text), queued.uri.as_deref()),
-            Offer::Image { mime, bytes } => paste_script(Some((mime, &bytes)), None, queued.uri.as_deref()),
+        let script = match cx.read_from_clipboard().as_ref().and_then(Offer::of) {
+            None => continue,
+            Some(Offer::Text(text)) => paste_script(None, Some(&text), queued.uri.as_deref()),
+            Some(Offer::Image { mime, bytes }) => paste_script(Some((mime, &bytes)), None, queued.uri.as_deref()),
         };
         view.web.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
         pump::nudge_pump();
@@ -348,24 +348,19 @@ pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>, exp
 /// What GPUI's clipboard offers a Wayland webview: its text, else its image in the image's own format, else nothing.
 #[derive(Debug, PartialEq)]
 enum Offer {
-    Empty,
     Text(String),
     Image { mime: &'static str, bytes: Vec<u8> },
 }
 
 impl Offer {
-    fn of(item: Option<&ClipboardItem>) -> Self {
-        let Some(item) = item else { return Offer::Empty };
+    fn of(item: &ClipboardItem) -> Option<Self> {
         if let Some(text) = item.text() {
-            return Offer::Text(text);
+            return Some(Offer::Text(text));
         }
-        item.entries()
-            .iter()
-            .find_map(|entry| match entry {
-                ClipboardEntry::Image(image) => Some(Offer::Image { mime: image.format.mime_type(), bytes: image.bytes.clone() }),
-                _ => None,
-            })
-            .unwrap_or(Offer::Empty)
+        item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(Offer::Image { mime: image.format.mime_type(), bytes: image.bytes.clone() }),
+            _ => None,
+        })
     }
 }
 
@@ -383,12 +378,12 @@ mod tests {
 
     #[test]
     fn gpui_clipboard_offers_text_else_image_else_nothing() {
-        assert_eq!(Offer::of(None), Offer::Empty);
+        assert_eq!(Offer::of(&ClipboardItem { entries: Vec::new() }), None);
         let text = ClipboardItem::new_string("a\nb".into());
-        assert_eq!(Offer::of(Some(&text)), Offer::Text("a\nb".into()));
+        assert_eq!(Offer::of(&text), Some(Offer::Text("a\nb".into())));
         // WSLg's Weston offers a Windows image (CF_DIB) as image/bmp only.
         let image = ClipboardItem { entries: vec![ClipboardEntry::Image(Image::from_bytes(ImageFormat::Bmp, b"BM".to_vec()))] };
-        assert_eq!(Offer::of(Some(&image)), Offer::Image { mime: "image/bmp", bytes: b"BM".to_vec() });
+        assert_eq!(Offer::of(&image), Some(Offer::Image { mime: "image/bmp", bytes: b"BM".to_vec() }));
     }
 
     #[test]

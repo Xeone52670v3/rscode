@@ -11,7 +11,7 @@ use crate::menus::MenuAction;
 use crate::theme::load_theme;
 use crate::uri::Uri;
 use crate::workbench::Workbench;
-use crate::workbench::view_panes::{FILE_VIEW, PaneContainer};
+use crate::workbench::view_panes::{FILE_VIEW, OUTLINE_VIEW, PaneContainer, TIMELINE_VIEW};
 
 fn explorer<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, &'a mut VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -362,11 +362,11 @@ fn the_context_menu_selects_the_row_and_runs_its_items_with_keys_and_clicks(cx: 
     assert_eq!(menu_titles(&workbench, cx), below);
     // The menu takes the focus and `.context-view-block` the pane's hover: the title actions hide.
     assert!(workbench.update_in(cx, |workbench, window, _| !workbench.explorer_title_actions_shown(window)));
-    assert!(workbench.update_in(cx, |workbench, window, _| !workbench.pane_hovered(PaneContainer::Explorer, FILE_VIEW, window)));
+    assert!(workbench.read_with(cx, |workbench, _| !workbench.pane_hovered(PaneContainer::Explorer, FILE_VIEW)));
     cx.simulate_keystrokes("escape");
     assert!(workbench.update_in(cx, |workbench, window, _| workbench.context_menu.is_none() && workbench.explorer.focus.is_focused(window)));
     // A key leaves `:hover` as it is: the header actions stay under the pointer (the reference with a quick pick open).
-    assert!(workbench.update_in(cx, |workbench, window, _| workbench.pane_hovered(PaneContainer::Explorer, FILE_VIEW, window)));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pane_hovered(PaneContainer::Explorer, FILE_VIEW)));
 
     // A click runs the item only 100ms after the menu showed; with Alt, Delete is Delete Permanently.
     // Items are 24px from the border and the 4px padding, the separators 11px.
@@ -864,6 +864,34 @@ fn a_diff_reveals_its_modified_side_and_a_multi_diff_nothing(cx: &mut TestAppCon
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+fn draws_title_actions(cx: &mut VisualTestContext) -> bool {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.debug_bounds("title-action-refresh").is_some()
+}
+
+/// The folder view moved beside another one keeps its pane header, whatever the Explorer still holds: its actions hide
+/// until the pointer is over the pane there.
+#[gpui::test]
+fn a_moved_folder_views_actions_follow_the_container_it_is_in(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("explorer-moved-title-actions", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let profile = std::sync::Arc::new(std::sync::Mutex::new(storage::Storage::in_memory()));
+        workbench.restore_profile_state(profile.clone(), profile);
+        for view in [FILE_VIEW, TIMELINE_VIEW] {
+            workbench.move_view_to_container(view, crate::workbench::view_locations::SCM_CONTAINER, cx);
+        }
+        workbench.open_moved_view(FILE_VIEW, cx);
+        workbench.open_file(dir.join("a.txt"), true, window, cx);
+    });
+    assert!(!draws_title_actions(cx), "the lone Outline in the Explorer does not merge the folder view");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.panes(PaneContainer::Explorer).view.as_ref().unwrap().ids().to_vec()), [OUTLINE_VIEW]);
+    let header = cx.debug_bounds("pane-header-workbench.explorer.fileView").expect("the folder view has a header");
+    cx.simulate_mouse_move(header.center(), None, gpui::Modifiers::none());
+    assert!(draws_title_actions(cx), "over its pane");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[gpui::test]
 fn view_title_and_file_actions_collapse_reveal_and_copy_the_active_file(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = explorer("explorer-title-actions", cx);
@@ -887,6 +915,15 @@ fn view_title_and_file_actions_collapse_reveal_and_copy_the_active_file(cx: &mut
     workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("sub/inner/x.txt"), true, window, cx));
     cx.run_until_parked();
     assert!(!shows_title_actions(cx), "with the focus in the editor and no hover the actions hide");
+    let toggle_other_views = |cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| [OUTLINE_VIEW, TIMELINE_VIEW].map(|id| workbench.toggle_view_visibility("explorer", id, cx)));
+        cx.run_until_parked();
+    };
+    assert!(!draws_title_actions(cx));
+    toggle_other_views(cx);
+    assert!(draws_title_actions(cx), "the only view's actions are the container title's, which always show");
+    toggle_other_views(cx);
+    assert!(!draws_title_actions(cx));
     assert_eq!(rows(&workbench, cx), ["sub", "a.txt"], "explorer.autoReveal false leaves the tree");
     run(&workbench, "workbench.files.action.showActiveFileInExplorer", cx);
     assert_eq!(focused(&workbench, cx), Some(dir.join("sub/inner/x.txt")));

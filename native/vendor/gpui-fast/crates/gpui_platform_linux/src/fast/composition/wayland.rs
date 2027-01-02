@@ -125,21 +125,32 @@ pub(crate) fn pointer_position(
     surface: Option<&ObjectId>,
     position: Point<Pixels>,
 ) -> Point<Pixels> {
-    let input = &mut state.fast_composition_input_surfaces;
     if let Some(surface) = surface {
-        input.focused = Some(surface.clone());
+        state.fast_composition_input_surfaces.focused = Some(surface.clone());
     }
-    let Some(surface) = input.focused.as_ref().and_then(|id| input.surfaces.get(id)) else {
+    let Some(id) = &state.fast_composition_input_surfaces.focused else {
         return position;
     };
-    surface
-        .native
-        .as_ref()
-        .and_then(Weak::upgrade)
-        .map_or(position + surface.origin, |native| {
-            let native = native.borrow();
-            position + native.bounds.to_pixels(native.scale.get()).origin
+    position
+        + state
+            .fast_composition_input_surfaces
+            .origin(id)
+            .unwrap_or_default()
+}
+
+impl InputSurfaces {
+    /// Touch contacts track their own surface without changing pointer focus.
+    pub(crate) fn origin(&self, id: &ObjectId) -> Option<Point<Pixels>> {
+        let surface = self.surfaces.get(id)?;
+        Some(match &surface.native {
+            Some(native) => {
+                let native = native.upgrade()?;
+                let native = native.borrow();
+                native.bounds.to_pixels(native.scale.get()).origin
+            }
+            None => surface.origin,
         })
+    }
 }
 
 /// Forgets the input surfaces of a window that closed.

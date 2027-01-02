@@ -116,10 +116,9 @@ impl Workbench {
         self.problems_quick_fixes.markers.iter().find(|fixes| std::ptr::eq(fixes.marker.as_ref(), marker) && fixes.set.is_some()).map(|_| "lightbulb")
     }
 
-    /// `QuickFixActionViewItem.showQuickFixes`: `marker`'s fixes' titles in a context menu 10px right of and 4px below
-    /// the light bulb's top left corner.
-    pub(super) fn show_problems_quick_fixes(&mut self, marker: &Arc<Marker>, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.problems_quick_fix_set(marker) else { return };
+    /// `QuickFixAction.quickFixes`: `set`'s valid actions as menu commands, registering each `problems.quickFix.<index>`
+    /// once and binding the commands to `marker`.
+    pub(super) fn problems_quick_fix_actions(&mut self, marker: &Arc<Marker>, set: &Rc<CodeActionSet>) -> Vec<MenuAction> {
         while self.problems_quick_fixes.commands < set.valid.len() {
             let index = self.problems_quick_fixes.commands;
             self.commands.register(format!("problems.quickFix.{index}"), move |workbench, _, window, cx| {
@@ -128,24 +127,35 @@ impl Workbench {
             });
             self.problems_quick_fixes.commands += 1;
         }
-        let actions = set.valid.iter().enumerate().map(|(index, item)| MenuAction::Command { id: format!("problems.quickFix.{index}"), title: item.action["title"].as_str().unwrap_or_default().to_owned(), enabled: true, checked: false, alt: None }).collect();
         self.problems_quick_fixes.menu = Some(marker.clone());
+        set.valid.iter().enumerate().map(|(index, item)| MenuAction::Command { id: format!("problems.quickFix.{index}"), title: item.action["title"].as_str().unwrap_or_default().to_owned(), enabled: true, checked: false, alt: None }).collect()
+    }
+
+    /// `QuickFixActionViewItem.showQuickFixes`: `marker`'s fixes' titles in a context menu 10px right of and 4px below
+    /// the light bulb's top left corner.
+    pub(super) fn show_problems_quick_fixes(&mut self, marker: &Arc<Marker>, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.problems_quick_fix_set(marker) else { return };
+        let actions = self.problems_quick_fix_actions(marker, &set);
         let anchor = Bounds { origin: gpui::point(anchor.origin.x + gpui::px(10.), anchor.origin.y + anchor.size.height + gpui::px(4.)), size: gpui::Size::default() };
         let context = self.key_context(window);
         self.show_context_menu_actions(actions, &context, anchor, Vec::new(), window, cx);
     }
 
-    /// `toActions`' run: open the file at the marker, then apply the fix.
+    /// `toActions`' run: open the file at the marker, then apply the fix. The diagnostics may have changed since the
+    /// menu opened, dropping the cached set; selecting then tells the user the fix is no longer available.
     fn run_problems_quick_fix(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(marker) = self.problems_quick_fixes.menu.clone() else { return };
-        let Some(set) = self.problems_quick_fix_set(&marker) else { return };
-        let Some(item) = set.valid.get(index).cloned() else { return };
+        let Some((set, item)) = self.problems_quick_fix_set(&marker).and_then(|set| set.valid.get(index).cloned().map(|item| (set, item))) else {
+            self.notify_warning(crate::nls::localize_key(Some("rscode/workbench/problems#quickFixStale"), "The quick fix is no longer available because the diagnostics changed.").into_owned());
+            cx.notify();
+            return;
+        };
         let target = json!({ "resource": crate::debug::uri_from_string(&marker.resource), "startLineNumber": marker.start_line, "startColumn": marker.start_column });
         self.open_marker_related(&target, window, cx);
         self.apply_code_action(item, set, false, false, window.window_handle(), cx).detach();
     }
 
-    fn problems_quick_fix_set(&self, marker: &Arc<Marker>) -> Option<Rc<CodeActionSet>> {
+    pub(super) fn problems_quick_fix_set(&self, marker: &Arc<Marker>) -> Option<Rc<CodeActionSet>> {
         self.problems_quick_fixes.markers.iter().find(|fixes| Arc::ptr_eq(&fixes.marker, marker)).and_then(|fixes| fixes.set.clone())
     }
 }

@@ -1,6 +1,10 @@
 {
   "name": "example-rust",
   "publisher": "example",
+  "author": {
+    "name": "rokartur",
+    "url": "https://github.com/rokartur"
+  },
   "version": "1.0.0",
   "license": "Apache-2.0",
   "engines": {

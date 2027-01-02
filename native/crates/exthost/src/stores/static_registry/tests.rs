@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -120,12 +120,12 @@ fn signed_registry_search_install_restart_and_update() {
     let mut changed = stores.clone();
     changed.stores[0].url.push_str("/other");
     assert!(changed.install_store(&row.id, Some(&installed), None).is_err());
-    assert!(changed.updates(std::slice::from_ref(&query)).unwrap().is_empty());
+    assert!(changed.updates(std::slice::from_ref(&query)).extensions.is_empty());
     assert!(changed.download(&row, Operation::Install, &root, false).is_err());
     payload["revision"] = json!(2);
     payload["extensions"][0]["versions"].as_array_mut().unwrap().push(release("2.0.0", &v2));
     *index.lock().unwrap() = sign(&signer, &payload);
-    let latest = stores.updates(&[query]).unwrap().remove(0);
+    let latest = stores.updates(&[query]).extensions.remove(0);
     assert_eq!(latest.version, "2.0.0");
     assert_eq!(stores.get_all_compatible_versions("p.theme", None, false, None).unwrap().len(), 2);
     assert_eq!(stores.installable_extension("p.theme", Some("1.0.0"), false, None).unwrap().version, row.version);

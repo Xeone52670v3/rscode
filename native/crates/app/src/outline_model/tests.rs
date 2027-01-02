@@ -89,6 +89,105 @@ fn groups_compact_and_ids_dedupe() {
     assert_eq!(two.groups.iter().map(|group| group.label.as_str()).collect::<Vec<_>>(), ["A", "B"]);
 }
 
+/// `TreeElement.findId`: only the ids of the same container are taken, and a symbol may bear the id a duplicate would get.
+#[test]
+fn duplicate_names_get_the_start_then_a_counter_per_container() {
+    let at = |line: usize, name: &str| symbol(Range::new(line, 1, line, 4), name);
+    let mut parent = at(1, "x");
+    parent.children = vec![at(1, "x"), at(2, "x"), at(2, "x")];
+    let mut duplicate = at(2, "x");
+    duplicate.children = vec![at(2, "x")];
+    let model = OutlineModel::new(vec![("A".into(), vec![parent, duplicate, at(2, "x"), at(2, "x"), at(3, "x_4_1"), at(4, "x"), at(4, "x_4_1_0"), at(5, "x/x")]), ("B".into(), vec![at(1, "x")])]);
+    let ids = |elements: &[OutlineElement]| elements.iter().map(|element| element.id.clone()).collect::<Vec<_>>();
+    let top = &model.groups[0].children;
+    assert_eq!(ids(top), ["x", "x_2_1", "x_2_1_0", "x_2_1_1", "x_4_1", "x_4_1_0", "x_4_1_0_4_1", "x/x"].map(|id| format!("root/provider_0/{id}")));
+    assert_eq!(ids(&top[0].children), ["x", "x_2_1", "x_2_1_0"].map(|id| format!("root/provider_0/x/{id}")));
+    assert_eq!(ids(&top[1].children), ["root/provider_0/x_2_1/x"]);
+    assert_eq!(ids(&model.groups[1].children), ["root/provider_1/x"]);
+}
+
+/// The ids as they were found before the set: by a scan of the earlier siblings.
+fn scanned_id(candidate: &str, start: Option<(usize, usize)>, container_id: &str, siblings: &[String]) -> String {
+    let taken = |id: &str| siblings.iter().any(|sibling| sibling == id);
+    let mut candidate_id = format!("{container_id}/{candidate}");
+    if let Some((line, column)) = start
+        && taken(&candidate_id)
+    {
+        candidate_id = format!("{container_id}/{candidate}_{line}_{column}");
+    }
+    let mut id = candidate_id.clone();
+    let mut index = 0;
+    while taken(&id) {
+        id = format!("{candidate_id}_{index}");
+        index += 1;
+    }
+    id
+}
+
+/// Every symbol under its scanned id, parents first.
+fn scanned_elements(symbols: &[DocumentSymbol], container_id: &str, bucket: &mut Vec<(String, DocumentSymbol)>) {
+    let mut siblings = Vec::new();
+    for symbol in symbols {
+        let id = scanned_id(&symbol.name, Some(symbol.range.start), container_id, &siblings);
+        siblings.push(id.clone());
+        bucket.push((id.clone(), symbol.clone()));
+        scanned_elements(&symbol.children, &id, bucket);
+    }
+}
+
+fn flat_elements(elements: &[OutlineElement], bucket: &mut Vec<(String, DocumentSymbol)>) {
+    for element in elements {
+        bucket.push((element.id.clone(), element.symbol.clone()));
+        flat_elements(&element.children, bucket);
+    }
+}
+
+/// Trees of few names and starts, so that duplicates, and names equal to a duplicate's id, are common.
+#[test]
+fn random_symbols_keep_the_ids_of_the_sibling_scan() {
+    fn random_symbols(depth: usize, next: &mut impl FnMut(usize) -> usize) -> Vec<DocumentSymbol> {
+        let count = if depth == 0 { 0 } else { next(9) };
+        let mut symbols = Vec::new();
+        for _ in 0..count {
+            let name = ["x", "", "x_1_1", "x_1_1_0", "x_1_1_1", "x/x", "x_1", "_1_1"][next(8)];
+            let start = (1 + next(2), 1 + next(2));
+            let mut symbol = symbol(Range { start, end: (9, 9) }, name);
+            symbol.children = random_symbols(depth - 1, next);
+            symbols.push(symbol);
+        }
+        symbols
+    }
+    for seed in 0..200u64 {
+        let mut state = seed * 2654435761 + 1;
+        let mut next = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        let answers: Vec<_> = (0..3).map(|order| (format!("Provider {order}"), random_symbols(3, &mut next))).collect();
+
+        let mut expected = Vec::new();
+        let mut group_ids: Vec<String> = Vec::new();
+        for (order, (label, symbols)) in answers.iter().enumerate() {
+            let id = scanned_id(&format!("provider_{order}"), None, "root", &group_ids);
+            let mut elements = Vec::new();
+            scanned_elements(symbols, &id, &mut elements);
+            if !elements.is_empty() {
+                group_ids.push(id.clone());
+                expected.push((id, label.clone(), elements));
+            }
+        }
+        let mut actual = Vec::new();
+        for group in OutlineModel::new(answers).groups {
+            let mut elements = Vec::new();
+            flat_elements(&group.children, &mut elements);
+            actual.push((group.id, group.label, elements));
+        }
+        assert_eq!(actual, expected, "seed {seed}");
+    }
+}
+
 /// `getItemEnclosingPosition` and `asListOfDocumentSymbols`.
 #[test]
 fn enclosing_item_and_flat_list() {

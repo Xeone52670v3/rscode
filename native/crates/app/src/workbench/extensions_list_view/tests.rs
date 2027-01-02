@@ -16,8 +16,11 @@ use crate::workbench::Workbench;
 fn only_a_stable_build_installs_the_release_version_first() {
     let install = |quality| {
         let _quality = crate::product::test_quality::set(quality);
-        let button = super::install_dropdown("pub.ext".into(), true, Some("Open VSX"));
-        assert_eq!(button.args, [json!("pub.ext"), json!(false), json!("Open VSX")], "the button and its dropdown install from the row's store");
+        let store = exthost::stores::test_support::vscode_store("mirror", "https://mirror.example/gallery");
+        let source = std::rc::Rc::new(("pub.ext".into(), Some(store)));
+        let button = super::install_dropdown("pub.ext".into(), true, Some(source.clone()));
+        assert_eq!(button.args, [json!("pub.ext"), json!(false)], "the store is private to the built-in");
+        assert_eq!(button.source, Some(source));
         let [MenuAction::Command { id, title, .. }] = button.dropdown.as_slice() else { panic!("one dropdown command") };
         (button.label, button.command, id.clone(), title.clone())
     };
@@ -25,7 +28,7 @@ fn only_a_stable_build_installs_the_release_version_first() {
     for quality in [Some("insider"), None] {
         assert_eq!(install(quality), ("Install Pre-Release".into(), "extensions.installPreRelease", "extensions.install".into(), "Install Release Version".into()));
     }
-    assert_eq!(super::install_dropdown("pub.ext".into(), false, None).args[2], serde_json::Value::Null, "no store without one");
+    assert!(super::install_dropdown("pub.ext".into(), false, None).source.is_none());
 }
 
 /// extensionsActions.ts `ManageExtensionAction.getActionGroups`: after enablement, auto update and uninstall come the
@@ -272,4 +275,50 @@ fn update_buttons_keep_the_extension_id_and_version(cx: &mut TestAppContext) {
         assert_eq!(buttons[0].args, [json!("test.pack")]);
         assert_eq!(buttons[0].label, expected);
     }
+}
+
+/// extensionsWidgets.ts ExtensionIconWidget retries a failed gallery icon at its fallback URL.
+#[gpui::test]
+fn a_row_caches_the_fallback_icon_under_the_primary_url(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let url = format!("{base}/icon.svg");
+    let server = std::thread::spawn(move || {
+        let mut paths = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let Some(request) = lines.next() else { break };
+            let path = request.unwrap().split_whitespace().nth(1).unwrap().to_owned();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            let (status, body) = match path.as_str() {
+                "/fallback.svg" => ("200 OK", r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#),
+                _ => ("503 Service Unavailable", ""),
+            };
+            paths.push(path);
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        paths
+    });
+
+    let icon = exthost::stores::Asset { uri: url.clone(), fallback_uri: format!("{base}/fallback.svg") };
+    let gallery = exthost::stores::GalleryExtension { id: "pub.ext".into(), icon: Some(icon), ..Default::default() };
+    workbench.update(cx, |wb, cx| {
+        wb.extensions_viewlet.search.set_value("@installed".into());
+        wb.show_extensions_views(true, cx);
+        wb.extensions_viewlet.panes[0].extensions = vec![Extension { local: None, gallery: Some(gallery), state: ExtensionState::Uninstalled, enablement: EnablementState::EnabledGlobally, running: false, restart_required: false }];
+        drop(wb.extension_row(0, 0, false, workbench.entity_id(), cx));
+    });
+    cx.run_until_parked();
+    drop(TcpStream::connect(addr).unwrap()); // Wake the listener even if the fallback was never requested.
+    assert_eq!(server.join().unwrap(), ["/icon.svg", "/fallback.svg"]);
+    assert!(workbench.read_with(cx, |wb, _| matches!(wb.extensions_viewlet.icons.get(&url), Some(Some(_)))));
 }

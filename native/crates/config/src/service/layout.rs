@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use super::{Settings, formatting_options};
 use crate::configuration::{Inspected, Overrides};
 use crate::json::{self, ParseOptions, Segment};
-use crate::json_edit::set_property;
+use crate::json_edit::try_set_property;
 use crate::model::{Change, ConfigurationModel};
 
 /// network.ts `Schemas.vscodeLayoutSettings`.
@@ -223,7 +223,7 @@ impl Settings {
         let content = if content.trim().is_empty() { "{}".to_owned() } else { content };
         validate_layout_content(&content)?;
         let options = formatting_options(&content, &self.configuration, Path::new(""));
-        if let Some(edit) = set_property(&content, &[Segment::Key(key.to_owned())], value, &options).first() {
+        if let Some(edit) = try_set_property(&content, &[Segment::Key(key.to_owned())], value, &options)?.first() {
             let new_content = format!("{}{}{}", &content[..edit.offset], edit.content, &content[edit.offset + edit.length..]);
             store.set_settings(&active.id, &new_content).map_err(|message| format!("Error while writing to Layout Settings. {message}"))?;
         }

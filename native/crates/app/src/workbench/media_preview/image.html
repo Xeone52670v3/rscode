@@ -3,7 +3,7 @@
 <!-- imagePreviewEditor.ts and imageViewer.ts with their CSS, drawn in a webview where upstream draws them in the workbench DOM. -->
 <head>
 	<meta charset="UTF-8">
-	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {{csp_source}}; script-src 'nonce-{{nonce}}'; style-src 'nonce-{{nonce}}';">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob:; connect-src {{csp_source}}; script-src 'nonce-{{nonce}}'; style-src 'nonce-{{nonce}}';">
 	<style nonce="{{nonce}}">
 		html, body {
 			width: 100%;
@@ -248,26 +248,70 @@
 				document.body.classList.toggle('has-message', message !== undefined);
 			};
 
+			// imageViewer.ts `copyImage`: keep the displayed PNG bytes. Other formats copy at the original size.
+			let source;
+			let loadId = 0;
+			const copyImage = async () => {
+				if (!source) {
+					return;
+				}
+				const { blob, loader } = source;
+				let png = blob;
+				const signature = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
+				if (![137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => signature[i] === byte)) {
+					const canvas = document.createElement('canvas');
+					canvas.width = loader.naturalWidth;
+					canvas.height = loader.naturalHeight;
+					canvas.getContext('2d').drawImage(loader, 0, 0, canvas.width, canvas.height);
+					png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+				}
+				const bytes = await png.arrayBuffer();
+				vscode.postMessage({ type: 'copy-image', bytes }, [bytes]);
+			};
+
+			// Fetch once so a later copy still uses the image on screen even if the file has changed.
+			const loadImage = async src => {
+				if (!src) {
+					return;
+				}
+				const loader = new Image();
+				try {
+					const response = await fetch(src);
+					if (response.ok) {
+						const blob = await response.blob();
+						loader.src = URL.createObjectURL(blob);
+						await loader.decode();
+						return { blob, loader };
+					}
+				} catch {
+					URL.revokeObjectURL(loader.src);
+				}
+			};
+
 			// imagePreviewEditor.ts `_showImage`: decoded before it replaces the current image, so a reload doesn't flash.
 			const setSource = async (src, viewState) => {
-				const loader = new Image();
-				loader.src = src;
-				let decoded = true;
-				try {
-					await loader.decode();
-				} catch {
-					decoded = false;
+				const id = ++loadId;
+				const next = await loadImage(src);
+				if (id !== loadId) {
+					if (next) {
+						URL.revokeObjectURL(next.loader.src);
+					}
+					return;
 				}
 				const keep = hasImage && scale !== 'fit' ? { scale, scrollLeft: container.scrollLeft, scrollTop: container.scrollTop } : viewState;
-				image.src = src;
-				hasImage = decoded;
-				container.classList.toggle('ready', decoded);
-				showMessage(decoded ? undefined : {{load_error}});
-				if (!decoded) {
+				URL.revokeObjectURL(image.src);
+				source = next;
+				hasImage = !!source;
+				container.dataset.vscodeContext = hasImage ? '{"webviewSection":"image"}' : '{}';
+				container.classList.toggle('ready', hasImage);
+				showMessage(hasImage ? undefined : {{load_error}});
+				if (!hasImage) {
+					image.removeAttribute('src');
 					applyScale('fit');
 					return;
 				}
-				needsExplicitSize = !hasIntrinsicWidth(loader);
+				image.src = source.loader.src;
+				needsExplicitSize = !hasIntrinsicWidth(source.loader);
 				lastFitSize = undefined;
 				applyScale('fit');
 				if (keep && keep.scale !== 'fit') {
@@ -326,6 +370,7 @@
 				switch (e.data?.type) {
 					case 'set-source': setSource(e.data.src, e.data.viewState); break;
 					case 'set-scale': applyScale(e.data.scale); break;
+					case 'copy-image': copyImage().catch(() => vscode.postMessage({ type: 'copy-image' })); break;
 					case 'zoom-in': zoomIn(); break;
 					case 'zoom-out': zoomOut(); break;
 				}

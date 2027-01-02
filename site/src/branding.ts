@@ -50,7 +50,6 @@ export const collections = [
     items: [
       { name: "Coverage", files: [["assets/coverage.svg", "Vector"]] },
       { name: "Translation", files: [["assets/translation.svg", "Vector"]] },
-      { name: "Cost", files: [["assets/cost.svg", "Vector"]] },
     ],
   },
 ] as const;

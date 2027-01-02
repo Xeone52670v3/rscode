@@ -1,5 +1,5 @@
-//! The panel and the secondary side bar (panelPart.ts, auxiliaryBarPart.ts, paneCompositePart.ts): floating cards
-//! with a composite title (the views' tabs, the active view's actions, maximize and close) over the active view.
+//! The panel and the secondary side bar (panelPart.ts, auxiliaryBarPart.ts, paneCompositePart.ts): a composite
+//! title (the views' tabs, the active view's actions, maximize and close) over the active view.
 //! Panel views register here with `register_panel_view`; a view container dragged onto the other part moves there
 //! (viewDescriptorService.ts `moveViewContainerToLocation`, stored in `views.customizations`).
 
@@ -25,10 +25,13 @@ pub(super) const OVERFLOW_ITEM: &str = "additionalComposites.action";
 /// paneCompositePart.ts `ACTIVE_PANEL_SETTINGS_KEY` of the panel and of the secondary side bar, in workspace storage.
 const ACTIVE_PANEL_KEY: &str = "workbench.panelpart.activepanelid";
 const ACTIVE_AUXILIARY_BAR_KEY: &str = "workbench.auxiliarybar.activepanelid";
-/// The composite title's height (`--vscode-workbench-titleHeight` of a pane composite part).
+/// part.ts `PartLayout`: the title, header and footer all have the same height.
 const TITLE_HEIGHT: f32 = 32.;
-/// connectedPaneTabs.css `.action-item.icon`: `spacing-size360`.
-pub(super) const ICON_TAB_WIDTH: f32 = 36.;
+const CLASSIC_TITLE_HEIGHT: f32 = 35.;
+/// connectedPaneTabs.css `.action-item.icon`: `spacing-size360`. In paneCompositePart.css the classic icon
+/// has 3px item padding and 2px label padding on each side of its 16px glyph.
+const ICON_TAB_WIDTH: f32 = 36.;
+const CLASSIC_ICON_TAB_WIDTH: f32 = 26.;
 /// views.css `.viewpane-filter-container` `max-width` in a panel title.
 const FILTER_MAX_WIDTH: f32 = 200.;
 const FILTER_MIN_WIDTH: f32 = 150.;
@@ -67,8 +70,9 @@ struct CompositeBar {
     actions_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The part's global actions.
     global_actions_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// The active view whose title actions `actions_bounds` measured: a layout is kept only once they are its own.
-    actions_view: Cell<Option<&'static str>>,
+    /// The view and mode whose actions were measured. A new mode must wait for its own toolbar margins,
+    /// even if the same view is still active and the toolbar just became narrower.
+    actions_view: Cell<Option<(&'static str, bool)>>,
     overflow_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The active view's filter box in the title, empty without one.
     filter_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -108,31 +112,100 @@ fn title_bars(part: Part) -> [&'static str; 2] {
 /// A global title action: its codicon, tooltip, command and whether it is toggled.
 type GlobalAction = (&'static str, &'static str, &'static str, bool);
 
-/// The title width, the tabs, the active view and whether it has a filter box.
-type TabLayoutKey = (Pixels, Vec<&'static str>, Option<&'static str>, bool);
+/// Width, tab measurements (including badges), active view, filter and UI mode. A change to the mode
+/// invalidates the layout even at the same width, as the toolbars and overflow item also change size.
+#[derive(PartialEq)]
+struct TabLayoutKey {
+    title: Pixels,
+    tabs: Vec<(&'static str, f32)>,
+    active: Option<&'static str>,
+    filter: bool,
+    modern: bool,
+}
+
+/// paneCompositePart.css and modernUI/tabs.css. The widths used for fitting, painting and dragging a label
+/// must agree, including the classic label's 2px padding inside its 10px item padding.
+#[derive(Clone, Copy)]
+struct LabelMetrics {
+    font: f32,
+    line_height: f32,
+    padding: f32,
+}
+
+impl LabelMetrics {
+    fn new(modern: bool) -> Self {
+        if modern {
+            Self { font: 13., line_height: 24., padding: 16. }
+        } else {
+            Self { font: 11., line_height: 27., padding: 12. }
+        }
+    }
+}
+
+/// A label measured once for both the overflow calculation and the visible tab.
+struct MeasuredLabel {
+    title: SharedString,
+    text_width: f32,
+    badge: Option<BadgeContent>,
+    badge_text_width: f32,
+    width: f32,
+}
 
 /// A composite bar item being dragged (`CompositeDragAndDropData` of type `composite`), drawn as the browser's drag
 /// image of its element: an activity item's icon, a tab's label.
 #[derive(Clone)]
 pub(super) struct DraggedComposite {
     pub id: &'static str,
-    pub label: SharedString,
-    /// The icon of an activity item, drawn as its mask (`IconSvg::mask`).
-    pub icon: Option<super::view_containers::IconSvg>,
-    pub foreground: Rgba,
-    pub background: Rgba,
+    image: CompositeImage,
+    height: f32,
+    foreground: Rgba,
+}
+
+#[derive(Clone)]
+enum CompositeImage {
+    Label { title: SharedString, metrics: LabelMetrics, background: Rgba },
+    Icon { icon: super::view_containers::IconSvg, width: f32, size: f32 },
 }
 
 impl Render for DraggedComposite {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if let Some(icon) = &self.icon {
-            return div().debug_selector(|| "dragged-composite-icon".into()).size(px(36.)).flex().items_center().justify_center().opacity(0.8).child(icon.mask().size(px(24.)).text_color(self.foreground));
+        let image = div().h(px(self.height)).flex().items_center().opacity(0.8);
+        match &self.image {
+            CompositeImage::Icon { icon, width, size } => image.debug_selector(|| "dragged-composite-icon".into()).w(px(*width)).justify_center().child(icon.mask().size(px(*size)).text_color(self.foreground)),
+            CompositeImage::Label { title, metrics, background } => image.px(px(metrics.padding)).text_size(px(metrics.font)).line_height(px(metrics.line_height)).text_color(self.foreground).bg(*background).child(title.clone()),
         }
-        div().h(px(TITLE_HEIGHT)).px(px(16.)).flex().items_center().text_size(px(13.)).text_color(self.foreground).bg(self.background).opacity(0.8).child(self.label.clone())
     }
 }
 
 impl Workbench {
+    pub(super) fn composite_title_height(&self) -> f32 {
+        if self.modern_ui() { TITLE_HEIGHT } else { CLASSIC_TITLE_HEIGHT }
+    }
+
+    fn composite_icon_width(&self) -> f32 {
+        if self.modern_ui() { ICON_TAB_WIDTH } else { CLASSIC_ICON_TAB_WIDTH }
+    }
+
+    /// activitybarPart.ts `baseWidth`, `actionHeight` and `ICON_SIZE`: only the vertical bar follows
+    /// `workbench.activityBar.compact`. Horizontal icons always use the composite title's own metrics.
+    pub(super) fn dragged_composite(&self, id: &'static str, label: impl Into<SharedString>, icon: Option<super::view_containers::IconSvg>, foreground: Rgba, background: Rgba, vertical: bool) -> DraggedComposite {
+        let modern = self.modern_ui();
+        let mut height = self.composite_title_height();
+        let image = if let Some(icon) = icon {
+            let (width, size) = if vertical {
+                let compact = self.activity_bar_compact();
+                height = if compact { 28. } else if modern { 36. } else { 48. };
+                (if modern { height } else { self.activity_bar_width() }, if compact { 16. } else { 24. })
+            } else {
+                (self.composite_icon_width(), 16.)
+            };
+            CompositeImage::Icon { icon, width, size }
+        } else {
+            CompositeImage::Label { title: label.into(), metrics: LabelMetrics::new(modern), background }
+        };
+        DraggedComposite { id, image, height, foreground }
+    }
+
     pub(super) fn register_panel_view(&mut self, view: PanelView) {
         let open = view.open;
         self.commands.register(format!("{}.focus", view.view_id), move |workbench, _, window, cx| {
@@ -262,21 +335,24 @@ impl Workbench {
         if part == Part::SideBar {
             self.side_bar_view = super::view_locations::side_bar_view_of(id);
             self.set_part_hidden(Part::SideBar, false, cx);
-            return self.editors_changed(cx);
+        } else {
+            let key = match part {
+                Part::AuxiliaryBar => {
+                    self.panel.auxiliary_active = Some(id);
+                    ACTIVE_AUXILIARY_BAR_KEY
+                }
+                _ => {
+                    self.panel.active = Some(id);
+                    ACTIVE_PANEL_KEY
+                }
+            };
+            self.workspace_storage.lock().unwrap().set(key, id.to_string());
+            if !self.is_part_visible(part) {
+                self.set_part_hidden(part, false, cx);
+            }
         }
-        let key = match part {
-            Part::AuxiliaryBar => {
-                self.panel.auxiliary_active = Some(id);
-                ACTIVE_AUXILIARY_BAR_KEY
-            }
-            _ => {
-                self.panel.active = Some(id);
-                ACTIVE_PANEL_KEY
-            }
-        };
-        self.workspace_storage.lock().unwrap().set(key, id.to_string());
-        if !self.is_part_visible(part) {
-            self.set_part_hidden(part, false, cx);
+        if id == super::extensions_view::VIEWLET_ID {
+            self.ensure_extensions_views_when_ready(cx);
         }
         self.editors_changed(cx);
     }
@@ -364,8 +440,11 @@ impl Workbench {
     /// The tabs of the part's composite bar: its pinned items and the active one (compositeBar.ts
     /// `updateCompositeSwitcher`).
     pub(super) fn part_tabs(&self, part: Part) -> Vec<CompositeTab> {
+        self.tabs_with_active(part, self.active_container_in(part))
+    }
+
+    fn tabs_with_active(&self, part: Part, active: Option<&'static str>) -> Vec<CompositeTab> {
         let unpinned = self.unpinned_containers(part);
-        let active = self.active_container_in(part);
         self.part_composites(part).into_iter().filter(|tab| !unpinned.iter().any(|id| id == tab.id) || Some(tab.id) == active).collect()
     }
 
@@ -436,8 +515,8 @@ impl Workbench {
             Part::AuxiliaryBar => (self.panel.auxiliary_active, ACTIVE_AUXILIARY_BAR_KEY),
             _ => (self.panel.active, ACTIVE_PANEL_KEY),
         };
-        let stored = self.workspace_storage.lock().unwrap().get(key).map(str::to_owned);
-        let id = active.map(str::to_owned).or(stored);
+        let stored = if active.is_none() { self.workspace_storage.lock().unwrap().get(key).map(str::to_owned) } else { None };
+        let id = stored.as_deref().or(active);
         let containers = self.part_containers(part);
         let default = match part {
             Part::AuxiliaryBar => containers.first(),
@@ -449,7 +528,7 @@ impl Workbench {
         };
         containers
             .iter()
-            .find(|tab| Some(tab.id) == id.as_deref() && (part == Part::AuxiliaryBar || self.panel_tab_visible(tab)))
+            .find(|tab| Some(tab.id) == id && (part == Part::AuxiliaryBar || self.panel_tab_visible(tab)))
             .or(default)
             .map(|tab| tab.id)
     }
@@ -499,24 +578,44 @@ impl Workbench {
     /// container here; over a part without an active view the title and the message take `editorGroup.dropBackground`.
     fn pane_composite_part(&mut self, part: Part, actions: Vec<GlobalAction>, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let active = self.active_container_in(part);
-        let shown = self.tabs_that_fit(part, active, window);
-        self.composite_bar(part).actions_view.set(active);
+        // Use the same containers for the title, overflow menu and visible items. Gathering them also reads
+        // the pinned order and view locations, so it only needs to happen once per render.
+        let mut entries = self.tabs_with_active(part, active);
+        let icon_bar = self.icon_composite_bar(part);
+        let hidden = self.composite_bar_auto_hidden(part, entries.len());
+        let label = if hidden || icon_bar.is_some() {
+            entries.iter().find(|tab| Some(tab.id) == active).map(|tab| self.view_header_text(tab.title, false))
+        } else {
+            None
+        };
+        if hidden {
+            entries.clear();
+        }
+        let mut labels = Vec::new();
+        let shown = if icon_bar.is_some() {
+            self.fitting_icon_tabs(entries.iter().map(|tab| tab.id), active, self.composite_bar(part).title_bounds.get().size.width)
+        } else {
+            let modern = self.modern_ui();
+            labels = entries.iter().map(|tab| self.measure_tab_label(tab, window)).collect();
+            let tabs = entries.iter().zip(&labels).map(|(tab, label)| (tab.id, if modern { label.width } else { label.width.round() })).collect();
+            self.tabs_that_fit(part, active, tabs)
+        };
+        self.composite_bar(part).actions_view.set(active.filter(|_| icon_bar.is_none() && !hidden).map(|id| (id, self.modern_ui())));
         let background = if part == Part::AuxiliaryBar { "sideBar.background" } else { "panel.background" };
         let tabs_bar = title_bars(part)[0];
         let mut tabs: Vec<AnyElement> = Vec::new();
         let mut overflowing = Vec::new();
         let mut overflow_keybindings = std::collections::HashMap::new();
         let mut previous_inactive = false;
-        let icon_bar = self.icon_composite_bar(part);
-        for tab in self.part_tabs(part) {
+        for (index, tab) in entries.iter().enumerate() {
             match shown.contains(&tab.id) {
                 true => {
                     let checked = Some(tab.id) == active;
                     let divider = previous_inactive && !checked;
                     previous_inactive = !checked;
                     let tab_element = match icon_bar {
-                        Some(footer) => self.icon_composite_tab(&tab, checked, tabs.is_empty(), footer, window, cx),
-                        None => self.panel_tab(&tab, checked, tabs.is_empty(), divider, part, window, cx),
+                        Some(footer) => self.icon_composite_tab(tab, checked, tabs.is_empty(), footer, window, cx),
+                        None => self.panel_tab(tab, &labels[index], checked, tabs.is_empty(), divider, part, window, cx),
                     };
                     let item = self.action_bar_item(tabs_bar, tab.id, tab_element, cx);
                     let item = self.with_composite_menu(item, tabs_bar, tab.id, part, cx);
@@ -527,13 +626,13 @@ impl Workbench {
                     if let Some(keybinding) = self.composite_keybinding_command(tab.id) {
                         overflow_keybindings.insert(id.clone(), keybinding.to_owned());
                     }
-                    overflowing.push(MenuAction::Command { id, title: panel_tab_label(&tab, self), enabled: true, checked: Some(tab.id) == active, alt: None });
+                    overflowing.push(MenuAction::Command { id, title: panel_tab_label(tab, self), enabled: true, checked: Some(tab.id) == active, alt: None });
                 }
             }
         }
         if !overflowing.is_empty() {
             let line = (self.panel.bar_end_insert.as_ref().is_some_and(|(bar, key, before)| *bar == tabs_bar && key == OVERFLOW_ITEM && !before) && cx.has_active_drag()).then(|| self.bar_insert_line(tabs_bar, part, false));
-            tabs.push(self.action_bar_item(tabs_bar, OVERFLOW_ITEM, self.panel_overflow_action(part, overflowing, overflow_keybindings, cx), cx).children(line).into_any_element());
+            tabs.push(self.action_bar_item(tabs_bar, OVERFLOW_ITEM, self.panel_overflow_action(part, icon_bar, overflowing, overflow_keybindings, cx), cx).children(line).into_any_element());
         }
         let drop_feedback = active.is_none() && self.panel.drop_target == Some(part) && cx.has_active_drag();
         let (content, view_actions) = match active {
@@ -549,7 +648,19 @@ impl Workbench {
         });
         let progress_bars = active.into_iter().chain(merged_view).filter_map(|scope| self.scoped_progress_bar(scope)).map(|bar| bar.top(px(-2.)));
         let view_actions = merged_view.or(active).zip(view_actions);
-        let content = div().relative().flex_1().min_h_0().flex().flex_col().child(size_tracker(content_bounds)).child(content).children(progress_bars);
+        let content = div().relative().flex_1().min_h_0().flex().flex_col()
+            .when(part == Part::Panel && !self.modern_ui(), |content| {
+                // panelPart.ts `layout` subtracts 1px only at the top and right, even when maximizing hides the
+                // border. On the left the explicit content width still spans the full part, clipped at its edge.
+                let editor = self.is_part_visible(Part::Editor);
+                match self.arrangement().panel {
+                    Position::Left if editor => content.mr(px(-1.)),
+                    Position::Right if !editor => content.mr(px(1.)),
+                    Position::Top if !editor => content.mb(px(1.)),
+                    _ => content,
+                }
+            })
+            .child(size_tracker(content_bounds)).child(content).children(progress_bars);
         let card = self.pane_composite_card(part, background)
             .on_drag_move(cx.listener(move |workbench, event: &DragMoveEvent<DraggedComposite>, _, cx| {
                 workbench.track_part_drop_target(part, event.bounds.contains(&event.event.position), cx);
@@ -567,8 +678,7 @@ impl Workbench {
                 workbench.panel.drop_target = None;
                 workbench.drop_view_on_location(dragged.id, part, None, cx);
             }));
-        let label = active.and_then(|container| self.part_tabs(part).into_iter().find(|tab| tab.id == container)).map(|tab| self.view_header_text(tab.title, false));
-        if self.composite_bar_auto_hidden(part) {
+        if hidden {
             return card.child(self.icon_bar_title(part, label, view_actions, actions, drop_feedback, cx)).child(content);
         }
         let Some(footer) = icon_bar else {
@@ -584,8 +694,8 @@ impl Workbench {
 
     /// auxiliaryBarPart.ts `shouldShowCompositeBar`: with `workbench.activityBar.autoHide` the secondary side bar
     /// hides its composite bar while it has one container, at any activity bar location (1.148).
-    pub(super) fn composite_bar_auto_hidden(&self, part: Part) -> bool {
-        part == Part::AuxiliaryBar && self.setting("workbench.activityBar.autoHide") == true && self.part_tabs(part).len() <= 1
+    fn composite_bar_auto_hidden(&self, part: Part, containers: usize) -> bool {
+        part == Part::AuxiliaryBar && containers <= 1 && self.setting("workbench.activityBar.autoHide") == true
     }
 
     /// auxiliaryBarPart.ts `resolveConfiguration`: with the activity bar on top or at the bottom the secondary side bar
@@ -597,43 +707,75 @@ impl Workbench {
         self.compact_activity_bar_location()
     }
 
-    /// The header or footer composite bar: the side bar's compact activity bar strip with the part's icon tabs.
+    /// paneCompositePart.css `.header-or-footer` and connectedPaneTabs.css: both side bars use the same
+    /// horizontal strip with a line below the header or above the footer.
+    pub(super) fn horizontal_composite_strip(&self, part: Part, footer: bool, empty: bool, bounds: Rc<Cell<Bounds<Pixels>>>) -> Div {
+        let strip = div().relative().h(px(self.composite_title_height())).flex_none().flex().child(size_tracker(bounds));
+        let (strip, border) = if self.modern_ui() {
+            (strip.bg(self.tab_strip_background()), Some(self.connected_pane_tab_border(part)))
+        } else {
+            (strip.px(px(4.)).overflow_hidden().bg(self.color("activityBarTop.background")), self.theme.color("sideBarActivityBarTop.border").filter(|_| !empty))
+        };
+        strip.when_some(border, |strip, color| {
+            let line = div().absolute().left_0().right_0().h(px(1.)).bg(color);
+            strip.child(if footer { line.top_0() } else { line.bottom_0() })
+        })
+    }
+
     fn icon_composite_strip(&self, part: Part, tabs: Vec<AnyElement>, footer: bool, cx: &mut Context<Self>) -> Div {
-        let line = div().absolute().left_0().right_0().h(px(1.)).bg(self.connected_pane_tab_border(part));
-        let line = if footer { line.top_0() } else { line.bottom_0() };
-        let strip = div()
-            .relative()
-            .h(px(TITLE_HEIGHT))
-            .flex_none()
-            .flex()
-            .bg(self.tab_strip_background())
-            .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_bar_context_menu(part, event.position, window, cx)))
-            .child(line)
-            .child(size_tracker(self.composite_bar(part).title_bounds.clone()));
+        let strip = self.horizontal_composite_strip(part, footer, tabs.is_empty(), self.composite_bar(part).title_bounds.clone())
+            .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_bar_context_menu(part, event.position, window, cx)));
         self.action_bar(title_bars(part)[0], false, strip, cx).children(tabs)
     }
 
-    /// compositeBarActions.ts `CompositeBarActionViewItem` with `icon: true`: the container's 16px icon in a 36px item,
-    /// colored as the activity bar on top (`activityBarTop.*`).
-    fn icon_composite_tab(&self, tab: &CompositeTab, active: bool, first: bool, footer: bool, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let id = tab.id;
-        let color = if active { self.color("activityBarTop.foreground") } else { self.color("activityBarTop.inactiveForeground") };
-        let hover_color = if active { color } else { self.foreground_or("modernTab.hoverForeground") };
+    /// compositeBarActions.ts `CompositeBarActionViewItem` with `icon: true`: a 16px icon. The classic bar
+    /// highlights the entire checked item and places the active indicator on the edge facing the title.
+    pub(super) fn horizontal_composite_item(&self, part: Part, id: &'static str, active: bool, first: bool, footer: bool, window: &Window, cx: &gpui::App) -> Stateful<Div> {
+        let modern = self.modern_ui();
+        let width = self.composite_icon_width();
+        let height = px(self.composite_title_height());
+        let bar = if part == Part::SideBar { super::side_bar::COMPACT_ACTIVITY_BAR } else { title_bars(part)[0] };
+        let focus = (!modern).then(|| self.action_bar_focus(bar, id, cx));
+        let highlighted = active || focus.as_ref().is_some_and(|handle| handle.is_focused(window));
+        let color = self.color(if highlighted { "activityBarTop.foreground" } else { "activityBarTop.inactiveForeground" });
+        let hover_color = if highlighted { color } else if modern { self.foreground_or("modernTab.hoverForeground") } else { self.color("activityBarTop.foreground") };
         let hover_group = SharedString::from(super::ACTIVITY_ITEM_GROUP);
-        let dragged = DraggedComposite { id, label: tab.title.into(), icon: Some(self.compact_activity_drag_icon(id)), foreground: color, background: self.color("sideBar.background") };
         div()
             .id(id)
             .debug_selector(move || id.to_owned())
             .relative()
-            .h(px(TITLE_HEIGHT))
-            .w(px(ICON_TAB_WIDTH))
+            .h(height)
+            .w(px(width))
             .flex_none()
             .cursor_pointer()
             .group(hover_group.clone())
-            .when(active, |item| item.child(self.connected_pane_tab_fill(first, footer, Part::AuxiliaryBar)))
-            .when(!active, |item| item.child(self.inactive_pane_tab_hover(&hover_group, true)))
-            .child(self.compact_activity_icon(id, color, hover_color).h(px(TITLE_HEIGHT)))
-            .child(self.panel_tab_hover(tab, window))
+            .when(modern && active, |item| item.child(self.connected_pane_tab_fill(first, footer, part)))
+            .when(modern && !active, |item| item.child(self.inactive_pane_tab_hover(&hover_group, true)))
+            .when_some(focus, |item, focus| {
+                item.when(active, |item| item.bg(self.color("activityBarTop.activeBackground")))
+                    .child(self.classic_composite_indicator(focus, active, Some(footer)))
+                    .when_some(self.theme.color("contrastActiveBorder"), |item, border| {
+                        let outline = div().absolute().left_0().right_0().top(px(4.5)).bottom(px(4.5));
+                        item.child(contrast_label_outline(outline, &hover_group, active, border))
+                    })
+            })
+            .child(self.compact_activity_icon(id, width, color, hover_color).h(height))
+    }
+
+    fn icon_composite_tab(&self, tab: &CompositeTab, active: bool, first: bool, footer: bool, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = tab.id;
+        let color = self.color(if active { "activityBarTop.foreground" } else { "activityBarTop.inactiveForeground" });
+        let dragged = self.dragged_composite(id, tab.title, Some(self.compact_activity_drag_icon(id)), color, self.color("sideBar.background"), false);
+        // A numbered tab such as Problems keeps its count when the secondary side bar switches to icons.
+        // Reuse the badge already needed by the hover and the bar's known location.
+        let badge = self.tab_badge(tab);
+        let count = badge.as_ref().filter(|_| self.badges_enabled(id)).and_then(|badge| visible_badge(&[super::activity::Badge::Number(badge.number as u64)]));
+        self.horizontal_composite_item(Part::AuxiliaryBar, id, active, first, footer, window, cx)
+            .role(gpui::Role::Tab)
+            .aria_label(tab.title)
+            .aria_selected(active)
+            .children(count.map(|content| self.activity_badge(content, true).debug_selector(move || format!("badge-{id}"))))
+            .child(self.panel_tab_hover(tab, Part::AuxiliaryBar, footer, badge, window))
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
             .on_click(cx.listener(move |workbench, _, window, cx| workbench.open_container_tab(id, window, cx)))
     }
@@ -641,17 +783,22 @@ impl Workbench {
     /// compositePart.ts title area under a header composite bar: the active container's title label, as the side
     /// bar's, and the title actions.
     fn icon_bar_title(&self, part: Part, label: Option<String>, view_actions: Option<(&'static str, AnyElement)>, actions: Vec<GlobalAction>, drop_feedback: bool, cx: &mut Context<Self>) -> Div {
-        let background = if drop_feedback { self.color("editorGroup.dropBackground") } else { self.color("sideBar.background") };
-        let (view_actions, global_actions) = self.pane_composite_actions(part, view_actions, actions, cx);
-        let label = label.map(|label| div().min_w_0().truncate().pl(px(8.)).line_height(px(TITLE_HEIGHT)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(self.foreground_or("sideBarTitle.foreground")).child(label));
+        let modern = self.modern_ui();
+        let (view_actions, global_actions) = self.pane_composite_actions(part, false, view_actions, actions, cx);
+        // auxiliaryBarPart.css caps a plain title label at 40% of the row. Its color is inherited from the part.
+        let label = label.map(|label| div().min_w_0().truncate().line_height(px(self.composite_title_height()))
+            .when(modern, |label| label.pl(px(8.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(self.foreground_or("sideBarTitle.foreground")))
+            .when(!modern, |label| label.flex_none().max_w(gpui::relative(0.4)).pl(px(12.)).text_size(px(11.)))
+            .child(label));
         div()
             .relative()
-            .h(px(TITLE_HEIGHT))
+            .h(px(self.composite_title_height()))
             .flex_none()
             .flex()
             .items_center()
-            .px(px(4.))
-            .bg(background)
+            .when(modern, |title| title.px(px(4.)).bg(self.color("sideBar.background")))
+            .when(!modern, |title| self.classic_composite_title(part, title))
+            .when(drop_feedback, |title| title.bg(self.color("editorGroup.dropBackground")))
             .debug_selector(|| "pane-composite-title".into())
             .children(label)
             .child(view_actions.ml_auto())
@@ -710,7 +857,26 @@ impl Workbench {
     }
 
     fn pane_composite_card(&self, part: Part, background: &str) -> Div {
-        let card = div().flex_1().min_w_0().flex().flex_col().overflow_hidden().border_1().bg(self.color(background));
+        let card = div().flex_1().min_w_0().flex().flex_col().overflow_hidden();
+        if !self.modern_ui() {
+            if part == Part::AuxiliaryBar {
+                return self.classic_side_bar_frame(part, card);
+            }
+            // panelpart.css: the editor-facing edge, except with the main editor area hidden. A bottom panel's
+            // top edge belongs to its title, leaving the full height of the content under that title.
+            let panel = card.bg(self.color(background));
+            if !self.is_part_visible(Part::Editor) {
+                return panel;
+            }
+            let panel = match self.arrangement().panel {
+                Position::Top => panel.border_b_1(),
+                Position::Left => panel.border_r_1(),
+                Position::Right => panel.border_l_1(),
+                Position::Bottom => return panel,
+            };
+            return panel.border_color(self.classic_panel_border());
+        }
+        let card = card.border_1().bg(self.color(background));
         if !self.compact_density() {
             return card.rounded(px(8.)).border_color(self.color(if part == Part::Panel { "surface.border" } else { self.theme.side_bar_card_border() }));
         }
@@ -718,32 +884,51 @@ impl Workbench {
         card.border_color(gpui::transparent_black()).child(self.compact_card_strokes(stroke, [false, true, true, self.part_at_left_edge(part)], true))
     }
 
+    fn classic_panel_border(&self) -> Rgba {
+        self.theme.color("panel.border").unwrap_or_else(|| self.foreground_or("contrastBorder"))
+    }
+
+    /// part.css and compositePart.ts `updateStyles`: the title has 8px side padding and its own optional
+    /// bottom border, independent of the part's separator. Only the secondary side bar has a title background.
+    fn classic_composite_title(&self, part: Part, title: Div) -> Div {
+        let title = title.px(px(8.)).overflow_hidden();
+        let title = if part == Part::AuxiliaryBar {
+            title.when_some(self.theme.color("sideBarTitle.background"), |title, color| title.bg(color))
+        } else if self.arrangement().panel == Position::Bottom && self.is_part_visible(Part::Editor) {
+            title.border_t_1().border_color(self.classic_panel_border())
+        } else {
+            title
+        };
+        let border = self.theme.color(if part == Part::Panel { "panelTitle.border" } else { "sideBarTitle.border" });
+        title.when_some(border, |title, color| title.child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(color)))
+    }
+
     /// `.composite.title`: the tab strip's background with its bottom line, tabs on the left, then the active view's
     /// title actions, a separator (actionbar.css `.separator`) and the global actions on the right: three tab stops.
     fn pane_composite_title(&self, part: Part, tabs: Vec<AnyElement>, view_actions: Option<(&'static str, AnyElement)>, actions: Vec<GlobalAction>, drop_feedback: bool, cx: &mut Context<Self>) -> Div {
         let tabs_bar = title_bars(part)[0];
-        let bottom_line = div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(self.connected_pane_tab_border(part));
+        let modern = self.modern_ui();
         let bar = self.composite_bar(part);
-        let background = if drop_feedback { self.color("editorGroup.dropBackground") } else { self.tab_strip_background() };
         // auxiliaryBarPart.css: `.composite-bar-container` and `.title-actions` share the room beside the global
         // actions; the panel's hugs its tabs.
         let grows = part == Part::AuxiliaryBar;
-        let (view_actions, global_actions) = self.pane_composite_actions(part, view_actions, actions, cx);
+        let (view_actions, global_actions) = self.pane_composite_actions(part, true, view_actions, actions, cx);
         let view_actions = if grows { div().flex().flex_1().justify_end().child(view_actions) } else { view_actions.ml_auto() };
-        let tab_bar = self.action_bar(tabs_bar, false, div().h_full().flex().when(grows, |bar| bar.flex_1()).children(tabs), cx);
+        let tab_bar = self.action_bar(tabs_bar, false, div().h(px(self.composite_title_height())).flex().when(grows, |bar| bar.flex_1()).children(tabs), cx);
         div()
             .relative()
-            .h(px(TITLE_HEIGHT))
+            .h(px(self.composite_title_height()))
             .flex_none()
             .flex()
-            .pr(px(4.))
-            .bg(background)
+            .when(modern, |title| {
+                // connectedPaneTabs.css: the title inherits the part's 8px radius inside its 1px border.
+                let bottom_line = div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(self.connected_pane_tab_border(part));
+                title.pr(px(4.)).bg(self.tab_strip_background()).when(!self.compact_density(), |title| title.rounded_t(px(8.))).child(bottom_line)
+            })
+            .when(!modern, |title| self.classic_composite_title(part, title))
+            .when(drop_feedback, |title| title.bg(self.color("editorGroup.dropBackground")))
             .debug_selector(|| "pane-composite-title".into())
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_bar_context_menu(part, event.position, window, cx)))
-            // connectedPaneTabs.css: the title inherits the part's 8px radius inside its 1px border, which leaves a
-            // dark sliver between the two arcs; the card clips at its border box (overflow-clip-margin), not tighter.
-            .when(!self.compact_density(), |title| title.rounded_t(px(8.)))
-            .child(bottom_line)
             .child(size_tracker(bar.title_bounds.clone()))
             .child(self.with_bar_end_drop(tabs_bar, tab_bar, part, cx))
             .child(view_actions)
@@ -752,96 +937,153 @@ impl Workbench {
 
     /// The active view's title actions with a separator (actionbar.css `.separator`) after them, and the part's
     /// global actions: siblings in the title, as `.title-actions` and `.global-actions` are.
-    fn pane_composite_actions(&self, part: Part, view_actions: Option<(&'static str, AnyElement)>, actions: Vec<GlobalAction>, cx: &mut Context<Self>) -> (Div, Div) {
+    fn pane_composite_actions(&self, part: Part, has_tabs: bool, view_actions: Option<(&'static str, AnyElement)>, actions: Vec<GlobalAction>, cx: &mut Context<Self>) -> (Div, Div) {
         let global_bar = title_bars(part)[1];
         let foreground = self.color("icon.foreground");
         let bar = self.composite_bar(part);
+        let modern = self.modern_ui();
         // The actions keep their width: the tab layout measures them, so they must not shrink for tabs that overflow.
         // paneCompositePart.css `.no-global-actions`: the separator ends the view's actions only while the part has its own.
         let separator = !actions.is_empty();
-        let view_actions = div().relative().flex_none().h_full().flex().items_center().gap(px(4.)).child(size_tracker(bar.actions_bounds.clone())).when_some(view_actions, |bar, (view, view_actions)| {
-            bar.child(self.action_bar(view, false, div().flex().items_center().child(view_actions), cx)).when(separator, |bar| bar.child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(self.color("disabledForeground"))))
+        let view_actions = div().relative().flex_none().h(px(self.composite_title_height())).flex().items_center().gap(px(4.)).child(size_tracker(bar.actions_bounds.clone())).when_some(view_actions, |bar, (view, view_actions)| {
+            bar.when(!modern, |bar| bar.pr(px(4.)))
+                .child(self.action_bar(view, false, div().flex().items_center().child(view_actions), cx))
+                .when(separator, |bar| bar.child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(self.color("disabledForeground"))))
         });
-        let global_actions = div().relative().flex_none().h_full().flex().items_center().child(size_tracker(bar.global_actions_bounds.clone())).child(self.action_bar(global_bar, false, div().flex().items_center().gap(px(4.)).children(actions.into_iter().map(|(icon, title, command, toggled)| {
-                let toggled_background = self.theme.color("actionBar.toggledBackground").unwrap_or(self.color("inputOption.activeBackground"));
-                let action = self.icon(icon, 22., 16., foreground).id(command).debug_selector(move || command.to_owned()).rounded(px(4.)).cursor_pointer().when(toggled, |action| action.bg(toggled_background)).child(self.action_hover(title, command, HoverOptions::managed())).on_click(cx.listener(
-                    move |workbench, _, window, cx| {
-                        workbench.execute_command(command, Vec::new(), window, cx);
-                    },
-                ));
-                self.action_bar_item(global_bar, command, action, cx)
-            })), cx));
+        // paneCompositePart.css: a title containing the composite bar keeps 4px after every global action,
+        // including the last one. Count it in the measured width that decides which tabs fit.
+        let items = actions.into_iter().map(|(icon, title, command, toggled)| {
+            let turns = if !modern && command == "workbench.action.toggleMaximizedPanel" { self.panel_title_icon_turns() } else { 0. };
+            let action = self.turned_icon(icon, 22., 16., foreground, turns)
+                .id(command)
+                .debug_selector(move || command.to_owned())
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(toggled, |action| action.bg(self.theme.color("actionBar.toggledBackground").unwrap_or_else(|| self.color("inputOption.activeBackground"))))
+                .when(!modern, |action| action.hover(|action| action.bg(self.color("toolbar.hoverBackground"))))
+                .child(self.action_hover(title, command, HoverOptions::managed()))
+                .on_click(cx.listener(move |workbench, _, window, cx| {
+                    workbench.execute_command(command, Vec::new(), window, cx);
+                }));
+            self.action_bar_item(global_bar, command, action, cx)
+        });
+        let items = div().flex().items_center().when(modern || has_tabs, |bar| bar.gap(px(4.))).children(items);
+        let global_actions = div().relative().flex_none().h_full().flex().items_center()
+            .when(!modern && has_tabs && separator, |bar| bar.pr(px(4.)))
+            .child(size_tracker(bar.global_actions_bounds.clone()))
+            .child(self.action_bar(global_bar, false, items, cx));
+        // compositepart.css places this padding outside the measured toolbar.
+        let view_actions = if modern { view_actions } else { div().flex().flex_none().pl(px(8.)).child(view_actions) };
         (view_actions, global_actions)
     }
 
-    /// A composite bar tab (`.action-item` with 16px padding); the checked one is the part's own fill, connected to
-    /// the content. Its width is the fractional one Chromium lays out: GPUI rounds a text element's width up, which
-    /// made the Problems tab with its badge 2px wider than the reference's.
-    fn panel_tab(&self, view: &CompositeTab, active: bool, first: bool, divider: bool, part: Part, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Keep the fractional width Chromium paints. GPUI rounds a text element's width up, which made the
+    /// Problems tab with its badge 2px wider. Only the classic overflow calculation uses integer `clientWidth`.
+    fn measure_tab_label(&self, view: &CompositeTab, window: &Window) -> MeasuredLabel {
+        let metrics = LabelMetrics::new(self.modern_ui());
+        let title = self.view_header_text(view.title, true);
+        let title_width = text_width(&title, metrics.font, window);
+        let badge = self.tab_status_badge(view).or_else(|| self.painted_tab_badge(view).map(|badge| BadgeContent::Text(badge.number.to_string())));
+        let mut badge_text_width = 0.;
+        let extra = match &badge {
+            Some(BadgeContent::Text(text)) => {
+                badge_text_width = text_width(text, 10., window);
+                2. + badge_width(badge_text_width)
+            }
+            Some(_) => 18.,
+            None => 0.,
+        };
+        MeasuredLabel { title: title.into(), text_width: title_width, badge, badge_text_width, width: 2. * metrics.padding + title_width + extra }
+    }
+
+    /// panelPart.ts and auxiliaryBarPart.ts `getCompositeBarOptions` give the two bars different badge colors.
+    fn panel_label_badge(&self, part: Part, label: &MeasuredLabel) -> Option<Div> {
+        let content = label.badge.as_ref()?;
+        let panel = part == Part::Panel && !self.modern_ui();
+        let background = self.color(if panel { "panelTitleBadge.background" } else { "activityBarBadge.background" });
+        let foreground = self.foreground_or(if panel { "panelTitleBadge.foreground" } else { "activityBarBadge.foreground" });
+        let badge = div().ml(px(2.)).flex_none().h(px(16.)).flex().items_center().rounded(px(8.)).bg(background).text_color(foreground);
+        // paneCompositePart.css: a 16px circle for a glyph, or 3px 5px padding around a number.
+        let glyph = match content {
+            BadgeContent::Progress => super::activity::progress_badge_icon(foreground),
+            BadgeContent::Icon(icon) => self.badge_icon(icon, 10., foreground),
+            BadgeContent::Text(text) => {
+                let width = badge_width(label.badge_text_width);
+                return Some(badge.w(px(width)).pl(px((width - label.badge_text_width) / 2.)).text_size(px(10.)).whitespace_nowrap().child(text.clone()));
+            }
+        };
+        Some(badge.debug_selector(|| "panel-tab-status-badge".into()).w(px(16.)).justify_center().child(glyph))
+    }
+
+    /// The checked label connects to the content only in the modern strip. The classic bar uses a line
+    /// under the label and the part's foreground on hover or keyboard focus (panelpart.css, auxiliaryBarPart.css).
+    fn panel_tab(&self, view: &CompositeTab, label: &MeasuredLabel, active: bool, first: bool, divider: bool, part: Part, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let modern = self.modern_ui();
+        let metrics = LabelMetrics::new(modern);
         let background = if part == Part::AuxiliaryBar { "sideBar.background" } else { "panel.background" };
         let foreground = if active { self.foreground_or("panelTitle.activeForeground") } else { self.foreground_or("panelTitle.inactiveForeground") };
         let id = view.id;
         let hover_group = SharedString::from(format!("panel-tab-{id}"));
-        // tabs.css `text-transform: none !important` on panel tabs; only the uppercase setting changes them.
-        let label = self.view_header_text(view.title, true);
-        let dragged = DraggedComposite { id, label: view.title.into(), icon: None, foreground, background: self.color(background) };
-        let status_badge = self.tab_status_badge(view).and_then(|content| {
-            let foreground = self.foreground_or("activityBarBadge.foreground");
-            // paneCompositePart.css: a progress badge's 16px circle around the 13px mask, an icon badge's 3px padding
-            // around the codicon at the `.badge-content` 10px font size.
-            let glyph = match content {
-                BadgeContent::Progress => super::activity::progress_badge_icon(foreground),
-                BadgeContent::Icon(icon) => self.badge_icon(icon, 10., foreground),
-                BadgeContent::Text(_) => return None,
-            };
-            Some(div().debug_selector(|| "panel-tab-status-badge".into()).ml(px(2.)).flex_none().size(px(16.)).flex().items_center().justify_center().rounded(px(8.)).bg(self.color("activityBarBadge.background")).child(glyph))
-        });
-        let badge = self.painted_tab_badge(view).filter(|_| status_badge.is_none()).map(|badge| {
-            let count = badge.number;
-            let text = count.to_string();
-            let text_width = text_width(&text, 10., window);
-            let width = badge_width(text_width);
-            // paneCompositePart.css `.badge` 2px from the label, `.badge-content` 10px text centered with 3px 5px padding.
-            div()
-                .ml(px(2.))
-                .flex_none()
-                .w(px(width))
-                .h(px(16.))
-                .pl(px((width - text_width) / 2.))
-                .flex()
-                .items_center()
-                .rounded(px(8.))
-                .text_size(px(10.))
-                .whitespace_nowrap()
-                .bg(self.color("activityBarBadge.background"))
-                .text_color(self.foreground_or("activityBarBadge.foreground"))
-                .child(text)
-        });
+        let dragged = self.dragged_composite(id, label.title.clone(), None, foreground, self.color(background), false);
+        let line = if modern && divider { self.theme.tab_divider() } else { None };
         div()
             .id(id)
             .role(gpui::Role::Tab)
             .aria_label(view.title)
+            .aria_selected(active)
             .relative()
             .h_full()
             .flex_none()
-            .w(px(panel_tab_width(view, self, window)))
-            .pl(px(16.))
+            .w(px(label.width))
+            .pl(px(metrics.padding))
             .flex()
             .items_center()
             .cursor_pointer()
             .text_color(foreground)
-            .when(active, |tab| tab.child(self.connected_pane_tab_fill(first, false, part)))
-            .when(!active, |tab| tab.hover(|tab| tab.text_color(self.foreground_or("modernTab.hoverForeground"))).child(self.inactive_pane_tab_hover(&hover_group, false)).group(hover_group.clone()))
+            .when(modern && active, |tab| tab.child(self.connected_pane_tab_fill(first, false, part)))
+            .when(modern && !active, |tab| tab.hover(|tab| tab.text_color(self.foreground_or("modernTab.hoverForeground"))).child(self.inactive_pane_tab_hover(&hover_group, false)).group(hover_group.clone()))
+            .when(!modern, |tab| {
+                let hover = self.foreground_or(if part == Part::Panel { "panelTitle.activeForeground" } else { "sideBarTitle.foreground" });
+                let focus = self.action_bar_focus(title_bars(part)[0], id, cx);
+                tab.hover(|tab| tab.text_color(hover))
+                    .focus(|tab| tab.text_color(hover))
+                    .child(self.classic_composite_indicator(focus, active, None))
+                    .when_some(self.theme.color("contrastActiveBorder"), |tab, border| {
+                        let outline = div().absolute().left(px(9.)).w(px(label.text_width + 6.)).top(px(1.)).bottom(px(1.));
+                        tab.group(hover_group.clone()).child(contrast_label_outline(outline, &hover_group, active, border))
+                    })
+            })
             // connectedPaneTabs.css `.tab-divider`: 1x16px between two inactive tabs, transparent without `tab.divider`.
-            .when_some(self.theme.tab_divider().filter(|_| divider), |tab, color| {
+            .when_some(line, |tab, color| {
                 tab.child(div().debug_selector(|| "panel-tab-divider".into()).absolute().left_0().top(px((TITLE_HEIGHT - 16.) / 2.)).w(px(1.)).h(px(16.)).bg(color))
             })
-            .child(div().flex_none().w(px(text_width(&label, 13., window))).whitespace_nowrap().line_height(px(24.)).child(label))
-            .children(status_badge)
-            .children(badge)
-            .child(self.panel_tab_hover(view, window))
+            .child(div().flex_none().w(px(label.text_width)).whitespace_nowrap().text_size(px(metrics.font)).line_height(px(metrics.line_height)).child(label.title.clone()))
+            .children(self.panel_label_badge(part, label))
+            .child(self.panel_tab_hover(view, part, false, self.tab_badge(view), window))
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
             .on_click(cx.listener(move |workbench, _, window, cx| workbench.open_container_tab(id, window, cx)))
+    }
+
+    /// paneCompositePart.css `.active-item-indicator`: the label line is 4px up plus a 2px bottom inset.
+    /// An icon shifts 1px down and the footer puts the line at the top. Resolve keyboard focus at paint
+    /// time like action_bar.rs so arrows move the 2px line without rebuilding the part.
+    fn classic_composite_indicator(&self, focus: gpui::FocusHandle, active: bool, icon: Option<bool>) -> impl IntoElement {
+        let edge = self.theme.color(if icon.is_some() { "activityBarTop.activeBorder" } else { "panelTitle.activeBorder" }).filter(|_| active);
+        let focused_edge = self.theme.color("focusBorder");
+        gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let focused = focus.is_focused(window);
+            let Some(color) = (if focused { focused_edge } else { edge }) else { return };
+            let height = px(if focused { 2. } else { 1. });
+            let (inset, y) = match icon {
+                None => (px(10.), bounds.bottom() - px(6.) - height),
+                Some(false) => (px(2.), bounds.bottom() - px(1.) - height),
+                Some(true) => (px(2.), bounds.top() + px(3.)),
+            };
+            let width = bounds.size.width - inset * 2.;
+            if width > px(0.) {
+                window.paint_quad(gpui::fill(Bounds::new(gpui::point(bounds.left() + inset, y), gpui::size(width, height)), color));
+            }
+        }).absolute().inset_0()
     }
 
     pub(super) fn connected_pane_tab_border(&self, part: Part) -> Rgba {
@@ -895,10 +1137,10 @@ impl Workbench {
     }
 
     /// compositeBarActions.ts `computeTitle`: the name and the keybinding of the open command of the container's
-    /// first view that has one (viewContainerModel.ts `keybindingId`), above a bottom panel, else below.
-    fn panel_tab_hover(&self, tab: &CompositeTab, window: &Window) -> impl IntoElement {
-        let part = self.container_location(tab.id);
-        let position = if part == Part::Panel && self.arrangement().panel == Position::Bottom && !self.is_panel_maximized() { HoverPosition::Above } else { HoverPosition::Below };
+    /// first view that has one (viewContainerModel.ts `keybindingId`), above a footer or bottom panel, else below.
+    fn panel_tab_hover(&self, tab: &CompositeTab, part: Part, footer: bool, badge: Option<NumberBadge>, window: &Window) -> impl IntoElement {
+        let above = footer || (part == Part::Panel && self.arrangement().panel == Position::Bottom && !self.is_panel_maximized());
+        let position = if above { HoverPosition::Above } else { HoverPosition::Below };
         let command = match tab.view {
             super::problems_view::MARKERS_VIEW_ID => Some("workbench.actions.view.problems"),
             super::output_view::OUTPUT_VIEW_ID => Some("workbench.action.output.toggleOutput"),
@@ -907,7 +1149,7 @@ impl Workbench {
             _ => None,
         };
         // compositeBarActions.ts `computeTitle`: the name with its keybinding, then " - " and the badge's description.
-        let content = match (command, self.tab_badge(tab)) {
+        let content = match (command, badge) {
             (Some(command), None) => HoverContent::Action { title: tab.title, command },
             (None, None) => HoverContent::Text(tab.title.to_string()),
             (command, Some(badge)) => {
@@ -918,45 +1160,54 @@ impl Workbench {
         self.hover_target(SharedString::from(format!("composite-tab-hover-{}", tab.id)), content, HoverOptions::composite_bar(position))
     }
 
+    /// paneCompositePart.ts `layoutCompositeBar`: a header or footer has 8px padding and reserves a 1px
+    /// side bar border even if the theme omits it. The measured classic strip already excludes a painted border.
+    pub(super) fn fitting_icon_tabs(&self, ids: impl Iterator<Item = &'static str>, active: Option<&'static str>, strip_width: Pixels) -> Vec<&'static str> {
+        if strip_width <= px(0.) {
+            return ids.collect();
+        }
+        let width = self.composite_icon_width();
+        let tabs: Vec<_> = ids.map(|id| (id, width)).collect();
+        let remaining_border = if self.modern_ui() || self.classic_side_bar_border().is_none() { 1. } else { 0. };
+        let limit = f32::from(strip_width) - 8. - remaining_border;
+        fitting_tabs(&tabs, active, limit.max(MIN_COMPOSITE_BAR_WIDTH), 30.)
+    }
+
     /// compositeBar.ts `updateCompositeSwitcher`: the tabs that fit before the title actions (the active one kept,
     /// room made for the overflow action), on the sizes painted last frame; every tab before the first paint. The tabs
     /// are laid out again when the title's width, the tabs or the active view change, and when the title actions grow
     /// (a started terminal's actions); not when they shrink, as the reference (View as Table drops Collapse All without
     /// bringing Terminal back).
-    fn tabs_that_fit(&self, part: Part, active: Option<&'static str>, window: &Window) -> Vec<&'static str> {
-        let icon_bar = self.icon_composite_bar(part).is_some();
-        let tabs: Vec<(&'static str, f32)> = self.part_tabs(part).into_iter().map(|view| (view.id, if icon_bar { ICON_TAB_WIDTH } else { panel_tab_width(&view, self, window) })).collect();
+    fn tabs_that_fit(&self, part: Part, active: Option<&'static str>, tabs: Vec<(&'static str, f32)>) -> Vec<&'static str> {
         let bar = self.composite_bar(part);
-        let title = bar.title_bounds.get().size.width;
+        let modern = self.modern_ui();
+        // panelPart.ts `layout` adjusts the content width only for a right panel. The secondary side bar
+        // reserves 1px for its border even in a theme that defines none.
+        let mut title = if modern { bar.title_bounds.get().size.width } else { bar.content_bounds.get().size.width };
+        if !modern && part == Part::AuxiliaryBar && self.classic_side_bar_border().is_none() {
+            title -= px(1.);
+        }
         if title <= px(0.) {
             return tabs.into_iter().map(|(id, _)| id).collect();
-        }
-        // paneCompositePart.ts `layoutCompositeBar` outside the title: 8px padding and the part's 1px border, no
-        // toolbars; auxiliaryBarPart.ts `overflowActionSize` 30.
-        if icon_bar {
-            return fitting_tabs(&tabs, active, (f32::from(title) - 9.).max(MIN_COMPOSITE_BAR_WIDTH), 30.);
         }
         // paneCompositePart.ts `layoutCompositeBar`: 16px title padding, the toolbars and their 8px padding. The filter
         // box counts at its 200px resting width: the reference lays the tabs out on resize, not when the box grows on focus.
         let filter = f32::from(bar.filter_bounds.replace(Bounds::default()).size.width);
         let filter_basis = if filter > 0. { FILTER_MAX_WIDTH } else { 0. };
         let other_actions = f32::from(bar.actions_bounds.get().size.width + bar.global_actions_bounds.get().size.width) - filter;
-        let key = (title, tabs.iter().map(|(id, _)| *id).collect(), active, filter > 0.);
+        let key = TabLayoutKey { title, tabs, active, filter: filter > 0., modern };
         let cached = bar.tab_layout.borrow().as_ref().filter(|(cached, actions, _)| *cached == key && other_actions <= *actions + 0.5).map(|(_, _, shown)| shown.clone());
-        let shown = match cached {
-            Some(shown) => shown,
-            None => {
-                let limit = f32::from(title) - 16. - (other_actions + filter_basis) - 8.;
-                let shown = fitting_tabs(&tabs, active, limit.max(MIN_COMPOSITE_BAR_WIDTH), overflow_action_size(part));
-                // The first frames paint the actions before they are measured, and a newly active view's actions a frame later.
-                if other_actions > 0. && bar.actions_view.get() == active {
-                    *bar.tab_layout.borrow_mut() = Some((key, other_actions, shown.clone()));
-                }
-                shown
-            }
-        };
-        let tabs_width: f32 = tabs.iter().filter(|(id, _)| shown.contains(id)).map(|(_, width)| width).sum();
-        bar.filter_room.set(filter_room(f32::from(title), tabs_width, shown.len() < tabs.len(), other_actions));
+        // The first frames paint the actions before they are measured, and a newly active view's actions a frame later.
+        let keep = cached.is_none() && other_actions > 0. && bar.actions_view.get() == active.map(|id| (id, modern));
+        let shown = cached.unwrap_or_else(|| {
+            let limit = f32::from(title) - 16. - (other_actions + filter_basis) - 8.;
+            fitting_tabs(&key.tabs, active, limit.max(MIN_COMPOSITE_BAR_WIDTH), overflow_action_size(part))
+        });
+        let tabs_width: f32 = key.tabs.iter().filter(|(id, _)| shown.contains(id)).map(|(_, width)| width).sum();
+        bar.filter_room.set(filter_room(f32::from(title), tabs_width, shown.len() < key.tabs.len(), other_actions, modern));
+        if keep {
+            *bar.tab_layout.borrow_mut() = Some((key, other_actions, shown.clone()));
+        }
         shown
     }
 
@@ -986,10 +1237,13 @@ impl Workbench {
         let Some(panes) = self.generated_panes.get(holder).and_then(|panes| panes.view.as_ref()) else { return size };
         let Some(index) = panes.ids().iter().position(|id| *id == view) else { return size };
         let pane = panes.sizes()[index];
-        match panes.is_horizontal() {
-            true => size.width = px(pane),
-            false => size.height = px(pane - super::view_panes::HEADER_SIZE),
+        // paneview.ts `Pane.layout` subtracts the header from the height in either orientation.
+        if panes.is_horizontal() {
+            size.width = px(pane);
+        } else {
+            size.height = px(pane);
         }
+        size.height -= px(panes.header_size());
         size
     }
 
@@ -1007,25 +1261,41 @@ impl Workbench {
         super::output_view::bounds_tracker(self.composite_bar(self.container_location(container)).filter_bounds.clone())
     }
 
-    /// compositeBarActions.ts `CompositeOverflowActivityActionViewItem`: the "..." item listing the tabs that do not fit.
-    fn panel_overflow_action(&self, part: Part, actions: Vec<MenuAction>, keybinding_commands: std::collections::HashMap<String, String>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let bounds = self.composite_bar(part).overflow_bounds.clone();
-        let hover_group = SharedString::from(format!("composite-overflow-{part:?}"));
-        // modernUI activityBar.css: `.action-label.codicon-more` is 24x24px in `icon.foreground` inside the 28px item.
-        let foreground = self.color("icon.foreground");
-        div()
+    /// paneCompositePart.css `.action-label.codicon-more` is a 20px label in a 26px item. The modern strip
+    /// gives it a 24px hover target in a 28px item (modernUI/activityBar.css).
+    pub(super) fn composite_overflow_item(&self, part: Part, icon_bar: Option<bool>, cx: &gpui::App) -> Stateful<Div> {
+        let modern = self.modern_ui();
+        let hover_group = SharedString::from("composite-overflow");
+        let item = div()
             .id(OVERFLOW_ITEM)
+            .role(gpui::Role::Button)
+            .aria_label(crate::nls::localize_key(Some("vs/workbench/browser/parts/compositeBarActions#additionalViews"), "Additional Views").into_owned())
             .relative()
-            .h_full()
-            .w(px(OVERFLOW_ITEM_WIDTH))
+            .h(px(self.composite_title_height()))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .group(hover_group.clone())
-            .child(self.inactive_pane_tab_hover(&hover_group, false))
-            .child(self.icon("ellipsis", 24., 16., foreground))
+            .group(hover_group.clone());
+        if modern {
+            return item.w(px(OVERFLOW_ITEM_WIDTH))
+                .child(self.inactive_pane_tab_hover(&hover_group, false))
+                .child(self.icon("ellipsis", 24., 16., self.color("icon.foreground")));
+        }
+        let bar = if part == Part::SideBar { super::side_bar::COMPACT_ACTIVITY_BAR } else { title_bars(part)[0] };
+        let focus = self.action_bar_focus(bar, OVERFLOW_ITEM, cx);
+        let foreground = self.foreground_or(if part == Part::Panel { "foreground" } else { "sideBar.foreground" });
+        let hover = self.color("toolbar.hoverBackground");
+        item.w(px(CLASSIC_ICON_TAB_WIDTH))
+            .child(self.icon("ellipsis", 20., 16., foreground).rounded(px(4.)).group_hover(hover_group, move |label| label.bg(hover)))
+            .child(self.classic_composite_indicator(focus, false, Some(icon_bar.unwrap_or(false))))
+    }
+
+    /// compositeBarActions.ts `CompositeOverflowActivityActionViewItem`: the "..." item listing the tabs that do not fit.
+    fn panel_overflow_action(&self, part: Part, icon_bar: Option<bool>, actions: Vec<MenuAction>, keybinding_commands: std::collections::HashMap<String, String>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let bounds = self.composite_bar(part).overflow_bounds.clone();
+        self.composite_overflow_item(part, icon_bar, cx)
             .child(self.action_hover("Additional Views", OVERFLOW_ITEM, HoverOptions::instant()))
             .child(super::output_view::bounds_tracker(bounds.clone()))
             .on_mouse_down(MouseButton::Left, cx.listener({
@@ -1106,13 +1376,15 @@ fn panel_tab_label(view: &CompositeTab, workbench: &Workbench) -> String {
     }
 }
 
-/// The width `panel_tab` paints: 16px padding each side, the title, and the badge 2px after it.
-fn panel_tab_width(view: &CompositeTab, workbench: &Workbench, window: &Window) -> f32 {
-    let badge = match workbench.tab_status_badge(view) {
-        Some(_) => 18.,
-        None => workbench.painted_tab_badge(view).map_or(0., |badge| 2. + badge_width(text_width(&badge.number.to_string(), 10., window))),
-    };
-    32. + text_width(&workbench.view_header_text(view.title, true), 13., window) + badge
+/// paneCompositePart.css: an active label gets a solid high contrast outline, an inactive hovered one a
+/// dashed outline. The separate active indicator below or above it continues to show keyboard focus.
+fn contrast_label_outline(outline: Div, group: &SharedString, active: bool, border: Rgba) -> Div {
+    let outline = outline.border_1();
+    if active {
+        outline.border_color(border)
+    } else {
+        outline.border_dashed().border_color(gpui::transparent_black()).group_hover(group.clone(), move |outline| outline.border_color(border))
+    }
 }
 
 /// `.badge-content`: `min-width: 16px` around the text and its 5px side padding.
@@ -1178,11 +1450,12 @@ pub(super) fn size_tracker(bounds: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement
     .size_full()
 }
 
-/// The room of a focused filter box (`.grow`) once the DOM laid out the shown tabs, the 28px "..." item,
-/// `.title-actions`' 4px left padding, the other title actions and the title's 4px right padding.
-fn filter_room(title: f32, tabs: f32, overflow: bool, other_actions: f32) -> f32 {
-    let overflow = if overflow { OVERFLOW_ITEM_WIDTH } else { 0. };
-    title - tabs - overflow - 4. - other_actions - 4.
+/// The room of a focused filter box (`.grow`) after the shown tabs, the actual "..." item, the actions
+/// and the title and toolbar padding (part.css, compositepart.css and modernUI/padding.css).
+fn filter_room(title: f32, tabs: f32, overflow: bool, other_actions: f32, modern: bool) -> f32 {
+    let overflow_width = if !overflow { 0. } else if modern { OVERFLOW_ITEM_WIDTH } else { CLASSIC_ICON_TAB_WIDTH };
+    let padding = if modern { 8. } else { 24. };
+    title - tabs - overflow_width - other_actions - padding
 }
 
 /// viewDescriptorService.ts `getDefaultViewContainer`: the container registered `isDefault` in the part, the Explorer
@@ -1203,7 +1476,8 @@ mod tests {
     fn the_focused_filter_takes_the_room_the_tabs_leave() {
         // The reference at 1024x768: a 710px title, Problems, Output and Debug Console, the "..." item, the filter's
         // 4px margin, two actions, the separator and the global actions (port/results/workbench/problems.md).
-        assert_eq!(filter_room(710., 306., true, 113.), 255.);
+        assert_eq!(filter_room(710., 306., true, 113., true), 255.);
+        assert_eq!(filter_room(710., 306., true, 113., false), 241.);
     }
 
     const TABS: [(&str, f32); 4] = [("problems", 100.), ("output", 80.), ("debug", 120.), ("terminal", 90.)];
@@ -1262,6 +1536,87 @@ mod tests {
                 let mut title = workbench.pane_composite_title(part, Vec::new(), None, Vec::new(), false, cx);
                 let radii = &title.style().corner_radii;
                 assert_eq!((radii.top_left, radii.top_right), (Some(px(8.).into()), Some(px(8.).into())));
+            }
+        });
+    }
+
+    /// paneCompositePart.css uses a 1px active line and a 2px focus line in place of the connected fill.
+    /// Switching the mode at the same window size must remeasure the title and its label.
+    #[gpui::test]
+    fn modern_ui_off_replaces_connected_panel_tabs_with_underlined_labels(cx: &mut gpui::TestAppContext) {
+        use crate::workbench::problems_view::MARKERS_CONTAINER_ID;
+        let (workbench, cx, ..) = crate::workbench::goto_symbol::tests::open(cx, "classic-panel-tabs", "");
+        workbench.update(cx, |workbench, cx| workbench.open_panel_view(MARKERS_CONTAINER_ID, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("active-composite-tab").is_some());
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting("workbench.experimental.modernUI", json!(false));
+            cx.notify();
+        });
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.update(|window, cx| drop(window.draw(cx)));
+        let title = cx.debug_bounds("pane-composite-title").unwrap();
+        assert_eq!(title.size.height, px(35.));
+        assert!(cx.debug_bounds("active-composite-tab").is_none());
+        let scale = workbench.update_in(cx, |workbench, window, _| {
+            let tabs = workbench.part_tabs(Part::Panel);
+            let problems = tabs.iter().find(|tab| tab.id == MARKERS_CONTAINER_ID).unwrap();
+            let label = workbench.measure_tab_label(problems, window);
+            assert_eq!(label.title, SharedString::from(problems.title.to_uppercase()));
+            assert_eq!(label.width, label.text_width + 24.);
+            window.scale_factor()
+        });
+        for (focused, color, height) in [(false, "panelTitle.activeBorder", 1.), (true, "focusBorder", 2.)] {
+            if focused {
+                workbench.update_in(cx, |workbench, window, cx| {
+                    window.focus(&workbench.action_bar_focus(PANEL_TITLE_BARS[0], MARKERS_CONTAINER_ID, cx), cx);
+                    cx.notify();
+                });
+                cx.update(|window, cx| drop(window.draw(cx)));
+            }
+            let (item, color) = workbench.read_with(cx, |workbench, cx| {
+                (workbench.drawn_action_bar_item_bounds(PANEL_TITLE_BARS[0], MARKERS_CONTAINER_ID, cx), workbench.theme.color(color).unwrap())
+            });
+            let sample = gpui::point(item.center().x, item.bottom() - px(6. + height / 2.)).scale(scale);
+            let width = f32::from(item.size.width - px(20.)) * scale;
+            let drawn = cx.read_rendered_frame(|scene, _| scene.quads.iter().any(|quad| {
+                quad.bounds.contains(&sample) && quad.background.as_solid() == Some(color.into())
+                    && (quad.bounds.size.width.0 - width).abs() < 1.
+                    && quad.bounds.size.height.0 == height * scale
+            }));
+            assert!(drawn, "expected a {height}px line inside {item:?}");
+        }
+    }
+
+    /// panelpart.css draws one separator with the editor, on the title for a bottom panel, and none when
+    /// maximized. Each part keeps square corners even with a theme that defines the modern surface colors.
+    #[gpui::test]
+    fn modern_ui_off_moves_the_panel_separator_with_the_editor(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, ..) = crate::workbench::goto_symbol::tests::open(cx, "classic-panel-edges", "");
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting("workbench.experimental.modernUI", json!(false));
+            cx.notify();
+        });
+        cx.update(|window, cx| drop(window.draw(cx)));
+        workbench.update(cx, |workbench, cx| {
+            workbench.theme.set_customizations(&json!({"panel.border": "#b33f55", "surface.border": "#112233"}), &json!({}));
+            assert_eq!(workbench.classic_panel_border(), gpui::rgb(0xb33f55));
+            for position in [Position::Bottom, Position::Top, Position::Left, Position::Right] {
+                workbench.set_panel_position(position, cx);
+                for maximized in [false, true] {
+                    if maximized {
+                        workbench.toggle_maximized_panel(cx);
+                    }
+                    let mut panel = workbench.pane_composite_card(Part::Panel, "panel.background");
+                    let mut title = workbench.pane_composite_title(Part::Panel, Vec::new(), None, Vec::new(), false, cx);
+                    let edge = |when| (!maximized && position == when).then(|| gpui::AbsoluteLength::from(px(1.)));
+                    let widths = &panel.style().border_widths;
+                    assert_eq!((widths.top, widths.right, widths.bottom, widths.left), (None, edge(Position::Left), edge(Position::Top), edge(Position::Right)));
+                    assert_eq!(title.style().border_widths.top, edge(Position::Bottom));
+                    assert!(panel.style().corner_radii.top_left.is_none());
+                    assert!(title.style().corner_radii.top_left.is_none());
+                }
+                workbench.toggle_maximized_panel(cx);
             }
         });
     }

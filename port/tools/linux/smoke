@@ -1,9 +1,10 @@
 #!/bin/bash
 # Runs the release build on a git repository copy of port/fixtures/workspace with
-# port/fixtures/extensions/linux-smoke-tests in it (git and emmet activate, an edit saves to disk): under Xvfb on Linux
-# (port/tools/build/linux-build port/tools/linux/smoke), in a window on macOS and Windows (Git Bash, windows.yml). APP
-# overrides the binary; FIXTURE=webview-tests runs that fixture instead, as port/tools/extensions/webview-check does on macOS;
-# WAYLAND=1 runs it in a headless sway instead of Xvfb. CI's smoke job runs it on the dev build.
+# port/fixtures/extensions/linux-smoke-tests in it (git and emmet activate, an edit saves to disk, the tokenizer loads
+# from the app root): under Xvfb on Linux (port/tools/build/linux-build port/tools/linux/smoke), in a window on macOS and
+# Windows (Git Bash, windows.yml). APP overrides the binary; FIXTURE=webview-tests runs that fixture instead, as
+# port/tools/extensions/webview-check does on macOS; WAYLAND=1 runs it in a headless sway instead of Xvfb. CI's smoke job
+# runs it on the dev build.
 set -uo pipefail
 # A packaged app (APP=<folder>/rscode) runs its own resources/app/extensions; the dev build the reference's.
 if [[ -z ${APP:-} ]]; then
@@ -16,6 +17,20 @@ trap 'rm -rf "$dir"' EXIT
 # The runner's TEMP is an 8.3 name (RUNNER~1) that git reports by its long name: the app gets the long one.
 if [[ $(uname) == MINGW* ]]; then
   dir=$(cygpath -m -l "$dir")
+fi
+if [[ $(uname) == Linux ]]; then
+  # A first launch over SSH must fail before it takes the single-instance socket.
+  check_no_display() {
+    env -u GPUI_HEADLESS -u DISPLAY -u WAYLAND_DISPLAY timeout 15s "$APP" "$@" --user-data-dir "$dir/no-display" >"$dir/no-display.log" 2>&1
+    code=$?
+    if [[ $code != 1 ]] || ! grep -Fq 'Missing X server or $DISPLAY' "$dir/no-display.log"; then
+      tail -40 "$dir/no-display.log"
+      echo "linux smoke: expected a missing display error, exit $code"
+      exit 1
+    fi
+  }
+  check_no_display
+  ELECTRON_RUN_AS_NODE=1 check_no_display resources/app/out/cli.js .
 fi
 if [[ $(uname) == Linux && -n ${WAYLAND:-} ]]; then
   # WAYLAND=1: a headless sway instead of Xvfb, and no DISPLAY, so GPUI and GTK both take Wayland. sway, not Weston:

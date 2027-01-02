@@ -102,7 +102,7 @@ pub fn shell_name(root_pid: u32) -> Option<String> {
     let children = |pid: u32| processes.iter().filter(move |(_, ppid, _)| *ppid == pid);
     loop {
         let (pid, _, name) = node;
-        if name == "node.exe"
+        if name.eq_ignore_ascii_case("node.exe")
             && let Some(executable) = windows::details(*pid).and_then(|details| node_agent_cli(&details.command_line))
         {
             return Some(executable.to_owned());
@@ -111,7 +111,7 @@ pub fn shell_name(root_pid: u32) -> Option<String> {
             return Some(name.clone());
         }
         // A child whose own first child is conhost.exe is a console host's, passed over.
-        let favourite = children(*pid).find(|(child, _, _)| children(*child).next().is_none_or(|(_, _, grandchild)| grandchild != "conhost.exe"));
+        let favourite = children(*pid).find(|(child, _, _)| children(*child).next().is_none_or(|(_, _, grandchild)| !grandchild.eq_ignore_ascii_case("conhost.exe")));
         match favourite {
             Some(child) => node = child,
             None => return Some(name.clone()),
@@ -120,13 +120,13 @@ pub fn shell_name(root_pid: u32) -> Option<String> {
 }
 
 /// `SHELL_EXECUTABLES`; a python matching `SHELL_EXECUTABLE_REGEXES` is not in it, so it is a program here too.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn is_shell_executable(name: &str) -> bool {
     const SHELLS: [&str; 16] = [
         "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "git-cmd.exe", "wsl.exe", "ubuntu.exe", "ubuntu1804.exe", "kali.exe", "debian.exe", "opensuse-42.exe",
         "sles-12.exe", "julia.exe", "nu.exe", "node.exe", "xonsh.exe",
     ];
-    SHELLS.contains(&name)
+    SHELLS.iter().any(|shell| shell.eq_ignore_ascii_case(name))
 }
 
 /// `NODE_AGENT_CLI_PATTERNS`: an npm-installed agent CLI is a `node.exe` whose command line holds its package folder.
@@ -181,14 +181,33 @@ mod windows {
             }
             let mut length = 0u32;
             NtQueryInformationProcess(process, ProcessCommandLineInformation, std::ptr::null_mut(), 0, &mut length);
-            // u64 words keep the UNICODE_STRING at the start aligned.
-            let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
-            let command_line = match NtQueryInformationProcess(process, ProcessCommandLineInformation, buffer.as_mut_ptr().cast(), length, &mut length) {
-                0 if length as usize >= size_of::<UNICODE_STRING>() => {
-                    let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
-                    String::from_utf16_lossy(std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2))
+            let command_line = if (length as usize) >= size_of::<UNICODE_STRING>() {
+                // u64 words keep the UNICODE_STRING at the start aligned.
+                let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+                let capacity = buffer.len() * size_of::<u64>();
+                match NtQueryInformationProcess(process, ProcessCommandLineInformation, buffer.as_mut_ptr().cast(), capacity as u32, &mut length) {
+                    0 if (size_of::<UNICODE_STRING>()..=capacity).contains(&(length as usize)) => {
+                        let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+                        let base = buffer.as_ptr() as usize;
+                        let end = base + length as usize;
+                        let ptr = text.Buffer as usize;
+                        let byte_len = usize::from(text.Length);
+                        if !text.Buffer.is_null()
+                            && byte_len > 0
+                            && byte_len.is_multiple_of(size_of::<u16>())
+                            && ptr.is_multiple_of(align_of::<u16>())
+                            && ptr >= base + size_of::<UNICODE_STRING>()
+                            && ptr.checked_add(byte_len).is_some_and(|tail| tail <= end)
+                        {
+                            String::from_utf16_lossy(std::slice::from_raw_parts(text.Buffer, byte_len / 2))
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => String::new(),
                 }
-                _ => String::new(),
+            } else {
+                String::new()
             };
             let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
             memory.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -342,5 +361,13 @@ mod tests {
         assert_eq!(find_name("Code Helper --type=gpu-process"), "gpu-process");
         assert_eq!(find_name("electron out/cli.js --x watcher.js"), "electron-nodejs (cli.js watcher.js)");
         assert_eq!(find_name("node server.js"), "node server.js");
+    }
+
+    #[test]
+    fn shell_executables_match_case_insensitively() {
+        assert!(is_shell_executable("pwsh.exe"));
+        assert!(is_shell_executable("PowerShell.EXE"));
+        assert!(is_shell_executable("CMD.EXE"));
+        assert!(!is_shell_executable("python.exe"));
     }
 }

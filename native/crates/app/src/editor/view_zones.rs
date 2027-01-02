@@ -12,6 +12,8 @@ pub struct ViewZone {
     /// is `afterLineNumber` 0, above the first line.
     pub anchor: Option<Position>,
     pub height: f32,
+    /// renderLines.ts `maxCharsPerLine` including the extra columns, converted to pixels in `scroll_width`.
+    min_columns: f32,
     /// The zone sits above its anchor's line instead (`afterLineNumber` of the line before, 0 above the first).
     pub before: bool,
     /// `ordinal: 0`: the zone goes before the zones of the default ordinal after the same line.
@@ -40,7 +42,7 @@ impl ZoneHeights {
 impl OpenEditor {
     pub fn add_view_zone(&mut self, anchor: Option<Position>, height: f32) -> u32 {
         let id = self.view_zones.iter().map(|zone| zone.id + 1).max().unwrap_or(1);
-        self.view_zones.push(ViewZone { id, anchor, height, before: false, first: false });
+        self.view_zones.push(ViewZone { id, anchor, height, min_columns: 0., before: false, first: false });
         id
     }
 
@@ -48,7 +50,15 @@ impl OpenEditor {
     pub fn add_view_zone_first(&mut self, anchor: Option<Position>, height: f32) -> u32 {
         let id = self.view_zones.iter().map(|zone| zone.id + 1).max().unwrap_or(1);
         let index = self.view_zones.iter().position(|zone| !zone.first).unwrap_or(self.view_zones.len());
-        self.view_zones.insert(index, ViewZone { id, anchor, height, before: false, first: true });
+        self.view_zones.insert(index, ViewZone { id, anchor, height, min_columns: 0., before: false, first: true });
+        id
+    }
+
+    /// A zone whose content is `min_columns` typical halfwidth characters wide.
+    pub fn add_wide_view_zone(&mut self, anchor: Option<Position>, height: f32, min_columns: f32) -> u32 {
+        let id = self.add_view_zone(anchor, height);
+        self.view_zones.last_mut().expect("just added").min_columns = min_columns;
+        self.max_zone_columns = self.max_zone_columns.max(min_columns);
         id
     }
 
@@ -60,12 +70,24 @@ impl OpenEditor {
     }
 
     pub fn remove_view_zone(&mut self, id: u32) {
-        self.view_zones.retain(|zone| zone.id != id);
+        self.retain_view_zones(|zone| zone.id != id);
     }
 
     pub fn remove_view_zones(&mut self, ids: impl Iterator<Item = u32>) {
         let ids: HashSet<u32> = ids.collect();
-        self.view_zones.retain(|zone| !ids.contains(&zone.id));
+        self.retain_view_zones(|zone| !ids.contains(&zone.id));
+    }
+
+    fn retain_view_zones(&mut self, keep: impl Fn(&ViewZone) -> bool) {
+        let mut widest = 0_f32;
+        self.view_zones.retain(|zone| {
+            if !keep(zone) {
+                return false;
+            }
+            widest = widest.max(zone.min_columns);
+            true
+        });
+        self.max_zone_columns = widest;
     }
 
     /// The zones as (1-based model line they follow, 0 above the first line, height): `getWhitespaces` in model lines.
@@ -135,12 +157,23 @@ impl OpenEditor {
         ((offset - above) / viewport.line_height).floor() as usize
     }
 
-    /// The zones and where they go between the lines `lines`: the zones under each view line before the last, and
-    /// those above the first line when `lines` starts there, with their ids.
-    pub fn zones_between(&self, lines: std::ops::Range<usize>) -> Vec<(usize, f32, u32)> {
+    /// linesLayout.ts `getWhitespaceViewportData`: the height of the zones wholly above the viewport and
+    /// the zones that intersect it. Either edge can be inside a zone, even when neither adjacent line shows.
+    pub fn visible_zones(&self, viewport: Viewport) -> (f32, Vec<(usize, f32, u32)>) {
         let mut zones: Vec<(usize, f32, u32)> = self.view_zones.iter().filter_map(|zone| Some((self.zone_view_position(zone)?, zone.height, zone.id))).collect();
         zones.sort_by_key(|zone| zone.0);
-        zones.into_iter().filter(|zone| (zone.0 > lines.start || zone.0 == lines.start && lines.start == 0) && zone.0 < lines.end).collect()
+        let mut above = 0.;
+        let mut skipped = 0.;
+        zones.retain(|&(position, height, _)| {
+            let top = viewport.line_top(position) + above;
+            above += height;
+            if top + height <= self.scroll.top {
+                skipped = above;
+                return false;
+            }
+            top < self.scroll.top + viewport.height
+        });
+        (skipped, zones)
     }
 
     /// A zone follows its anchor like a decoration with `NeverGrowsWhenTypingAtEdges`.
@@ -158,7 +191,7 @@ mod tests {
     use crate::editor::LINE_HEIGHT;
     use crate::editor::edit::tests::editor;
 
-    const VIEWPORT: Viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: LINE_HEIGHT, sticky_scroll_lines: 0, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
+    const VIEWPORT: Viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: LINE_HEIGHT, sticky_scroll_lines: 0, surrounding_lines: (0, false), top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
 
     #[test]
     fn a_zone_pushes_the_lines_below_it_down() {
@@ -170,8 +203,9 @@ mod tests {
         assert_eq!(editor.view_line_at(2. * LINE_HEIGHT + 10., VIEWPORT), 2);
         assert_eq!(editor.view_line_at(2. * LINE_HEIGHT + 50. + LINE_HEIGHT + 1., VIEWPORT), 3);
         assert_eq!(editor.view_line_at(LINE_HEIGHT + 1., VIEWPORT), 1);
-        assert_eq!(editor.zones_between(0..4), vec![(2, 50., id)]);
-        assert_eq!(editor.zones_between(2..4), vec![]);
+        assert_eq!(editor.visible_zones(VIEWPORT), (0., vec![(2, 50., id)]));
+        editor.scroll.top = 2. * LINE_HEIGHT + 50.;
+        assert_eq!(editor.visible_zones(VIEWPORT), (50., vec![]));
     }
 
     #[test]
@@ -181,8 +215,26 @@ mod tests {
         assert_eq!(editor.line_top(0, VIEWPORT), 50.);
         assert_eq!(editor.view_zone_top(id, VIEWPORT), Some(0.));
         assert_eq!(editor.view_line_at(10., VIEWPORT), 0);
-        assert_eq!(editor.zones_between(0..2), vec![(0, 50., id)]);
-        assert_eq!(editor.zones_between(1..2), vec![]);
+        assert_eq!(editor.visible_zones(VIEWPORT), (0., vec![(0, 50., id)]));
+        editor.scroll.top = 50.;
+        assert_eq!(editor.visible_zones(VIEWPORT), (50., vec![]));
+    }
+
+    #[test]
+    fn a_tall_zone_survives_both_viewport_edges_between_two_lines() {
+        let mut editor = editor("head\ntail", "\n");
+        let anchor = Some(Position::new(0, 0));
+        let first = editor.add_view_zone(anchor, 20.);
+        let height = 4096. * LINE_HEIGHT;
+        let tall = editor.add_view_zone(anchor, height);
+        let last = editor.add_view_zone(anchor, 30.);
+        assert_eq!(editor.visible_lines(VIEWPORT), 0..1);
+        assert_eq!(editor.visible_zones(VIEWPORT), (0., vec![(1, 20., first), (1, height, tall)]));
+        editor.scroll.top = 2000. * LINE_HEIGHT;
+        assert_eq!(editor.visible_lines(VIEWPORT), 1..2);
+        assert_eq!(editor.visible_zones(VIEWPORT), (20., vec![(1, height, tall)]));
+        editor.scroll.top = LINE_HEIGHT + 20. + height;
+        assert_eq!(editor.visible_zones(VIEWPORT), (20. + height, vec![(1, 30., last)]));
     }
 
     #[test]

@@ -165,3 +165,59 @@ fn argv_warnings_follow_the_display_language_pack() {
     assert_parse(&["--extensionHomePath", "/e"], json!({ "_": [], "extensions-dir": "/e" }), &["Opcja 'extensionHomePath' jest przestarzała: Użyj extensions-dir zamiast tego."]);
     assert_eq!(parse_and_validate(&strings(&["-g", "a.txt:x"])).unwrap_err(), "Argumenty w trybie `--goto` powinny mieć format `FILE(:LINE(:CHARACTER))`.");
 }
+
+/// electronUrlListener.ts registers `--open-url --`. Neither the value nor anything following it can be an option.
+#[test]
+fn a_protocol_url_cannot_add_flags() {
+    for value in ["rscode://pub.ext/callback?x=a=b&y=%20", "--version", "--user-data-dir=other", "--disable-workspace-trust", "tunnel", "--"] {
+        let args = protocol_url_args(strings(&["rscode", "--verbose", "--open-url", "--", value, "--extensionDevelopmentPath=x", "--wait", "notes.txt"]));
+        assert_eq!(args, ["rscode", "--verbose", &format!("--open-url={value}")]);
+        let (parsed, warnings) = parse_and_validate(&args[1..]).unwrap();
+        assert_eq!(parsed.non_empty_string("open-url"), Some(value));
+        assert!(parsed.positional.is_empty() && parsed.subcommand.is_none() && warnings.is_empty());
+        assert!(!parsed.flag("disable-workspace-trust") && !parsed.flag("wait"));
+        assert_eq!(user_data_dir(&args[1..]), None);
+    }
+    for missing in [strings(&["rscode", "--open-url", "--"]), strings(&["rscode", "--open-url", "--", "", "--wait"])] {
+        let args = protocol_url_args(missing);
+        assert_eq!(args, ["rscode", "--open-url="]);
+        assert_eq!(parse_and_validate(&args[1..]).unwrap().0.non_empty_string("open-url"), None);
+    }
+}
+
+#[test]
+fn direct_open_url_and_file_names_after_the_first_terminator_are_unchanged() {
+    let direct = strings(&["rscode", "--open-url", "rscode://file/a", "--wait", "notes.txt"]);
+    assert_eq!(protocol_url_args(direct.clone()), direct);
+    assert_parse(&["--open-url", "rscode://file/a", "--wait", "notes.txt"], json!({ "_": ["notes.txt"], "open-url": "rscode://file/a", "wait": true }), &[]);
+    let files = strings(&["rscode", "--", "--open-url", "--", "a.txt", "b.txt"]);
+    assert_eq!(protocol_url_args(files.clone()), files);
+    let parsed = parse_and_validate(&files[1..]).unwrap().0;
+    assert_eq!(parsed.non_empty_string("open-url"), None);
+    assert_eq!(parsed.positional, files[2..]);
+}
+
+#[test]
+fn a_repeated_open_url_uses_the_last_value_without_printing_the_callback() {
+    let args = strings(&["--open-url", "rscode://file/a", "--open-url=rscode://pub.ext/callback?code=example"]);
+    let (parsed, warnings) = parse_and_validate(&args).unwrap();
+    assert_eq!(parsed.non_empty_string("open-url"), Some("rscode://pub.ext/callback?code=example"));
+    assert_eq!(warnings, ["Option 'open-url' is defined more than once. Using value '[redacted]'."]);
+    let args = strings(&["--open-url=rscode://file/a", "--open-url="]);
+    assert_eq!(parse_and_validate(&args).unwrap().0.non_empty_string("open-url"), None);
+}
+
+#[test]
+fn a_protocol_launch_must_have_a_window_to_take_the_wait_marker() {
+    for arg in ["--open-url=", "--open-url=file:///notes.txt", "--open-url=other://pub.ext/callback", "--open-url=rscode:////invalid"] {
+        let parsed = parse_and_validate(&strings(&[arg, "--wait"])).unwrap().0;
+        assert!(parsed.protocol_url().is_err(), "{arg}");
+    }
+    let parsed = parse_and_validate(&strings(&["--open-url=other://pub.ext/callback", "--wait", "notes.txt"])).unwrap().0;
+    assert!(parsed.protocol_url().unwrap().is_none());
+    assert_eq!(parsed.positional, ["notes.txt"]);
+    let parsed = parse_and_validate(&strings(&["--open-url", "rscode://file/a", "--wait", "notes.txt"])).unwrap().0;
+    assert_eq!(parsed.protocol_url().unwrap().unwrap().into_uri(), Uri::parse("rscode://file/a").unwrap());
+    assert!(parsed.flag("wait"));
+    assert_eq!(parsed.positional, ["notes.txt"]);
+}

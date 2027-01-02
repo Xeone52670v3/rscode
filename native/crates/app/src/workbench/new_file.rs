@@ -134,7 +134,7 @@ impl Workbench {
                 let command = picker.shown[handle as usize].command.clone();
                 self.hide_quick_input_by_id(id, window, cx);
                 let outcome = self.execute_command("workbench.action.openGlobalKeybindings", vec![json!(command)], window, cx);
-                super::quick_access::show_failure("Preferences: Open Keyboard Shortcuts".into(), outcome, window, cx);
+                super::quick_access::show_failure(crate::nls::localize_args("vs/workbench/contrib/quickaccess/browser/commandsQuickAccess#commandWithCategory", "{0}: {1}", &[&crate::nls::localize_key(Some("vs/platform/action/common/actionCommonCategories#preferences"), "Preferences"), &crate::nls::localize_key(Some("vs/workbench/contrib/preferences/browser/preferences.contribution#openGlobalKeybindings"), "Open Keyboard Shortcuts")]), outcome, window, cx);
             }
             Event::Hide => self.quick_inputs.remove(id),
             _ => {}

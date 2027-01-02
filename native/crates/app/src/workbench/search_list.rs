@@ -33,10 +33,18 @@ impl Workbench {
     /// The row the results measure their width on with `workbench.list.horizontalScrolling`: the longest text,
     /// indent included. A uniform list measures one row; the rows' own layout decides the pixels.
     pub(super) fn widest_search_row(&self, rows: &[ResultRow]) -> usize {
-        let text_length = |row: &ResultRow| match &row.kind {
+        // The matches of one line share its text: it is counted once.
+        let mut counted = ("", 0);
+        let mut text_length = |row: &ResultRow| match &row.kind {
             RowKind::Folder { label, .. } => label.chars().count(),
             RowKind::File { file, .. } => self.search.result.files[*file].path.as_os_str().len(),
-            RowKind::Match { file, index } => self.search.result.files[*file].matches[*index].text().chars().count(),
+            RowKind::Match { file, index } => {
+                let text = self.search.result.files[*file].matches[*index].text();
+                if !std::ptr::eq(text, counted.0) {
+                    counted = (text, text.chars().count());
+                }
+                counted.1
+            }
         };
         (0..rows.len()).max_by_key(|&index| rows[index].depth * 2 + text_length(&rows[index])).unwrap_or(0)
     }

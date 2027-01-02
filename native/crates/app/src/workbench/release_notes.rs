@@ -45,7 +45,7 @@ impl Workbench {
                 let document = editor.document();
                 (document.lines.join("\n"), document.path.parent().unwrap_or(Path::new("/")).to_owned())
             }) else {
-                return Outcome::error("Cannot open the current file as Release Notes");
+                return Outcome::error(crate::nls::localize_key(Some("vs/workbench/contrib/update/browser/update.contribution#releaseNotesFromFileNone"), "Cannot open the current file as Release Notes"));
             };
             let text = file.find('#').map_or("", |start| &file[start..]).to_owned();
             let version = crate::product::display_version();

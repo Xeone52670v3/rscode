@@ -124,7 +124,11 @@ impl Workbench {
     /// `getActionableElementActions`'s overlay over the workbench's keys, with testProfileService.ts's global
     /// `testing.hasNonDefaultProfile`.
     pub(super) fn test_item_context(&self, id: &str, window: &Window) -> crate::contextkey::KeyContext {
-        let mut context = self.key_context(window);
+        self.test_item_context_over(self.key_context(window), id)
+    }
+
+    /// `test_item_context` over a `key_context` that several tests share.
+    pub(super) fn test_item_context_over(&self, mut context: crate::contextkey::KeyContext, id: &str) -> crate::contextkey::KeyContext {
         let testing = &self.testing;
         let Some(test) = testing.collection.items.get(id) else { return context };
         let controller = test.controller_id();

@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use gpui_sum_tree::{Bias, ContextLessSummary, Item, SeekTarget, SumTree};
 
+use super::edit_batch::LineChange;
+
 const LINES_PER_CHUNK: usize = 128;
 
 /// Caches line lengths independently of the model's line ending.
@@ -90,8 +92,19 @@ impl Utf16Offsets {
         unreachable!("the cursor selected the chunk containing the offset")
     }
 
+    /// Follows `changes` to `lines`, the text after them. With more changes than chunks, one read of every line is cheaper.
+    pub(super) fn accept_edits(&mut self, lines: &[String], changes: &[LineChange]) {
+        if changes.len() > 1 && changes.len() * LINES_PER_CHUNK > lines.len() {
+            *self = Self::new(lines);
+            return;
+        }
+        for change in changes {
+            self.replace(change.new.start..change.new.start + change.old.len(), lines[change.new.clone()].iter().map(String::as_str));
+        }
+    }
+
     /// Rebuild the touched chunks and keep the summaries of the untouched subtrees.
-    pub(super) fn replace<'a>(&mut self, range: Range<usize>, lines: impl Iterator<Item = &'a str>) {
+    fn replace<'a>(&mut self, range: Range<usize>, lines: impl Iterator<Item = &'a str>) {
         let mut first = self.0.cursor::<Totals>(());
         first.seek(&Line(range.start), Bias::Right);
         let first_start = first.start().lines;

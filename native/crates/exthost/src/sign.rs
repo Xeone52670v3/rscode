@@ -69,7 +69,7 @@ pub fn verify(vsix: &[u8], signature_archive: &[u8], public_key_pem: &str) -> Ve
 
 fn check(vsix: &[u8], signature_archive: &[u8], public_key_pem: &str) -> Result<(), VerificationCode> {
     use VerificationCode::*;
-    let archive = Archive::open(signature_archive.to_vec()).map_err(|_| SignatureArchiveIsInvalidZip)?;
+    let archive = Archive::open(signature_archive).map_err(|_| SignatureArchiveIsInvalidZip)?;
     if archive.entries.len() > MAX_SIGNATURE_ARCHIVE_ENTRIES {
         return Err(SignatureArchiveHasTooManyEntries);
     }
@@ -87,7 +87,7 @@ fn check(vsix: &[u8], signature_archive: &[u8], public_key_pem: &str) -> Result<
         return Err(PackageIntegrityCheckFailed);
     }
     let entries = manifest["entries"].as_object().ok_or(SignatureManifestIsInvalid)?;
-    let package = Archive::open(vsix.to_vec()).map_err(|_| PackageIsInvalidZip)?;
+    let package = Archive::open(vsix).map_err(|_| PackageIsInvalidZip)?;
     if package.entries.len() != entries.len() {
         return Err(SignatureManifestIsInvalid);
     }

@@ -150,7 +150,7 @@ impl WindowsKeyboardMapper {
 
     pub fn label(&self, chords: &[Chord]) -> String {
         let (labels, separator) = ui_modifier_labels(Os::Windows);
-        let keys: Vec<String> = chords.iter().map(|chord| with_modifiers(modifiers(chord), labels, separator, self.chord_key(chord, self.key_label(chord.key)))).collect();
+        let keys: Vec<String> = chords.iter().map(|chord| with_modifiers(modifiers(chord), labels.each_ref(), separator, self.chord_key(chord, self.key_label(chord.key)))).collect();
         keys.join(" ")
     }
 

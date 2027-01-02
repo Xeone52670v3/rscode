@@ -303,6 +303,12 @@ fn only_open_editors_searches_the_open_files_under_their_roots() {
     restrict_to_open_editors(&mut query, &open[..1], &workspace);
     assert!(query.folder_queries.is_empty());
     assert_eq!(query.exclude_pattern, expression(&["**/*"]));
+
+    let folders = [WorkspaceFolder { path: Path::new("/r"), name: "r" }, WorkspaceFolder { path: Path::new("/r/src"), name: "src" }];
+    let workspace = Workspace { folders: &folders, single_folder: false, home: None };
+    let mut query = text(&folders, "", "");
+    restrict_to_open_editors(&mut query, &open[..1], &workspace);
+    assert_eq!(query.folder_queries.iter().map(|folder| folder.folder.as_path()).collect::<Vec<_>>(), [Path::new("/r/src")]);
 }
 
 fn resolve_includes(resource: &str, folders: &[WorkspaceFolder], single_folder: bool) -> Vec<String> {

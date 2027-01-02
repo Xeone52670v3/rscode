@@ -31,7 +31,7 @@ use crate::markdown::{Block, Inline, Span};
 use crate::menus::MenuAction;
 use crate::split_view::{SplitView, View};
 use crate::settings_editor::{
-    self as model, Filters, Inspection, Model, Row, TocRow, ValueType, description_blocks, inspect_setting, parse_query, setting_key_to_display_format, tree_rows, value_type,
+    self as model, Filters, Inspection, Model, Row, TfIdfSearchProvider, TocRow, ValueType, description_blocks, inspect_setting, parse_query, setting_key_to_display_format, tree_rows, value_type,
 };
 use crate::settings_editor::validation::{invalid_type_error, js_string_to_number, validate};
 
@@ -82,6 +82,8 @@ pub struct SettingsEditor {
     inspections: Vec<Inspection>,
     /// The search results in result order, `None` while browsing.
     results: Option<Vec<usize>>,
+    /// The local TF-IDF search provider, kept with the model so its index survives queries.
+    tf_idf: TfIdfSearchProvider,
     rows: Vec<Row>,
     toc: Vec<TocRow>,
     expanded: HashSet<String>,
@@ -129,6 +131,7 @@ impl SettingsEditor {
             model: Model::default(),
             inspections: Vec::new(),
             results: None,
+            tf_idf: TfIdfSearchProvider::new(),
             rows: Vec::new(),
             toc: Vec::new(),
             expanded: HashSet::new(),
@@ -417,7 +420,7 @@ impl Workbench {
             }
         }
         self.keybindings_editor.maximized = false;
-        self.refresh_settings_model();
+        self.refresh_settings_model(true, false);
         if let Some(query) = query {
             self.set_settings_search(query, window, cx);
             self.flush_settings_search(cx);
@@ -484,13 +487,20 @@ impl Workbench {
     }
 
     /// `onConfigUpdate`: the groups of the target, the tree, and each setting's state in the target.
-    fn refresh_settings_model(&mut self) {
+    /// `invalidate_index` marks the TF-IDF index stale on a target or editor-open change; after a configuration change
+    /// `sync_index` compares the corpus once, while a query-only refresh skips both and keeps the index untouched.
+    fn refresh_settings_model(&mut self, invalidate_index: bool, sync_index: bool) {
         let settings = self.settings.lock().unwrap();
         let editor = &mut self.settings_editor;
         editor.groups = registered_groups(&settings.registry, editor.target);
         let groups = &editor.groups;
         let show_advanced = settings.get_value(Some("workbench.settings.alwaysShowAdvancedSettings"), &Default::default()) == Some(json!(true));
         editor.model = Model::new(groups, show_advanced, |id| groups.iter().find(|group| group.extension_id.as_deref() == Some(id)).map_or_else(|| id.to_string(), |group| group.title.clone()));
+        if invalidate_index {
+            editor.tf_idf.invalidate();
+        } else if sync_index {
+            editor.tf_idf.sync(&editor.groups);
+        }
         let folder = editor.folder.as_deref();
         let language = parse_query(&editor.search.value).language_filter;
         editor.inspections = editor.model.settings.iter().map(|setting| inspect_setting(&settings.configuration, &setting.key, editor.target, folder, language.as_deref())).collect();
@@ -503,10 +513,12 @@ impl Workbench {
             return;
         }
         // `onLayoutSettingsChanged`: the Layout tab hides once no named layout is active, and the User tab shows.
+        let mut target_changed = false;
         if self.settings_editor.target == Target::Layout && self.active_layout_settings_id().is_none() {
             self.settings_editor.target = Target::UserLocal;
+            target_changed = true;
         }
-        self.refresh_settings_model();
+        self.refresh_settings_model(target_changed, !target_changed);
         self.render_settings(cx);
     }
 
@@ -516,11 +528,16 @@ impl Workbench {
         let editor = &mut self.settings_editor;
         let raw_query = editor.search.value.trim().replace('\u{203A}', " ");
         let parsed = parse_query(&raw_query);
-        let always_show_advanced = self.settings.lock().unwrap().get_value(Some("workbench.settings.alwaysShowAdvancedSettings"), &Default::default()) == Some(json!(true));
+        let (always_show_advanced, natural_language_search) = {
+            let settings = self.settings.lock().unwrap();
+            let always_show_advanced = settings.get_value(Some("workbench.settings.alwaysShowAdvancedSettings"), &Default::default()) == Some(json!(true));
+            let natural_language_search = settings.get_value(Some("workbench.settings.enableNaturalLanguageSearch"), &Default::default()) != Some(json!(false));
+            (always_show_advanced, natural_language_search)
+        };
         let filters = Filters { parsed: &parsed, raw_query: &raw_query, target: editor.target, inspections: &editor.inspections, always_show_advanced };
         let inspections = &editor.inspections;
         let value_of = |key: &str| editor.model.index_of(key).map(|index| inspections[index].value.clone());
-        editor.results = model::search(&editor.model, &editor.groups, &filters, value_of, |language| languages.is_registered(language));
+        editor.results = model::search_prepared(&editor.model, &editor.groups, &filters, value_of, |language| languages.is_registered(language), &mut editor.tf_idf, natural_language_search);
         editor.toc = model::toc_rows(&editor.model, editor.results.as_deref(), editor.target, &editor.expanded);
         editor.rows = tree_rows(&editor.model, editor.results.as_deref(), editor.category.as_deref(), editor.target);
         // SettingsEditor2: a target can filter out the entire selected group,
@@ -602,7 +619,7 @@ impl Workbench {
             self.save_settings_search_history();
         }
         // The tree elements are inspected with the query's `@lang:` filter (`createSettingsTreeSettingElement`).
-        self.refresh_settings_model();
+        self.refresh_settings_model(false, false);
         self.render_settings(cx);
         self.settings_editor.tree.scroll_to(gpui::ListOffset::default());
     }
@@ -759,7 +776,7 @@ impl Workbench {
         editor.target = target;
         editor.folder = folder;
         editor.value = None;
-        self.refresh_settings_model();
+        self.refresh_settings_model(true, false);
         self.render_settings(cx);
     }
 
@@ -1023,7 +1040,7 @@ impl Workbench {
             .flex()
             .items_center()
             .when_some(count, |widgets, count| {
-                widgets.child(div().mr(px(3.)).px(px(3.)).pt(px(2.)).pb(px(3.)).rounded(px(4.)).text_size(px(11.)).text_color(self.color("descriptionForeground")).child(count))
+                widgets.child(div().debug_selector(|| "settings-result-count".into()).mr(px(3.)).px(px(3.)).pt(px(2.)).pb(px(3.)).rounded(px(4.)).text_size(px(11.)).text_color(self.color("descriptionForeground")).child(count))
             })
             .child(clear)
             .child(filter);
@@ -1464,7 +1481,7 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .child(self.icon("briefcase", 16., 14., self.foreground_or("foreground")))
-                    .child("\u{a0}Managed by your organization")
+                    .child(format!("\u{a0}{}", crate::nls::localize_key(Some("vs/workbench/contrib/preferences/browser/settingsEditorSettingIndicators#policyLabelText"), "Managed by your organization")))
                     // `defaultHoverOptions`: HoverStyle.Pointer below the indicator.
                     .child(div().absolute().inset_0().child(self.hover_target(gpui::ElementId::Name(format!("setting-policy-{}", setting.key).into()), hover, HoverOptions::action_item())))
                     .into_any_element(),

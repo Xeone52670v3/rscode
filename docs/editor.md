@@ -12,7 +12,7 @@ Three types in `app/src/editor.rs` carry the state:
 
 `app/src/editor.rs::EditorGroup` holds the editors of the active group and the other groups ([workbench.md](workbench.md), "Editor groups").
 
-**Invariant:** text changes go through the edit functions of `app/src/editor/edit.rs` (`execute_edits`, `execute_commands`). They update the version id, the undo stack, the tokens and the edit log, and they return a `app/src/editor/edit.rs::ContentChanged`. Code that writes `lines` directly leaves all of those stale.
+**Invariant:** text changes go through the edit functions of `app/src/editor/edit.rs` (`execute_edits`, `execute_commands`). They update the version id, the undo stack, the tokens and the edit log, and they return a `app/src/editor/edit.rs::ContentChanged`. Code that writes `lines` directly leaves all of those stale. What follows the text moves once for all edits that apply together, through `app/src/editor/edit_batch.rs::EditBatch`.
 
 **Invariant:** the caller of an edit hands the returned `ContentChanged` to `app/src/workbench/model_events.rs::model_content_changed`, and a cursor move without an edit goes to `app/src/workbench/model_events.rs::cursor_position_changed`. The host hears the change first, then the listeners of the model and of the active code editor run. An edit the host does not see breaks every language feature of the document.
 

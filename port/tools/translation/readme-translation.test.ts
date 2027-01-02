@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test';
-import { inventory } from './translation-inventory.ts';
-import { coverage, indexMessages, portStrings } from './readme-translation.ts';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { inventory, unescape } from './translation-inventory.ts';
+import { coverage, indexMessages, missingTexts, ownLanguagePacks, packGaps, portStrings, validTranslation, withGaps } from './readme-translation.ts';
 
 const chat = 'vs/workbench/contrib/chat/browser/actions';
 const files = 'vs/workbench/contrib/files/browser/actions';
@@ -28,6 +30,14 @@ test('omitted features contribute neither localized nor untranslated texts, incl
 	expect([...result.keys()].sort()).toEqual(['Open', 'Remote']);
 	expect(result.get('Remote')?.keys).toEqual([{ module: files, key: 'remote' }]);
 	expect(result.get('Open')).toEqual({ routed: false, keys: [{ module: files, key: 'open' }] });
+});
+
+test('a message of vs/base counts though the unit is left out, and a text only a removed feature has a key for stays in review', () => {
+	const date = 'vs/base/common/date';
+	const index = new Map([['now', [{ module: date, key: 'now' }]], ['Move Up', [{ module: chat, key: 'moveUp' }]]]);
+	const base = '| base/common | src/vs/base |  | removed |  | infrastructure |';
+	const sites = inventory(index, { commandPalette: [], nlsKeys: {} }, [...units, base], [{ file: 'native/crates/app/src/x.rs', text: 'fn a() { child("now"); child("Move Up"); }' }]);
+	expect(sites.map(site => [site.english, site.status])).toEqual([['now', 'missing lookup'], ['Move Up', 'review']]);
 });
 
 test('only referenced commands, views and menu labels count, including generated focus commands and descriptions', () => {
@@ -62,6 +72,70 @@ test('a shared label counts once, with its display language key, and a similarly
 const empty = { commandPalette: [], nlsKeys: {} };
 const copy = { module: files, key: 'copy' };
 const index = new Map([['Copy Path', [copy]], ['Open {0}', [{ module: files, key: 'open' }]]]);
+
+test('pack gaps cover the same keys in all 13 languages and never replace a text of the pack', () => {
+	const ids = (locale: string) => Object.entries(packGaps[locale]).flatMap(([module, texts]) => Object.keys(texts).map(key => module + '#' + key));
+	expect(Object.keys(packGaps).sort()).toEqual(['cs', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-br', 'ru', 'tr', 'zh-cn', 'zh-tw']);
+	for (const [locale, modules] of Object.entries(packGaps)) {
+		expect(ids(locale)).toEqual(ids('de'));
+		expect(Object.entries(modules).flatMap(([module, texts]) => Object.entries(texts).filter(([key, text]) => !validTranslation(module + '#' + key, text)))).toEqual([]);
+	}
+	expect(withGaps({ a: { x: 'pack' } }, { a: { x: 'gap', y: 'gap' }, b: { z: 'gap' } })).toEqual({ a: { x: 'pack', y: 'gap' }, b: { z: 'gap' } });
+});
+
+test("the port's own messages have one English text each and a translation with its arguments in every language", () => {
+	const native = join(import.meta.dir, '../../../native/crates');
+	const english = new Map<string, string | undefined>();
+	for (const file of new Bun.Glob('app/src/**/*.rs').scanSync(native)) {
+		if (/(^|\/)tests?(\.rs|\/)|_tests\.rs$/.test(file)) continue;
+		for (const [, id, message] of readFileSync(join(native, file), 'utf8').matchAll(/"(rscode\/[^"#\s]+#[^"\s]+)"\)?(?:,\s*"((?:[^"\\]|\\[^])*)")?/g)) {
+			// The rows of a settings table have the key alone: port-settings.json holds their text.
+			const text = message && !id.startsWith('rscode/configuration#') ? unescape(message) : undefined;
+			if (text !== undefined && english.get(id) !== undefined) expect([id, text]).toEqual([id, english.get(id)!]);
+			english.set(id, text ?? english.get(id));
+		}
+		for (const [id] of readFileSync(join(native, file), 'utf8').matchAll(/rscode\/configuration#[\w.]+/g)) english.set(id, undefined);
+	}
+	expect(english.size).toBeGreaterThan(100);
+	const packs = { ...packGaps, ...Object.fromEntries(ownLanguagePacks().map(pack => [pack.locale, pack.contents])) };
+	expect(Object.keys(packs)).toHaveLength(16);
+	const args = (text: string) => (text.match(/\{\d+\}/g) ?? []).sort();
+	for (const [locale, contents] of Object.entries(packs)) {
+		const own = new Map(Object.entries(contents).filter(([module]) => module.startsWith('rscode/')).flatMap(([module, texts]) => Object.entries(texts).map(([key, text]) => [module + '#' + key, text] as const)));
+		expect([locale, ...own.keys()].sort()).toEqual([locale, ...english.keys()].sort());
+		for (const [id, text] of own) {
+			expect([locale, id, validTranslation(id, text)]).toEqual([locale, id, true]);
+			expect([locale, id, args(text)]).toEqual([locale, id, args(english.get(id) ?? '')]);
+		}
+	}
+});
+
+test('a key without a text in a language is reported, a key built at run time is not', () => {
+	const source = { text: 'localize_key(Some("vs/a#b.c"), "B"); localize_key(Some("vs/a#d"), "D"); format!("vs/a#{key}")' };
+	expect(missingTexts([source], [{ locale: 'pl', contents: { 'vs/a': { 'b.c': 'B', d: 'D' } } }, { locale: 'nb', contents: { 'vs/a': { d: 'D' } } }])).toEqual(['vs/a#b.c: nb']);
+});
+
+test('a reviewed literal is excluded only in its own declaration', () => {
+	const close = new Map([['close', [{ module: files, key: 'close' }]]]);
+	const source = { file: 'native/crates/app/src/workbench/terminal_find.rs', text: 'fn terminal_find_widget() { icon("close"); }\nfn other() { label("close"); }' };
+	expect(inventory(close, empty, units, [source]).map(site => [site.symbol, site.status])).toEqual([['terminal_find_widget', 'invariant'], ['other', 'missing lookup']]);
+});
+
+test('a constant passed to a lookup in another function is a lookup', () => {
+	const source = { file: 'native/crates/app/src/workbench/example.rs', text: `const LABEL: &str = "Copy Path";
+		fn title() { crate::nls::localize_key(Some("${files}#copy"), LABEL); }` };
+	expect(inventory(index, empty, units, [source]).find(site => site.english === 'Copy Path')?.status).toBe('lookup');
+});
+
+test('a constant with the text of another constant that is looked up stays a missing lookup', () => {
+	const source = { file: 'native/crates/app/src/workbench/example.rs', text: `const LABEL: &str = "Copy Path";
+		const RAW: &str = "Copy Path";
+		fn title() { crate::nls::localize_key(Some("${files}#copy"), LABEL); }` };
+	const user = { file: 'native/crates/app/src/workbench/user.rs', text: `fn title() { crate::nls::localize_key(Some("${files}#copy"), SHARED); }` };
+	const owner = { file: 'native/crates/app/src/workbench/owner.rs', text: 'pub const SHARED: &str = "Copy Path";' };
+	const found = inventory(index, empty, units, [source, user, owner]).filter(site => site.english === 'Copy Path');
+	expect(found.map(site => [site.symbol, site.status])).toEqual([['LABEL', 'lookup'], ['RAW', 'missing lookup'], ['SHARED', 'lookup']]);
+});
 
 test('palette, scoped menu and untranslated secondary uses are independent sites', () => {
 	const reference = {

@@ -84,6 +84,7 @@ Before you write a helper, look for its home here. Each row is the one place the
 | Path label relative to the workspace | `app/src/quick_input.rs::path_label` |
 | Fuzzy match with highlight ranges | `app/src/filters.rs::matches_fuzzy`, `app/src/filters.rs::fuzzy_score` |
 | Diff of two texts | `diff/src/lib.rs::compute_diff` |
+| Print to stdout or stderr | `println!` and `eprintln!`; a crate that prints takes them from `stdio/src/lib.rs` at its root |
 
 No shared home yet: a generic button, a select box, a count badge, text measurement (`text_width`), the font constants, the UTF-16 helpers and `basename` each have a copy per feature. Use the copy nearest to your code and do not add one more. Joining the copies is a change of its own, not a side effect of a feature.
 
@@ -99,7 +100,7 @@ A model knows the stock library. The port uses a fork, a pin or only a part of i
 | Web views | No wry. Each OS has its own: WKWebView, WebKitGTK, WebView2. | [webviews.md](webviews.md) |
 | Oniguruma | TextMate grammars run on `onig`, not on the `regex` crate: the grammars need its syntax. `onig` is a copy in `native/vendor/onig` where a search error, such as the backtracking retry limit, reads as no match instead of a panic. | [editor.md](editor.md); `native/vendor/README.md` |
 | khronos-egl | wgpu's GL backend loads EGL through `khronos-egl` 6.0.0, a copy in `native/vendor/khronos-egl`: a failed EGL call that sets no error, as NVIDIA's driver can, fails the GL backend instead of panicking, so the window renders on Vulkan. | `native/vendor/README.md`; `port/notes.md`, "Milestone 23: Linux build" |
-| notify | File watching runs on `notify` 9.0.0, a copy in `native/vendor/notify`: on macOS a failed `FSEventStreamCreate` fails the watch instead of freeing the stream context twice, and on Linux the inotify event loop keeps one allocation per watched folder's path. | [files-and-search.md](files-and-search.md); `native/vendor/README.md` |
+| notify | File watching runs on `notify` 9.0.0, a copy in `native/vendor/notify`: on macOS a failed `FSEventStreamCreate` fails the watch instead of freeing the stream context twice, on Linux the inotify event loop keeps one allocation per watched folder's path, and on Windows `stop_watch` closes its handles when no read is pending. | [files-and-search.md](files-and-search.md); `native/vendor/README.md` |
 | tree-sitter | Grammars are wasm modules, not native libraries: the `tree-sitter` crate runs them on wasmtime (feature `wasm`), one engine for every grammar and one store per parser, the parsers pooled. VS Code's queries name TextMate scopes directly, so their capture names are the scopes the themes match. | [tree-sitter.md](tree-sitter.md) |
 | SQLite | `rusqlite`, reading and writing upstream's `state.vscdb` format. | [settings-and-storage.md](settings-and-storage.md) |
 

@@ -49,7 +49,8 @@ impl Workbench {
         let border = self.theme.color("focusBorder");
         let painted = focus.clone();
         // `activity_item_focus_indicator` draws the activity bar's, which depends on the item being checked.
-        let own_indicator = bar == "activity";
+        let composite = bar == super::side_bar::COMPACT_ACTIVITY_BAR || bar == super::panel::PANEL_TITLE_BARS[0] || bar == super::panel::AUXILIARY_BAR_TITLE_BARS[0];
+        let own_indicator = bar == "activity" || (composite && !self.modern_ui());
         item.relative()
             .track_focus(&focus.clone().tab_stop(tab_stop))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -76,19 +77,25 @@ impl Workbench {
         last.unwrap_or(&items[0].focus) == focus
     }
 
-    /// activityaction.css: a focused checked activity item's label has a rounded `focusBorder` outline outside it, an
-    /// unchecked one the 2px `activityBar.activeBorder` indicator on its left edge.
+    /// activityaction.css: a focused checked item has a `focusBorder` outline, an unchecked one the
+    /// 2px `activityBar.activeBorder` indicator on the same side as the active item.
     pub(super) fn activity_item_focus_indicator(&self, key: &str, checked: bool, cx: &App) -> impl IntoElement {
         let focus = self.action_bar_focus("activity", key, cx);
         let border = self.theme.color("focusBorder");
         let indicator = self.theme.color("activityBar.activeBorder");
+        let modern = self.modern_ui();
+        let right = self.activity_indicator_on_right();
         canvas(|_, _, _| {}, move |bounds, _, window, _| {
             if !focus.is_focused(window) {
                 return;
             }
             let quad = match (checked, border, indicator) {
+                (true, Some(border), _) if !modern => outline(bounds, border, BorderStyle::Solid),
                 (true, Some(border), _) => outline(bounds.dilate(px(1.)), border, BorderStyle::Solid).corner_radii(px(4.)),
-                (false, _, Some(indicator)) => fill(Bounds::new(bounds.origin, gpui::size(px(2.), bounds.size.height)), indicator),
+                (false, _, Some(indicator)) => {
+                    let x = if right { bounds.right() - px(2.) } else { bounds.left() };
+                    fill(Bounds::new(gpui::point(x, bounds.top()), gpui::size(px(2.), bounds.size.height)), indicator)
+                }
                 _ => return,
             };
             window.paint_quad(quad);
@@ -115,6 +122,13 @@ impl Workbench {
         if let Some(drawn) = drawn.filter(|items| !items.is_empty()) {
             self.action_bars.previous.borrow_mut().insert(bar, drawn);
         }
+    }
+
+    /// How many items of the bar the last frame drew: a bar forgotten before the frame drew its items once. The
+    /// glass-button test that uses it runs where a custom title bar has a left area; macOS has none.
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(super) fn drawn_action_bar_item_count(&self, bar: &'static str) -> usize {
+        self.action_bars.drawn.borrow().get(bar).map_or(0, Vec::len)
     }
 
     /// Where the last frame drew the bar's item `key`.

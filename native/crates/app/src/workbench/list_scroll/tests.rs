@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use config::registry::Registry;
 use config::service::Settings;
 use config::workspace::Workspace;
+use exthost::extension_management::UserExtensions;
 use exthost::scan::scan_extension;
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
 use serde_json::json;
@@ -58,6 +59,93 @@ fn wheel(workbench: &gpui::Entity<Workbench>, lines: f32, modifiers: Modifiers, 
     let bounds = workbench.read_with(cx, |workbench, _| workbench.list_scroller(ListId::Explorer).bounds());
     cx.simulate_event(ScrollEvent { position: bounds.center(), delta: ScrollDelta::Lines(point(0., lines)), modifiers, ..Default::default() });
     cx.run_until_parked();
+}
+
+/// scrollableElement.ts `onDidChangeDefaultScrollbarSize` leaves explicit sizes alone.
+#[gpui::test]
+fn closing_the_group_releases_both_tab_scrollbars_and_preserves_its_neighbor(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("group-scrolls", cx);
+    workbench.update(cx, |wb, _| {
+        let group = wb.editors.id;
+        let neighbor = ListId::EditorTabs { group: group + 1, upper: false };
+        let owned = [ListId::EditorTabs { group, upper: false }, ListId::EditorTabs { group, upper: true }, ListId::ExtensionPage(group), ListId::ExtensionBody(group)];
+        wb.list_scroll(neighbor);
+        for id in owned {
+            wb.list_scroll(id);
+        }
+        wb.remove_group_scrolls(group);
+        for id in owned {
+            assert!(!wb.list_scrolls.lists.contains_key(&id));
+        }
+        assert!(wb.list_scrolls.lists.contains_key(&neighbor));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn modern_ui_switches_only_default_scrollbar_sizes(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("scrollbar-sizes", cx);
+    workbench.update(cx, |wb, _| {
+        wb.update_setting("workbench.list.horizontalScrolling", json!(true));
+        let tabs = ListId::EditorTabs { group: wb.editors.id, upper: false };
+        for (modern, size, radius) in [(true, 8., 4.), (false, 10., 0.), (true, 8., 4.)] {
+            wb.update_setting("workbench.experimental.modernUI", json!(modern));
+            assert_eq!(wb.scrollbar_sizes(ListId::Explorer), (size, size));
+            assert_eq!(wb.scrollbar_sizes(ListId::SettingsTree), (size, 0.));
+            assert_eq!(wb.scrollbar_slider_radius(), px(radius));
+            assert_eq!(wb.scrollbar_sizes(ListId::MarkerMessage), (6., 6.));
+            assert_eq!(wb.scrollbar_sizes(ListId::ContextMenu(0)), (7., 0.));
+            for (sizing, height) in [("default", 3.), ("large", 10.)] {
+                wb.update_setting("workbench.editor.titleScrollbarSizing", json!(sizing));
+                assert_eq!(wb.scrollbar_sizes(tabs), (0., height));
+            }
+        }
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// horizontalScrollbar.ts places the track at the bottom. Only tabs.css `.modern-ui-tabs` moves it
+/// to the top. A press on the opposite edge must reach the tab instead of starting a slider drag.
+#[gpui::test]
+fn modern_ui_moves_the_overflowing_tab_scrollbar_hitbox_to_the_top(cx: &mut TestAppContext) {
+    let files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt", "h.txt"];
+    let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("scrollbar-tabs", &files, cx);
+    cx.simulate_resize(gpui::size(px(760.), px(600.)));
+    let list = workbench.update(cx, |wb, cx| {
+        let user = dir.join("User");
+        std::fs::create_dir_all(&user).unwrap();
+        wb.settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user, None)));
+        wb.update_setting("workbench.editor.titleScrollbarVisibility", json!("visible"));
+        wb.update_setting("workbench.editor.tabSizing", json!("fixed"));
+        wb.update_setting("workbench.editor.tabSizingFixedMinWidth", json!(120));
+        wb.update_setting("workbench.editor.tabSizingFixedMaxWidth", json!(120));
+        wb.editors.activate(0);
+        wb.editors_changed(cx);
+        ListId::EditorTabs { group: wb.editors.id, upper: false }
+    });
+    for (modern, sizing, height) in [(true, "default", 3.), (false, "default", 3.), (false, "large", 10.), (true, "large", 10.)] {
+        workbench.update(cx, |wb, cx| {
+            wb.update_setting("workbench.experimental.modernUI", json!(modern));
+            wb.update_setting("workbench.editor.titleScrollbarSizing", json!(sizing));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bounds = workbench.read_with(cx, |wb, _| {
+            let scroller = wb.list_scroller(list);
+            assert!(scroller.max_position().x > 0.);
+            scroller.bounds()
+        });
+        for top in [true, false] {
+            let inset = px(height - 1.);
+            let position = point(bounds.left() + px(22.), if top { bounds.top() + inset } else { bounds.bottom() - inset });
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            cx.simulate_mouse_down(position, gpui::MouseButton::Left, Modifiers::none());
+            let dragging = workbench.read_with(cx, |wb, _| wb.list_scrolls.lists[&list].drag.is_some());
+            cx.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::none());
+            assert_eq!(dragging, top == modern, "{sizing} scrollbar, modern {modern}, top {top}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// listCommands.ts `list.scrollDown` (10px) and scrollableElement.ts `_onMouseWheel`: 50px a notch times
@@ -236,6 +324,10 @@ fn the_panels_draw_their_bodies_in_a_scrollable(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_views_and_pages_draw_their_bodies_in_a_scrollable(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = explorer("views", cx);
+    // The Extensions panes are built once the installed extensions are known, as main.rs sets them at startup.
+    let user_dir = std::env::temp_dir().join(format!("code-gpui-list-views-extensions-{}", std::process::id()));
+    std::fs::create_dir_all(&user_dir).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.set_installed_extensions(Vec::new(), UserExtensions::new(user_dir.clone(), "1.151.0"), Vec::new(), cx));
     let views = [
         ("workbench.files.action.focusOpenEditorsView", "open-editors"),
         ("workbench.view.extensions", "workbench.views.extensions.popular"),
@@ -248,6 +340,7 @@ fn the_views_and_pages_draw_their_bodies_in_a_scrollable(cx: &mut TestAppContext
         assert!(drawn.contains(&id), "{command} draws {id} in a scrollable: {drawn:?}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(user_dir).unwrap();
 }
 
 /// A list's scroll layer is laid out from the list's bounds of the frame before: a list drawn for the first time, as

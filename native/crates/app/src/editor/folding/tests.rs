@@ -172,7 +172,7 @@ fn collapse() {
 
 /// Applies an edit to `text` and moves the model's regions with it, as the text model's decorations do.
 fn edit(model: &mut FoldingModel, text: &mut Vec<String>, start: Position, end: Position, inserted: &str) {
-    model.accept_edit(start, end, end_of(start, inserted), text[start.line].chars().count());
+    model.accept_edits(&EditBatch::one(start, end, end_of(start, inserted)), |_| text[start.line].chars().count());
     let mut joined = text.join("\n");
     let offset = |position: Position| text[..position.line].iter().map(|line| line.len() + 1).sum::<usize>() + text[position.line].char_indices().nth(position.column).map_or(text[position.line].len(), |(index, _)| index);
     joined.replace_range(offset(start)..offset(end), inserted);
@@ -694,6 +694,18 @@ fn a_hyphen_next_to_a_class_escape_is_literal() {
     let pattern = marker_regex(css, "").unwrap();
     assert_eq!(pattern.find("  background-color: red;"), Some((2, 18)));
     assert_eq!(marker_regex(r"[a\d-z]", "").unwrap().find("-"), Some((0, 1)));
+}
+
+/// Razor `wordPattern` (the C# extension's language configuration): a `[` inside a class is a literal bracket, as in
+/// JavaScript without the `v` flag, so the class closes at its own `]` and `#` stays a word character.
+#[test]
+fn a_bracket_inside_a_class_is_literal() {
+    let razor = r#"(-?\d*\.\d\w*)|([^`~!@$^&*()\-=+[{\]}\\|;:'",.<>/\s]+)"#;
+    let pattern = marker_regex(razor, "").unwrap();
+    assert_eq!(pattern.find("total#net = 1"), Some((0, 9)));
+    assert_eq!(pattern.find("[x"), Some((1, 2)), "the class excludes the bracket itself");
+    assert_eq!(marker_regex("[[:alpha:]]", "").unwrap().find("a]"), Some((0, 2)), "JavaScript has no POSIX bracket: the class ends at the first `]`");
+    assert_eq!(marker_regex("[a[b]]", "v").unwrap().find("b"), Some((0, 1)), "the `v` flag nests classes");
 }
 
 /// `new RegExp(pattern, flags)`: `^` and `$` anchor the whole text, or each line with the `m` flag. json's

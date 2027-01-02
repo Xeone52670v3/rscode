@@ -48,7 +48,7 @@ export function shipsFetchedFile(path: string, target: string): boolean {
 }
 
 /**
- * The port's built-ins (port/notes.md "Built-in extensions"): its own in port/extensions, then `fetchedBuiltinNames`
+ * The port's built-ins (port/notes.md "Built-in extensions"): its own in extensions/builtin, then `fetchedBuiltinNames`
  * fetched for `target` (VS Code's target platform name, darwin-arm64) into native/target.
  */
 export function portBuiltins(target: string): string[] {
@@ -57,7 +57,7 @@ export function portBuiltins(target: string): string[] {
 
 export function ownBuiltins(packagedProduct?: string, extensionsDir = join(vscodeSrc, 'extensions')): string[] {
 	const root = join(import.meta.dir, '../../..');
-	const own = shippedBuiltins(join(root, 'port/extensions'));
+	const own = shippedBuiltins(join(root, 'extensions/builtin'));
 	const product = packagedProduct ?? join(root, 'port/product.json');
 	const rules = JSON.parse(readFileSync(product, 'utf8')).extensionDistribution ?? {};
 	if (!Object.keys(rules).length) return own;

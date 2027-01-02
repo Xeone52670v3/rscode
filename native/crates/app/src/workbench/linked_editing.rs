@@ -53,7 +53,7 @@ impl Workbench {
             cx.notify();
             Outcome::done()
         });
-        self.commands.register("_executeLinkedEditingProvider", |workbench, args, _, cx| workbench.execute_linked_editing_provider(&args, cx));
+        self.register_model_command("_executeLinkedEditingProvider", |workbench, args, cx| workbench.execute_linked_editing_provider(&args, cx));
     }
 
     /// `LinkedEditingInputVisible`.

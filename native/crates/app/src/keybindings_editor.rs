@@ -473,6 +473,8 @@ const META: usize = 3;
 /// (`CTRL` to `META`): the UI, aria or user settings label of `os`, and `option` for Alt and `meta` for Meta.
 fn is_modifier_word(os: Os, modifier: usize, word: &str) -> bool {
     let extra = ["", "", "option", "meta"][modifier];
-    let labels = [keybindings::ui_modifier_labels(os).0[modifier], keybindings::aria_modifier_labels(os)[modifier], keybindings::user_settings_modifier_labels(os)[modifier], extra];
+    let aria = keybindings::aria_modifier_labels(os);
+    let ui = keybindings::ui_modifier_labels(os).0;
+    let labels = [&*ui[modifier], &aria[modifier], keybindings::user_settings_modifier_labels(os)[modifier], extra];
     labels.iter().any(|label| !label.is_empty() && label.to_lowercase() == word.to_lowercase())
 }

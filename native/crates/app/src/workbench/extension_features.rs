@@ -37,7 +37,7 @@ const FEATURES: [Feature; 18] = [
     ("views", || localize_key(Some("vs/workbench/api/browser/viewsExtensionPoint#views"), "Views")),
     ("authentication", || localize_key(Some("vs/workbench/contrib/authentication/browser/authentication.contribution#authentication"), "Authentication")),
     ("notebooks", || localize_key(Some("vs/workbench/contrib/notebook/browser/notebookExtensionPoint#notebooks"), "Notebooks")),
-    (LANGUAGE_SERVERS, || "Language Servers".into()),
+    (LANGUAGE_SERVERS, || localize_key(Some("rscode/workbench/extensions#languageServers"), "Language Servers")),
     ("notebookRenderer", || localize_key(Some("vs/workbench/contrib/notebook/browser/notebookExtensionPoint#notebookRenderer"), "Notebook Renderers")),
 ];
 
@@ -184,7 +184,7 @@ pub(super) fn feature_data(manifest: &Value, feature: &str) -> FeatureData {
                     vec![Cell::Text(id.clone()), Cell::Text(languages.join(", "))]
                 })
                 .collect();
-            table(vec!["ID".into(), "Languages".into()], rows)
+            table(vec![localize_key(None, "ID"), localize_key(None, "Languages")], rows)
         }
         _ => table(Vec::new(), Vec::new()),
     }

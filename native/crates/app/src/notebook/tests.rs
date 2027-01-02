@@ -74,6 +74,55 @@ fn transient_changes_leave_the_notebook_clean() {
 }
 
 #[test]
+fn notebook_snapshot_version_ignores_excluded_edits_but_host_versions_advance() {
+    let mut model = notebook(&["a"]);
+    model.transient = json!({ "transientOutputs": true, "transientCellMetadata": { "trusted": true }, "transientDocumentMetadata": { "view": true } });
+    model.cell_content_changed(0);
+    let snapshot = model.snapshot(|_| "edited".into());
+    for edit in [
+        json!({ "editType": 2, "index": 0, "outputs": [{ "outputId": "o", "items": [] }] }),
+        json!({ "editType": 7, "outputId": "o", "append": true, "items": [{ "mime": "text/plain", "valueBytes": [65] }] }),
+        json!({ "editType": 8, "index": 0, "metadata": { "trusted": true } }),
+        json!({ "editType": 5, "metadata": { "view": "preview" } }),
+    ] {
+        let next = model.version_id + 1;
+        let event = model.apply_edits(&[edit]).unwrap().event.unwrap();
+        assert_eq!(event["versionId"], next);
+        assert_eq!(model.snapshot_version_id, 1);
+        assert_eq!(model.snapshot(|_| "edited".into()), snapshot);
+    }
+    assert_eq!(model.added_data(|_| "edited".into())["versionId"], 5);
+
+    // A mixed batch still invalidates the snapshot, including for a previously dirty notebook.
+    model.apply_edits(&[
+        json!({ "editType": 5, "metadata": { "view": "edit" } }),
+        json!({ "editType": 8, "index": 0, "metadata": { "trusted": false, "keep": 1 } }),
+    ]).unwrap();
+    assert_eq!(model.snapshot_version_id, 6);
+    model.apply_edits(&[json!({ "editType": 3, "index": 0, "metadata": { "trusted": true } })]).unwrap();
+    assert_eq!(model.snapshot_version_id, 7, "removing a retained key counts");
+    model.cell_content_changed(0);
+    assert_eq!(model.snapshot_version_id, 8);
+}
+
+#[test]
+fn notebook_snapshot_version_tracks_retained_indentation_and_execution_metadata() {
+    let mut model = notebook(&["a"]);
+    model.transient = json!({ "transientDocumentMetadata": { "indentAmount": true } });
+    model.apply_edits(&[json!({ "editType": 5, "metadata": { "indentAmount": "  " } })]).unwrap();
+    assert_eq!(model.snapshot_version_id, 1);
+    assert_eq!(model.snapshot(|_| "a".into())["metadata"]["indentAmount"], "  ");
+    model.apply_edits(&[json!({ "editType": 9, "index": 0, "internalMetadata": { "executionOrder": 4 } })]).unwrap();
+    assert_eq!(model.snapshot_version_id, 2);
+    assert_eq!(model.snapshot(|_| "a".into())["cells"][0]["internalMetadata"]["executionOrder"], 4);
+    model.apply_edits(&[json!({ "editType": 9, "index": 0, "internalMetadata": { "executionId": "next", "runStartTime": 10 } })]).unwrap();
+    assert_eq!(model.snapshot_version_id, 2, "the serializer cannot see a running execution's ID or incomplete timing");
+    model.apply_edits(&[json!({ "editType": 9, "index": 0, "internalMetadata": { "runEndTime": 20 } })]).unwrap();
+    assert_eq!(model.snapshot_version_id, 4, "completed timing is part of the execution summary");
+    assert!(!model.dirty, "execution and indentation alone do not dirty a clean notebook");
+}
+
+#[test]
 fn notebook_output_metadata_is_optional_in_the_dto() {
     let output: Output = serde_json::from_value(json!({ "outputId": "o1", "items": [] })).unwrap();
     assert!(output.dto().get("metadata").is_none());
@@ -89,6 +138,7 @@ fn output_items_find_their_cell_by_output_id() {
     model.apply_edits(&[json!({ "editType": 2, "handle": 1, "outputs": [output] })]).unwrap();
     let item = json!({ "mime": "text/plain", "valueBytes": { "$vsbuffer": "Ag==" } });
     let applied = model.apply_edits(&[json!({ "editType": 7, "outputId": "o1", "append": true, "items": [item] })]).unwrap();
+    assert_eq!(model.snapshot_version_id, 2, "non-transient output items are serialized");
     assert_eq!(model.cells[1].outputs[0].items.iter().map(|item| item.data.clone()).collect::<Vec<_>>(), [vec![1], vec![2]]);
     assert_eq!(applied.event.unwrap()["rawEvents"][0]["index"], 1);
     // An output no cell has any more drops the edit.

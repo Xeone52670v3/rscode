@@ -109,6 +109,30 @@ fn the_gutter_menu_shows_the_tests_actions_before_the_line_number_items(cx: &mut
     assert_eq!(runs, [json!(["c\0t"])]);
 }
 
+/// testingDecorations.ts draws a line's glyph for the tests whose range starts on it, and testServiceImpl.ts sets
+/// `testing.activeEditorHasTests`: an update that moves the tests to another file or line moves both.
+#[gpui::test]
+fn the_tests_of_a_line_follow_the_updates_of_the_open_file(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_tests("tests-at-line", &[("c\0b", "b", 3), ("c\0a", "a", 3), ("c\0d", "d", 2), ("c\0e", "e", 4)], cx);
+    let state = |cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, _| {
+            let path = workbench.editors.active().unwrap().document().path.to_string_lossy().into_owned();
+            ([1, 2, 3, 4].map(|line| workbench.tests_at_line(&path, line)), workbench.key_context(window).get("testing.activeEditorHasTests").cloned())
+        })
+    };
+    let update = |id: &str, item: Value| json!({ "op": 1, "item": { "extId": id, "item": item } });
+    let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    assert_eq!(state(cx), ([ids(&[]), ids(&["c\0d"]), ids(&["c\0a", "c\0b"]), ids(&["c\0e"])], Some(json!(true))));
+
+    let line_1 = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 2 });
+    workbench.update(cx, |workbench, _| workbench.testing.collection.apply(&[update("c\0a", json!({ "range": line_1 })), update("c\0d", json!({ "range": null }))]));
+    assert_eq!(state(cx), ([ids(&["c\0a"]), ids(&[]), ids(&["c\0b"]), ids(&["c\0e"])], Some(json!(true))));
+
+    let other = json!({ "uri": { "scheme": "file", "path": "/other.test.js" } });
+    workbench.update(cx, |workbench, _| workbench.testing.collection.apply(&["c\0a", "c\0b", "c\0d", "c\0e"].map(|id| update(id, other.clone()))));
+    assert_eq!(state(cx), ([(); 4].map(|_| Vec::new()), Some(json!(false))));
+}
+
 /// `MultiRunTestDecoration.getContextMenuActions`: the groups for all of the line's tests, then a submenu per test,
 /// labeled with its parents while two labels are the same.
 #[gpui::test]

@@ -1576,6 +1576,71 @@ mod tests {
     }
 
     #[crate::test]
+    fn focus_snapshots_never_count_as_standalone_modifier_taps(cx: &mut TestAppContext) {
+        let (cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("alt", TestAction, Some("Terminal"))]);
+        let (observed, _observer) = capture_observed_keystrokes(cx);
+        cx.run_until_parked();
+
+        let alt = Modifiers::alt();
+        let none = Modifiers::none();
+        // An embedded view can give focus back without the window ever losing it.
+        cx.simulate_modifiers_change(alt);
+        cx.simulate_modifiers_snapshot(none);
+        assert!(observed.borrow().is_empty());
+        assert_eq!(action_count.get(), 0);
+
+        // Pressed elsewhere, released elsewhere, or held through the whole switch.
+        for (before, after) in [(none, alt), (alt, none), (alt, alt)] {
+            if before == alt {
+                cx.simulate_modifiers_change(alt);
+            }
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.simulate_modifiers_snapshot(after);
+            cx.update(|window, _| assert_eq!(window.modifiers(), after));
+            if after == alt {
+                cx.simulate_modifiers_change(none);
+            }
+            assert!(observed.borrow().is_empty());
+            assert_eq!(action_count.get(), 0);
+
+            simulate_modifier_tap(cx, alt);
+            assert_eq!(action_count.replace(0), 1);
+            assert_eq!(
+                observed.take(),
+                [ObservedKeystroke {
+                    keystroke: Keystroke::parse("alt").expect("valid modifier"),
+                    action_name: Some(TestAction.name()),
+                    context_stack: vec![terminal_context()],
+                }]
+            );
+        }
+    }
+
+    #[crate::test]
+    fn focus_snapshot_preserves_a_held_modifier_for_shortcuts(cx: &mut TestAppContext) {
+        let (cx, action_count, _) = setup_pending_input_test(
+            cx,
+            [KeyBinding::new("shift-f1", TestAction, Some("Terminal"))],
+        );
+        let (observed, _observer) = capture_observed_keystrokes(cx);
+        cx.simulate_modifiers_snapshot(Modifiers::shift());
+        cx.simulate_keystrokes("shift-f1");
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(
+            observed.take(),
+            [ObservedKeystroke {
+                keystroke: Keystroke::parse("shift-f1").expect("valid keystroke"),
+                action_name: Some(TestAction.name()),
+                context_stack: vec![terminal_context()],
+            }]
+        );
+    }
+
+    #[crate::test]
     fn test_keystroke_input_preference(cx: &mut TestAppContext) {
         let (test, cx) = setup_altgr_test(cx);
         let intercepted_preferences = Rc::new(RefCell::new(Vec::new()));

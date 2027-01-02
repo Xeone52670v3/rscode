@@ -77,6 +77,19 @@ struct OnType {
     version_id: u32,
 }
 
+/// What a formatter was asked about: its edits only apply while it is the same.
+struct EditState {
+    model: std::rc::Weak<std::cell::RefCell<crate::editor::TextModel>>,
+    version_id: u32,
+    cursor: Option<Position>,
+}
+
+impl PartialEq for EditState {
+    fn eq(&self, other: &Self) -> bool {
+        self.model.ptr_eq(&other.model) && self.version_id == other.version_id && self.cursor == other.cursor
+    }
+}
+
 impl Workbench {
     pub(super) fn register_format(&mut self) {
         self.commands.register("editor.action.formatDocument", |workbench, _, window, cx| workbench.format_document_command(window, cx));
@@ -89,12 +102,12 @@ impl Workbench {
         self.commands.register("editor.action.formatSelection.multiple", |workbench, _, window, cx| workbench.format_selection_with(window, cx));
         self.commands.register("editor.action.formatDocument.none", |workbench, _, window, cx| workbench.format_document_none(window, cx));
         self.commands.register("editor.action.formatChanges", |workbench, _, window, cx| workbench.format_changes_command(window, cx));
-        self.commands.register("_executeFormatDocumentProvider", |workbench, args, _, cx| workbench.execute_format_provider(&args, None, cx));
-        self.commands.register("_executeFormatRangeProvider", |workbench, args, _, cx| {
+        self.register_model_command("_executeFormatDocumentProvider", |workbench, args, cx| workbench.execute_format_provider(&args, None, cx));
+        self.register_model_command("_executeFormatRangeProvider", |workbench, args, cx| {
             let range = args.get(1).cloned().unwrap_or_default();
             workbench.execute_format_provider(&args, Some(range), cx)
         });
-        self.commands.register("_executeFormatOnTypeProvider", |workbench, args, _, cx| workbench.execute_format_on_type_provider(&args, cx));
+        self.register_model_command("_executeFormatOnTypeProvider", |workbench, args, cx| workbench.execute_format_on_type_provider(&args, cx));
         self.commands.register(CONFIGURE_DEFAULT_FORMATTER, |workbench, _, window, cx| {
             if let Some(key) = workbench.active_model_key() {
                 let editor = workbench.editors.model(&key.scheme, &key.path).expect("the active model");
@@ -451,9 +464,9 @@ impl Workbench {
                 self.host.call_cancellable("ExtHostLanguageFeatures", "$provideDocumentRangeFormattingEdits", vec![json!(formatter.handle), uri, range_value(lines, Position::new(0, 0), end), options])
             }
         };
-        let state = self.edit_state(&key);
+        let Some(state) = self.edit_state(&key) else { return Task::ready(false) };
         // format.ts: `EditorStateCancellationTokenSource` with the editor, `TextModelCancellationTokenSource` without.
-        let operation = if state.1.is_some() { self.start_cancellable_operation() } else { None };
+        let operation = if state.cursor.is_some() { self.start_cancellable_operation() } else { None };
         cx.spawn(async move |workbench, cx| {
             let edits = call.await;
             workbench
@@ -474,8 +487,8 @@ impl Workbench {
         let uri = editor.document().uri();
         let options = formatting_options(editor);
         let ranges = merge_touching(ranges);
-        let state = self.edit_state(&key);
-        let operation = if state.1.is_some() { self.start_cancellable_operation() } else { None };
+        let Some(state) = self.edit_state(&key) else { return Task::ready(false) };
+        let operation = if state.cursor.is_some() { self.start_cancellable_operation() } else { None };
         let call = self.host.caller();
         cx.spawn(async move |workbench, cx| {
             let raw_edits = async {
@@ -525,23 +538,23 @@ impl Workbench {
         })
     }
 
-    /// The model's version and, in the active editor, its cursor: what `EditorStateCancellationTokenSource(Value |
-    /// Position)` and `TextModelCancellationTokenSource` watch.
-    fn edit_state(&self, key: &ModelKey) -> (u32, Option<Position>) {
-        let editor = self.editors.model(&key.scheme, &key.path).expect("a formatted model");
+    /// The model with its version and, in the active editor, its cursor: what `EditorStateCancellationTokenSource(Value |
+    /// Position)` and `TextModelCancellationTokenSource` watch. None once the model is closed.
+    fn edit_state(&self, key: &ModelKey) -> Option<EditState> {
+        let editor = self.editors.model(&key.scheme, &key.path)?;
         let shown = key.close.is_none() && self.editors.active().is_some_and(|active| active.document().is(&key.scheme, &key.path));
-        (editor.text_model().version_id, shown.then(|| editor.selection().head))
+        Some(EditState { model: std::rc::Rc::downgrade(&editor.model), version_id: editor.text_model().version_id, cursor: shown.then(|| editor.selection().head) })
     }
 
     /// `computeMoreMinimalEdits` of each list, then `FormattingEdit.execute` between undo stops (explicit) with the
     /// cursor's relative position kept, and the cursor revealed when outside the viewport.
-    fn apply_formatting_edits(&mut self, key: &ModelKey, state: (u32, Option<Position>), lists: Vec<Value>, mode: Mode, cx: &mut Context<Self>) -> bool {
-        if key.close.as_ref().is_some_and(|guard| !guard.is_current(self)) || self.edit_state(key) != state {
+    fn apply_formatting_edits(&mut self, key: &ModelKey, state: EditState, lists: Vec<Value>, mode: Mode, cx: &mut Context<Self>) -> bool {
+        if key.close.as_ref().is_some_and(|guard| !guard.is_current(self)) || self.edit_state(key).as_ref() != Some(&state) {
             return false;
         }
         let viewport = self.editors.viewport;
-        let shown = state.1.is_some();
-        let editor = self.editors.model_mut(&key.scheme, &key.path).expect("a formatted model");
+        let shown = state.cursor.is_some();
+        let mut editor = self.editors.model_mut(&key.scheme, &key.path).expect("a formatted model");
         let mut edits = Vec::new();
         let mut eol = None;
         for list in &lists {
@@ -566,32 +579,40 @@ impl Workbench {
             editor.push_undo_stop();
         }
         let scroll = StableScroll::capture(editor, viewport);
-        let eol_change = eol.and_then(|sequence| editor.push_eol(sequence));
+        // `_handleEolEdits`: listeners need the original lines to move their decorations to the new EOL.
+        // With EOL alone, notify after revealing the cursor so the host sees the final viewport.
+        let mut eol_change = eol.and_then(|sequence| editor.push_eol(sequence));
+        if !edits.is_empty() && let Some(change) = eol_change.take() {
+            self.model_content_changed(Some(change), Cursor::model_change(), cx);
+            editor = self.editors.model_mut(&key.scheme, &key.path).expect("a formatted model");
+        }
         // `_isFullModelReplaceEdit`: one edit over the whole model keeps the markers (`replace`), others move them.
         let whole = edits.len() == 1 && edits[0].0 == Position::new(0, 0) && edits[0].1 == bulk_end(&editor.document().lines);
         let edits = edits.into_iter().map(|(start, end, text)| (start, end, text, !whole)).collect();
-        let change = editor.execute_edits(edits, None, EditReason::Unknown("formatEditsCommand"));
+        let change = editor.execute_edits(edits, None, EditReason::Unknown("formatEditsCommand")).or(eol_change);
         if explicit {
             editor.push_undo_stop();
         }
         scroll.restore_relative_cursor(editor, viewport);
-        let changes: Vec<ContentChanged> = [eol_change, change].into_iter().flatten().collect();
         if let Some(guard) = &key.close { guard.changed(self); }
         if !shown {
-            for change in changes {
-                self.model_content_changed(Some(change), crate::workbench::model_events::Cursor::model_change(), cx);
+            if change.is_some() {
+                self.model_content_changed(change, Cursor::model_change(), cx);
             }
             self.host.send_visible_ranges(&self.editors);
             cx.notify();
             return true;
+        }
+        if self.editors.active().is_some_and(crate::editor::OpenEditor::needs_model_sync) {
+            self.sync_editors(cx);
         }
         if explicit {
             let editor = self.editors.active_mut().expect("the shown editor");
             let head = editor.selection().head;
             editor.reveal_range(head, head, crate::editor::VerticalReveal::CenterIfOutsideViewport, viewport);
         }
-        for change in changes {
-            self.model_content_changed(Some(change), Cursor { moved: true, source: "formatEditsCommand", reveal: Reveal::All }, cx);
+        if change.is_some() {
+            self.model_content_changed(change, Cursor { moved: true, source: "formatEditsCommand", reveal: Reveal::All }, cx);
         }
         true
     }
@@ -625,7 +646,7 @@ impl Workbench {
                 if editor.text_model().version_id != on_type.version_id || workbench.language_setting(editor, "editor.formatOnType") != json!(true) {
                     return;
                 }
-                let state = workbench.edit_state(&key);
+                let Some(state) = workbench.edit_state(&key) else { return };
                 workbench.apply_formatting_edits(&key, state, vec![edits], Mode::Explicit, cx);
             });
         });

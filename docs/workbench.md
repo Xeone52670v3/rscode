@@ -18,7 +18,7 @@ This shape replaces upstream's services and dependency injection. A feature that
 
 The window is a title bar, a grid of parts, and a status bar.
 
-- `app/src/workbench/layout.rs::Part` names the grid parts: activity bar, side bar, editor, panel, auxiliary bar. `app/src/workbench/layout.rs::Grid` is upstream's grid of `layout.ts` for the floating (modern) layout. It computes each part's rectangle from the window size, the part sizes and the positions of the side bar and the panel.
+- `app/src/workbench/layout.rs::Part` names the grid parts: activity bar, side bar, editor, panel, auxiliary bar. `app/src/workbench/layout.rs::Grid` follows `layout.ts` in classic, modern and compact layouts. `app/src/workbench/part_grid.rs::PartGrid::layout_settings_changed` invalidates the settings snapshot when the user changes layout. Classic ignores the saved modern density until the user turns the modern UI back on. It computes each part's rectangle from the window size, the part sizes and the positions of the side bar and the panel.
 - `app/src/workbench/part_grid.rs::PartGrid` holds part sizes and visibility, stores them under upstream's `LayoutStateModel` keys, and has the layout commands and the sashes between parts.
 - `app/src/workbench/part_view.rs::CachedPart` lists what draws as its own cached view: each grid part, the title bar and the status bar. `Workbench::render` places these views. A sash calls `app/src/workbench/part_view.rs::redraw_root`, so the workbench can place the parts again and GPUI can reuse the ones with unchanged bounds.
 - Sizes are upstream's CSS pixels, taken from the reference's CSS and checked with `port/tools/ui/pixel-check` and `port/tools/reference/ref-dom`. Do not tune a size by eye.

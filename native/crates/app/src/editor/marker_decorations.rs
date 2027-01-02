@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{OpenEditor, Position, TextDocument, char_column, end_of, folding::tracked};
+use super::{OpenEditor, Position, TextDocument, char_column, edit_batch::EditBatch};
 use crate::languages::Languages;
 use crate::markers::{DEPRECATED, HINT, Marker, UNNECESSARY};
 
@@ -36,12 +36,11 @@ impl OpenEditor {
         removed || added
     }
 
-    /// `TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges` through the replace of `start..end` with `text`.
-    pub(super) fn track_markers(&mut self, start: Position, end: Position, text: &str) {
-        let new_end = end_of(start, text);
+    /// `TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges` through the edits.
+    pub(super) fn track_markers(&mut self, batch: &EditBatch) {
         for decoration in &mut self.text_model_mut().markers {
-            decoration.start = tracked(decoration.start, start, end, new_end, false);
-            decoration.end = tracked(decoration.end, start, end, new_end, true).max(decoration.start);
+            decoration.start = batch.tracked(decoration.start, false);
+            decoration.end = batch.tracked(decoration.end, true).max(decoration.start);
         }
     }
 }

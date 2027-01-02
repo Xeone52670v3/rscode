@@ -671,13 +671,25 @@ pub(crate) fn watch_assistive_apps(cx: &mut gpui::App) {
     }
 }
 
+/// The value of the two attributes. Electron sends it `boolValue`, but another process chooses its class, and an object
+/// without that method raises an exception (a panic in debug builds). Such an object reads as off, like nil.
+#[cfg(target_os = "macos")]
+fn assistive_app_value(value: Option<&objc2::runtime::AnyObject>) -> bool {
+    use objc2_foundation::{NSNumber, NSString};
+    let Some(value) = value else { return false };
+    if let Some(number) = value.downcast_ref::<NSNumber>() {
+        return number.as_bool();
+    }
+    value.downcast_ref::<NSString>().is_some_and(|text| text.boolValue())
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C-unwind" fn set_accessibility_value(this: &objc2::runtime::AnyObject, _: objc2::runtime::Sel, value: *mut objc2::runtime::AnyObject, attribute: &objc2_foundation::NSString) {
     let attribute_name = attribute.to_string();
     let manual = attribute_name == "AXManualAccessibility";
     if manual || attribute_name == "AXEnhancedUserInterface" {
-        // SAFETY: an AX client sets these attributes to an NSNumber.
-        let enabled: bool = unsafe { value.as_ref().is_some_and(|value| objc2::msg_send![value, boolValue]) };
+        // SAFETY: AppKit passes nil or an object that is alive for the call.
+        let enabled = assistive_app_value(unsafe { value.as_ref() });
         if ASSISTIVE_APP_ENABLED.swap(enabled, std::sync::atomic::Ordering::Relaxed) != enabled {
             drop(ASSISTIVE_APP_CHANGED.get().expect("set before the method was added").unbounded_send(()));
         }
@@ -829,6 +841,31 @@ mod tests {
         assert_eq!(screen_reader_off_label(|id| id.starts_with("workbench.").then(|| "F3".into())), "Wyłączono. Paleta: F3");
         assert_eq!(screen_reader_off_label(|id| id.ends_with("Keybindings").then(|| "F4".into())), "Wyłączono. Skróty: F4");
         assert_eq!(screen_reader_off_label(|_| None), "Wyłączono.");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_assistive_app_value_without_bool_value_reads_as_off() {
+        use objc2_foundation::{NSArray, NSNumber, NSObject, NSString};
+        assert!(assistive_app_value(Some(&NSNumber::new_bool(true))));
+        assert!(!assistive_app_value(Some(&NSNumber::new_bool(false))));
+        assert!(assistive_app_value(Some(&NSString::from_str("true"))));
+        assert!(!assistive_app_value(Some(&NSString::from_str("false"))));
+        assert!(!assistive_app_value(None));
+        // Neither answers `boolValue`.
+        assert!(!assistive_app_value(Some(&NSObject::new())));
+        assert!(!assistive_app_value(Some(&NSArray::<NSObject>::new())));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_accessibility_setter_takes_a_value_without_bool_value() {
+        use objc2_foundation::{NSObject, NSString};
+        let (application, value) = (NSObject::new(), NSObject::new());
+        let value = objc2::rc::Retained::as_ptr(&value).cast_mut().cast();
+        // SAFETY: the objects live through the call, and the setter sends `application` nothing for AXManualAccessibility.
+        unsafe { set_accessibility_value(&application, objc2::sel!(accessibilitySetValue:forAttribute:), value, &NSString::from_str("AXManualAccessibility")) };
+        assert!(!ASSISTIVE_APP_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     fn lines(count: usize) -> Vec<String> {

@@ -106,8 +106,20 @@ fn kerberos_spn(url: &str, spn_config: Option<&str>) -> Option<String> {
     Some(format!("HTTP@{}", hostname.to_ascii_lowercase()))
 }
 
+fn sanitize_proxy_authorization(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|value| !value.contains(['\r', '\n', '\0']))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn current_proxy_authorization() -> Option<String> {
+    sanitize_proxy_authorization(PROXY_AUTHORIZATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_deref())
+}
+
 pub fn set_proxy_authorization(authorization: Option<String>) {
-    *PROXY_AUTHORIZATION.lock().unwrap() = authorization;
+    *PROXY_AUTHORIZATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = authorization;
 }
 
 pub struct Request<'a> {
@@ -301,5 +313,16 @@ mod tests {
         assert_eq!(response.as_json().unwrap(), serde_json::Value::Null);
         assert_eq!(response.as_text().unwrap(), None);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_authorization_filters_empty_and_control_characters() {
+        assert_eq!(sanitize_proxy_authorization(None), None);
+        assert_eq!(sanitize_proxy_authorization(Some("")), None);
+        assert_eq!(sanitize_proxy_authorization(Some("   ")), None);
+        assert_eq!(sanitize_proxy_authorization(Some("Basic dTpw\r\nX-Inject: 1")), None);
+        assert_eq!(sanitize_proxy_authorization(Some("Basic dTpw\n")), None);
+        assert_eq!(sanitize_proxy_authorization(Some("Basic dTpw\0")), None);
+        assert_eq!(sanitize_proxy_authorization(Some(" Basic dTpw ")).as_deref(), Some("Basic dTpw"));
     }
 }

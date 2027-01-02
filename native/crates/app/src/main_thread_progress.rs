@@ -70,7 +70,7 @@ impl Workbench {
             Some(LOCATION_WINDOW) => (Priority::Silent, true),
             // progressService.ts `withPaneCompositeProgress` and `withViewProgress`: the activity bar badge.
             _ => {
-                self.start_activity_progress(handle, &options["location"], options["delay"].as_u64(), options["total"].as_f64(), window, cx);
+                self.start_activity_progress(handle, &options["location"], options["delay"].as_u64(), options["total"].as_f64(), cx);
                 return Outcome::done();
             }
         };
@@ -120,7 +120,7 @@ impl Workbench {
     pub(crate) fn end_progress(&mut self, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let handle = args.first().and_then(Value::as_u64).unwrap_or_default();
         self.release_progress_activity(handle, cx);
-        self.end_activity_progress(handle, window, cx);
+        self.end_activity_progress(handle, cx);
         let Some(task) = self.notifications.progress.get_mut(&handle) else { return Outcome::done() };
         task.ended = true;
         let now = cx.background_executor().now();

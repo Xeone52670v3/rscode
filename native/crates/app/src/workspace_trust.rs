@@ -347,11 +347,16 @@ pub fn disabled_when_untrusted(extension: &ScannedExtension, workspace: Option<&
         return false;
     }
     // `isInsideWorkspace(extension.location)` compares URIs: a local extension is inside `file` folders only.
-    if workspace.is_some_and(|workspace| workspace.folders.iter().any(|folder| folder.holds_file(&extension.location))) {
+    // System built-in extensions live inside the checkout in dev builds; opening it must not disable them (e.g. default theme).
+    // User-installed extensions that carry `metadata.isBuiltin` also set `isUserBuiltin: true`, so keep checking those.
+    let is_system_builtin = extension.description["isBuiltin"] == true && extension.description["isUserBuiltin"] != true;
+    if !is_system_builtin
+        && workspace.is_some_and(|workspace| workspace.folders.iter().any(|folder| folder.holds_file(&extension.location)))
+    {
         return true;
     }
     let manifest = &extension.description;
-    if manifest["main"].is_null() && manifest["browser"].is_null() {
+    if manifest["main"].is_null() && manifest["browser"].is_null() && manifest["rscodeWasm"].is_null() {
         return false;
     }
     let configured = configured.as_object().into_iter().flatten().find(|(id, _)| id.eq_ignore_ascii_case(&extension.id)).map(|(_, value)| value);

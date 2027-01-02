@@ -81,7 +81,7 @@ impl Languages {
             let Some(contribution) = extension.description["contributes"].get("languages") else { continue };
             let error = |message: String| crate::perf::extension_point_message(&extension.id, crate::notifications::Severity::Error, message);
             let Some(contributed) = contribution.as_array() else {
-                error("Invalid `contributes.languages`. Expected an array.".into());
+                error(crate::nls::localize_args("vs/workbench/services/language/common/languageService#invalid", "Invalid `contributes.{0}`. Expected an array.", &["languages"]));
                 continue;
             };
             for language in contributed {

@@ -7,7 +7,7 @@ use gpui::App;
 
 use crate::editor_history::{file_path, file_uri_string};
 
-const FILE_FORMAT: &str = "code/file-list";
+pub(crate) const FILE_FORMAT: &str = "code/file-list";
 /// `NSPasteboardTypeHTML` on macOS, CF_HTML's registered name on Windows, Chromium's `kMimeTypeHtml` elsewhere.
 const HTML_FORMAT: &str = if cfg!(target_os = "macos") {
     "public.html"
@@ -38,7 +38,12 @@ pub fn read_resources(cx: &App) -> Vec<PathBuf> {
 /// terminal.clipboard.contribution.ts `paste`: the first of `readResources`, when it is a `file:` URI.
 pub fn first_file_resource(cx: &App) -> Option<PathBuf> {
     let data = pasteboard::read_data(FILE_FORMAT, cx)?;
-    String::from_utf8_lossy(&data).split('\n').next().and_then(file_path)
+    first_file_in(&data)
+}
+
+pub(crate) fn first_file_in(data: &[u8]) -> Option<PathBuf> {
+    let first = data.split(|byte| *byte == b'\n').next()?;
+    file_path(&String::from_utf8_lossy(first))
 }
 
 /// The clipboard's `code/file-list` as raw lines, URIs that are not files included.
@@ -79,6 +84,14 @@ pub use pasteboard::{read_find_text, write_find_text};
 pub fn distinct_parents(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let inside_another = |path: &Path| paths.iter().any(|other| other != path && path.starts_with(other));
     paths.iter().filter(|path| !inside_another(path)).cloned().collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn trim_trailing_nuls(mut data: Vec<u8>) -> Vec<u8> {
+    while data.last() == Some(&0) {
+        data.pop();
+    }
+    data
 }
 
 #[cfg(all(not(test), target_os = "macos"))]
@@ -170,11 +183,10 @@ mod pasteboard {
         cx.write_clipboard_format(format, data.to_vec(), true);
     }
 
-    /// The data up to its first NUL: `GlobalSize` may round the block up.
+    /// Trims trailing NUL padding from `GlobalSize` without truncating internal NUL bytes in binary formats.
     pub fn read_data(format: &str, cx: &App) -> Option<Vec<u8>> {
-        let mut data = cx.read_clipboard_format(format)?;
-        data.truncate(data.iter().position(|byte| *byte == 0).unwrap_or(data.len()));
-        Some(data)
+        let data = cx.read_clipboard_format(format)?;
+        Some(super::trim_trailing_nuls(data))
     }
 
     pub fn has(format: &str, cx: &App) -> bool {
@@ -260,5 +272,11 @@ mod tests {
     fn distinct_parents_drops_paths_inside_another() {
         let paths = vec![PathBuf::from("/a/b"), PathBuf::from("/a"), PathBuf::from("/ab")];
         assert_eq!(super::distinct_parents(paths), [PathBuf::from("/a"), PathBuf::from("/ab")]);
+    }
+
+    #[test]
+    fn trailing_nul_padding_trims_without_dropping_internal_nuls() {
+        assert_eq!(super::trim_trailing_nuls(b"a\0b\0\0".to_vec()), b"a\0b");
+        assert_eq!(super::trim_trailing_nuls(b"\0\0".to_vec()), b"");
     }
 }

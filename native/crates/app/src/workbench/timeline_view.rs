@@ -11,16 +11,16 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{App, Bounds, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollHandle, SharedString, Stateful, Window, canvas, div, prelude::*, px};
+use gpui::{App, Bounds, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollHandle, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, size};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::Workbench;
 use super::hover::{HoverContent, HoverOptions};
 use super::scm_view::{INDENT, ROW_HEIGHT, stop_action_mouse_down};
-use super::search_view::SideBarView;
 use crate::commands::Outcome;
 use crate::contextkey::{Expr, JsRegex};
+use crate::list_tree::{ListScroll, reveal_scroll_top};
 use crate::menus::{Entry, MenuAction, MenuId, MenuItem, Toggled, menu_actions};
 use crate::timeline::{LOCAL_HISTORY_SOURCE, Row, Timeline, TimelineItem, TimelineProvider, TimelineRequest, TimelineResult, from_now_ago, uri_basename};
 
@@ -253,7 +253,8 @@ impl Workbench {
             None => explorer_row.map(|path| crate::editor::uri_value("file", &path)).or_else(|| self.timeline_target()),
         };
         if !self.open_moved_view(TIMELINE_VIEW_ID, cx) {
-            self.side_bar_view = SideBarView::Explorer;
+            // `openView`: the Explorer container opens where it is, also when it moved as a whole.
+            self.show_view_container(super::view_locations::EXPLORER_CONTAINER, cx);
             self.expand_pane(super::view_panes::PaneContainer::Explorer, TIMELINE_VIEW_ID, cx);
         }
         self.timeline.shown = self.timeline_visible();
@@ -651,7 +652,7 @@ impl Workbench {
             "f10" if modifiers.shift => {
                 let Some(current) = current else { return };
                 cx.stop_propagation();
-                let anchor = self.timeline.scroll.bounds_for_item(current).unwrap_or(self.timeline.scroll.bounds());
+                let anchor = self.timeline_row_bounds(current);
                 return self.show_timeline_item_menu(&handles[current].clone(), anchor, window, cx);
             }
             "enter" => {
@@ -677,7 +678,7 @@ impl Workbench {
                 let Some(target) = self.type_navigation_target(key, &handles, current) else { return };
                 cx.stop_propagation();
                 self.timeline.focused = Some(handles[target].clone());
-                self.timeline.scroll.scroll_to_item(target);
+                self.reveal_timeline_row(target, handles.len());
                 return cx.notify();
             }
             _ => return,
@@ -691,8 +692,24 @@ impl Workbench {
             // timelinePane.ts creates its tree without `selectionNavigation`: arrows move the focus, not the selection.
             self.timeline.anchor = Some(handle);
         }
-        self.timeline.scroll.scroll_to_item(target);
+        self.reveal_timeline_row(target, handles.len());
         cx.notify();
+    }
+
+    /// listWidget.ts `reveal` of row `index` of `count`, which may be out of view and so not an element to scroll to.
+    fn reveal_timeline_row(&self, index: usize, count: usize) {
+        let scroll = &self.timeline.scroll;
+        let list = ListScroll { count, row_height: ROW_HEIGHT, viewport: f32::from(scroll.bounds().size.height), scroll_top: -f32::from(scroll.offset().y) };
+        if let Some(scroll_top) = reveal_scroll_top(list, index, false) {
+            scroll.set_offset(point(px(0.), px(-scroll_top)));
+        }
+    }
+
+    fn timeline_row_bounds(&self, index: usize) -> Bounds<Pixels> {
+        let list = self.timeline.scroll.bounds();
+        let inset = px(self.pane_row_inset());
+        let top = list.top() + self.timeline.scroll.offset().y + px(index as f32 * ROW_HEIGHT);
+        Bounds::new(point(list.left() + inset, top), size(list.size.width - inset * 2., px(ROW_HEIGHT)))
     }
 
     /// typeNavigation `TypeNavigationController.onInput`: keys typed within a second build a prefix, matched
@@ -732,9 +749,14 @@ impl Workbench {
         let has_inline = menus.iter().any(|item| item.menu == MenuId::TimelineItemContext && item.group == "inline");
         let row_context = has_inline.then(|| self.timeline_menu_context(&menus, window));
         let tree_focused = self.timeline.focus.is_focused(window);
-        let rows: Vec<Stateful<Div>> = model
-            .rows(&excluded, now_ms())
+        let rows = model.rows(&excluded, now_ms());
+        let count = rows.len();
+        let shown = self.rows_in_view("timeline-tree", TIMELINE_VIEW_ID, 0., count, window);
+        let space = |rows: usize| (rows > 0).then(|| div().h(px(rows as f32 * ROW_HEIGHT)).flex_none());
+        let rows: Vec<Stateful<Div>> = rows
             .into_iter()
+            .take(shown.end)
+            .skip(shown.start)
             .map(|row| match row {
                 Row::Item { item, relative_time, duplicate } => {
                     let inline = row_context.as_ref().map(|context| self.timeline_inline_actions(&menus, item, context.clone(), cx));
@@ -748,7 +770,9 @@ impl Workbench {
             .id("timeline-tree")
             .track_focus(&self.timeline.focus)
             .on_key_down(cx.listener(Self::timeline_key_down))
-            .children(rows);
+            .children(space(shown.start))
+            .children(rows)
+            .children(space(count - shown.end));
         let tree = self.scrollable("timeline-tree", Some(&self.timeline.scroll), tree, cx).flex_1();
         let body = div().relative().size_full().flex().flex_col().children(message).child(tree).children(self.high_contrast_list_outline(tree_focused, self.timeline.focused.is_some()));
         super::view_panes::ViewPane {

@@ -23,6 +23,7 @@ exthost = { path = "../exthost" }
 files = { path = "../files" }
 futures = "0.3"
 getrandom = "0.4"
+iana-time-zone = "0.1"
 icu_collator = "2"
 icu_datetime = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_locale_core = "2"
@@ -51,6 +52,7 @@ treesitter = { path = "../treesitter" }
 zed_extensions = { path = "../zed_extensions" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 url = "2"
+stdio = { path = "../stdio" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -58,7 +60,7 @@ core-foundation = "0.10"
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAlert", "NSApplication", "NSButton", "NSCell", "NSControl", "NSDocumentController", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSScreen", "NSSound", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDate", "NSDateFormatter", "NSDictionary", "NSDistributedNotificationCenter", "NSError", "NSFormatter", "NSGeometry", "NSKeyValueCoding", "NSLocale", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSTimeZone", "NSURL", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUserDefaults", "NSValue", "block2", "objc2-core-foundation"] }
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKContentRuleList", "WKContentRuleListStore", "WKFrameInfo", "WKNavigation", "WKPreferences", "WKScriptMessage", "WKScriptMessageHandler", "WKURLSchemeHandler", "WKURLSchemeTask", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration", "block2", "objc2-app-kit", "objc2-core-foundation"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKContentRuleList", "WKContentRuleListStore", "WKContentWorld", "WKFrameInfo", "WKNavigation", "WKNavigationDelegate", "WKOpenPanelParameters", "WKPreferences", "WKScriptMessage", "WKScriptMessageHandler", "WKSecurityOrigin", "WKUIDelegate", "WKURLSchemeHandler", "WKURLSchemeTask", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration", "block2", "objc2-app-kit", "objc2-core-foundation"] }
 security-framework = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -92,6 +94,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
@@ -135,6 +138,7 @@ zed_extensions = { path = "../zed_extensions", features = ["test-support"] }
 exthost = { path = "../exthost", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["font-kit", "test-support"] }
+rusqlite = { version = "0.44", features = ["backup"] }
 
 [features]
 screenshot = ["gpui/test-support", "gpui_platform/test-support"]

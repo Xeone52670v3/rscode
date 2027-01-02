@@ -248,4 +248,34 @@ mod tests {
         assert_eq!(editor.selection(), Selection::caret(Position::new(1, 6)));
         assert!(!editor.folding.is_hidden(1), "the restored cursor unfolds its region");
     }
+
+    /// folding.ts `triggerFoldingModelChanged`: "some cursors might have moved into hidden regions, make sure they are in
+    /// expanded regions". The new line is in the region, so the region unfolds and the cursor stays on the line.
+    #[test]
+    fn a_line_inserted_after_a_folded_line_unfolds_it_and_keeps_the_cursor() {
+        let text = "function merge() {\n    second = 1;\n}";
+        let mut editor = crate::editor::edit::tests::editor(text, "\n");
+        editor.run_folding_command("editor.fold");
+        assert!(editor.folding.is_hidden(1));
+        editor.insert_line_after(crate::editor::edit::tests::no_rules(crate::editor::auto_indent::Strategy::Full));
+        assert_eq!(editor.document().lines[0], "function merge() {");
+        assert_eq!(editor.document().lines[2], "    second = 1;");
+        assert_eq!(editor.selection().head.line, 1);
+        assert!(!editor.folding.is_hidden(1));
+        editor.undo();
+        assert_eq!(editor.document().lines.join("\n"), text, "one undo takes the line back");
+    }
+
+    /// The regions move with the edit before the cursors do: where a cursor was before the edit is no place to unfold.
+    #[test]
+    fn a_line_inserted_above_a_folded_region_leaves_it_folded() {
+        let mut editor = crate::editor::edit::tests::editor("a\nfunction merge() {\n    second = 1;\n}", "\n");
+        editor.move_to(Position::new(1, 0), false);
+        editor.run_folding_command("editor.fold");
+        assert!(editor.folding.is_hidden(2));
+        editor.set_selections(vec![Selection::caret(Position::new(0, 0)), Selection::caret(Position::new(3, 0))]);
+        editor.insert_line_after(crate::editor::edit::tests::no_rules(crate::editor::auto_indent::Strategy::Full));
+        assert_eq!(editor.selections.iter().map(|selection| selection.head.line).collect::<Vec<_>>(), [1, 5]);
+        assert!(editor.folding.is_hidden(3), "the second cursor was on line 3 before the edit");
+    }
 }

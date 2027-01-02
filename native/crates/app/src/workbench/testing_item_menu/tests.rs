@@ -159,7 +159,7 @@ fn a_test_row_shows_the_test_item_menu_s_inline_group(cx: &mut TestAppContext) {
     });
 
     let titles = workbench.update_in(cx, |workbench, window, _| {
-        workbench.test_row_inline_actions("c\0t", window).into_iter().map(|action| match action {
+        workbench.test_row_inline_actions("c\0t", &workbench.test_item_menus(), &workbench.key_context(window)).into_iter().map(|action| match action {
             MenuAction::Command { title, .. } => title,
             _ => "---".into(),
         }).collect::<Vec<_>>()

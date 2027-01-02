@@ -64,6 +64,9 @@ pub struct ModifiersChangedEvent {
     pub modifiers: Modifiers,
     /// The new state of the capslock key
     pub capslock: Capslock,
+    /// True when focus changes and the platform reports what is already held.
+    /// Update held state without treating the report as a key press or release.
+    pub is_snapshot: bool,
 }
 
 impl Sealed for ModifiersChangedEvent {}

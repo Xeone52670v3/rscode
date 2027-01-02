@@ -39,7 +39,22 @@ fn workspace_symbol_picks_score_the_name_and_the_container() {
 #[test]
 fn duplicate_workspace_symbols_are_dropped() {
     let symbols = deduplicate(vec![symbol("a", 5, None, 1), symbol("b", 5, None, 1), symbol("a", 5, None, 1), symbol("a", 5, None, 9)]);
-    assert_eq!(symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.range.start.0)).collect::<Vec<_>>(), [("a", 1), ("a", 9), ("b", 1)]);
+    assert_eq!(symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.range.as_ref().unwrap().start.0)).collect::<Vec<_>>(), [("a", 1), ("a", 9), ("b", 1)]);
+}
+
+/// search.ts `compareItems`: a location may leave its range to `resolveWorkspaceSymbol`.
+#[test]
+fn workspace_symbols_without_a_range_are_kept() {
+    let ranged = |line| symbol("a", 5, None, line);
+    let symbol = |supports_resolve: bool| {
+        let dto = json!({ "name": "a", "kind": 5, "location": { "uri": { "scheme": "file", "path": "/work/src/main.ts" } } });
+        WorkspaceSymbol::from_dto(1, supports_resolve, &dto).unwrap()
+    };
+    let symbols = deduplicate(vec![symbol(false), symbol(true), symbol(true)]);
+    assert_eq!(symbols.iter().map(|symbol| symbol.supports_resolve).collect::<Vec<_>>(), [true, false]);
+    // One with a range takes its place when its provider resolves alike.
+    let symbols = deduplicate(vec![symbol(false), ranged(1), symbol(true), ranged(9)]);
+    assert_eq!(symbols.iter().map(|symbol| (symbol.supports_resolve, symbol.range.as_ref().map(|range| range.start.0))).collect::<Vec<_>>(), [(true, None), (false, Some(1)), (false, Some(9))]);
 }
 
 /// Cmd+T asks the providers for the filter after the typing delay, lists their symbols and opens the accepted one at
@@ -61,4 +76,16 @@ fn the_picker_asks_the_providers_and_opens_the_accepted_symbol(cx: &mut TestAppC
     run(&workbench, cx, "workbench.action.acceptSelectedQuickOpenItem");
     cx.run_until_parked();
     workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.active().unwrap().selection().head, crate::editor::Position::new(1, 9)));
+}
+
+/// rscode#1823: `vscode.executeWorkspaceSymbolProvider` answers the providers' symbols without duplicates.
+#[gpui::test]
+fn execute_workspace_symbol_provider_answers_the_symbols(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "execute-workspace-symbols", "");
+    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(7), json!(false)]));
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_executeWorkspaceSymbolProvider", vec![json!("ma")], window, cx));
+    let (main, map) = (symbol("main", 11, None, 2).dto, symbol("map", 11, None, 5).dto);
+    answer(&receiver, "$provideWorkspaceSymbols", json!({ "cacheId": 3, "symbols": [map, main, main] }), cx);
+    let Outcome::Pending(mut result) = outcome else { panic!("the providers answer later") };
+    assert_eq!(result.try_recv().unwrap(), Some(Ok(json!([main, map]))));
 }

@@ -60,6 +60,30 @@ fn entries_past_the_limit_are_deleted_oldest_first() {
 }
 
 #[test]
+fn history_excludes_match_the_full_path_outside_workspace_folders() {
+    let (_, file, dir) = setup("loose");
+    std::fs::write(dir.join("settings.json"), r#"{ "workbench.localHistory.exclude": { "**/*.md": true, "*.txt": true } }"#).unwrap();
+    for workspace in [None, Some(config::workspace::Workspace::folder(dir.join("other")))] {
+        let settings = Settings::load(config::registry::Registry::with_extensions(&[]), dir.clone(), workspace);
+        assert!(tracked(&settings, &file.with_extension("md"), 3).is_none());
+        assert!(tracked(&settings, &file, 3).is_some());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn history_excludes_keep_the_relative_path_when_a_folder_differs_in_case() {
+    let (_, _, dir) = setup("case");
+    std::fs::write(dir.join("settings.json"), r#"{ "workbench.localHistory.exclude": { "*.txt": true } }"#).unwrap();
+    let workspace = config::workspace::Workspace::folder(dir.join("Project"));
+    let settings = Settings::load(config::registry::Registry::with_extensions(&[]), dir.clone(), Some(workspace));
+    assert!(tracked(&settings, &dir.join("project/notes.txt"), 3).is_none());
+    assert!(tracked(&settings, &dir.join("project/notes.md"), 3).is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn excluded_large_or_disabled_files_are_not_tracked() {
     let (_, file, dir) = setup("tracked");
     let user = dir.join("User");

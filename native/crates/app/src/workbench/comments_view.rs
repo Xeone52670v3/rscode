@@ -156,7 +156,7 @@ impl Workbench {
             badge: |workbench| {
                 let threads = workbench.comments.controllers.iter().flat_map(|controller| &controller.threads);
                 let number = threads.filter(|thread| thread.state == Some(0) && !thread.comments.is_empty()).count();
-                Some(super::panel::NumberBadge { number, description: format!("{number} Unresolved Comments") })
+                Some(super::panel::NumberBadge { number, description: crate::nls::localize_args("vs/workbench/contrib/comments/browser/comments.contribution#totalUnresolvedComments", "{0} Unresolved Comments", &[&number.to_string()]) })
             },
         });
         self.register_commenting_commands();
@@ -420,23 +420,56 @@ impl Workbench {
             return div().flex_1().min_h_0().flex().flex_col().child(self.scrollable("comments-tree", None, list.child(message), cx).flex_1());
         }
         let selected = self.comments.view.selected.as_ref();
-        let mut rows = Vec::new();
+        // Each row's resource, and its thread unless it is the resource's own row.
+        let mut rows: Vec<(&Resource<'_>, Option<(u64, &Thread)>)> = Vec::new();
         for resource in &resources {
-            let collapsed = self.comments.collapsed.contains(&resource.uri);
-            rows.push((self.comments_resource_row(resource, collapsed, focused, cx), 1, selected == Some(&Row::Resource(resource.uri.clone()))));
-            if !collapsed {
-                for (controller, thread) in &resource.threads {
-                    rows.push((self.comment_thread_row(*controller, thread, focused, window, cx), 2, selected == Some(&Row::Thread(*controller, thread.handle))));
-                }
+            rows.push((resource, None));
+            if !self.comments.collapsed.contains(&resource.uri) {
+                rows.extend(resource.threads.iter().map(|&thread| (resource, Some(thread))));
             }
         }
-        let depths: Vec<usize> = rows.iter().map(|(_, depth, _)| *depth).collect();
-        let active: Vec<usize> = rows.iter().enumerate().filter(|(_, (_, _, selected))| *selected).map(|(index, _)| index).collect();
+        let is_selected = |resource: &Resource<'_>, thread: Option<(u64, &Thread)>| match (selected, thread) {
+            (Some(Row::Resource(uri)), None) => *uri == resource.uri,
+            (Some(Row::Thread(controller, handle)), Some((owner, thread))) => (*controller, *handle) == (owner, thread.handle),
+            _ => false,
+        };
+        let depths: Vec<usize> = rows.iter().map(|(_, thread)| 1 + usize::from(thread.is_some())).collect();
+        let active: Vec<usize> = rows.iter().enumerate().filter(|(_, (resource, thread))| is_selected(resource, *thread)).map(|(index, _)| index).collect();
         let group = gpui::SharedString::from("comments-tree");
         let guides = self.tree_guides_in_group(group.clone(), depths, &active);
         let inset = self.pane_row_inset();
-        let rows = rows.into_iter().enumerate().map(|(index, (row, _, _))| div().relative().flex_none().child(row).children(guides.row(index, inset)));
-        div().flex_1().min_h_0().flex().flex_col().child(self.scrollable("comments-tree", None, list.group(group).children(rows), cx).flex_1())
+        // commentsTreeViewer.ts `CommentsModelVirtualDelegate.getHeight`: a thread with replies has a second line.
+        let row_height = |thread: Option<(u64, &Thread)>| if thread.is_some_and(|(_, thread)| thread.comments.len() > 1) { 2. * ROW_HEIGHT } else { ROW_HEIGHT };
+        let view_height = self.view_list_height(COMMENTS_VIEW_ID, window);
+        let view = self.list_view_range("comments-tree", view_height);
+        // A list that lost rows stays scrolled past its end until it is laid out, so its last page is built too.
+        let start = view.start.min(rows.iter().map(|(_, thread)| row_height(*thread)).sum::<f32>() - view_height);
+        let context = self.key_context(window);
+        let space = |height: f32| div().h(px(height)).flex_none().into_any_element();
+        let mut children = Vec::new();
+        let mut top = 0.;
+        let mut out_of_view = 0.;
+        for (index, (resource, thread)) in rows.into_iter().enumerate() {
+            let height = row_height(thread);
+            let in_view = top + height > start && top < view.end;
+            top += height;
+            if !in_view {
+                out_of_view += height;
+                continue;
+            }
+            if out_of_view > 0. {
+                children.push(space(std::mem::take(&mut out_of_view)));
+            }
+            let row = match thread {
+                Some((controller, thread)) => self.comment_thread_row(controller, thread, focused, context.clone(), cx),
+                None => self.comments_resource_row(resource, self.comments.collapsed.contains(&resource.uri), focused, cx),
+            };
+            children.push(div().relative().flex_none().child(row).children(guides.row(index, inset)).into_any_element());
+        }
+        if out_of_view > 0. {
+            children.push(space(out_of_view));
+        }
+        div().flex_1().min_h_0().flex().flex_col().child(self.scrollable("comments-tree", None, list.group(group).children(children), cx).flex_1())
     }
 
     /// listWidget.ts `style`: the selected row's background and, in the focused tree, the focused row's outline
@@ -499,13 +532,13 @@ impl Workbench {
     }
 
     /// `CommentNodeRenderer.renderElement`; a click selects the thread and reveals it in its file.
-    fn comment_thread_row(&self, controller: u64, thread: &Thread, tree_focused: bool, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn comment_thread_row(&self, controller: u64, thread: &Thread, tree_focused: bool, context: crate::contextkey::KeyContext, cx: &mut Context<Self>) -> gpui::AnyElement {
         let foreground = self.foreground_or("foreground");
         let thread_handle = thread.handle;
         let row_id = gpui::SharedString::from(format!("comments-thread-{controller}-{thread_handle}"));
         let selected = self.comments.view.selected == Some(Row::Thread(controller, thread_handle));
         // panel.css: the row's inline actions show on hover and on the selected or focused row.
-        let context = self.comments_view_thread_context(controller, thread, window);
+        let context = self.comments_view_thread_context(controller, thread, context);
         let actions = self.inline_actions(MenuId::CommentsViewThreadActions, None, &context, vec![marshalled_thread(controller, thread_handle)], foreground, cx).flex_none().invisible().when(selected, |actions| actions.visible()).group_hover(row_id.clone(), |actions| actions.visible());
         let first = &thread.comments[0];
         // `getIcon`: a draft comment, then an unresolved thread, else the plain comment icon.
@@ -561,10 +594,9 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// `CommentsMenus.getActions`: the view's context overlaid with the thread's controller, resource scheme, context
+    /// `CommentsMenus.getActions`: the view's `context` overlaid with the thread's controller, resource scheme, context
     /// value and `canReply`.
-    fn comments_view_thread_context(&self, controller: u64, thread: &Thread, window: &Window) -> crate::contextkey::KeyContext {
-        let mut context = self.key_context(window);
+    fn comments_view_thread_context(&self, controller: u64, thread: &Thread, mut context: crate::contextkey::KeyContext) -> crate::contextkey::KeyContext {
         let owner = self.comments.controllers.iter().find(|candidate| candidate.handle == controller).map(|owner| owner.id.clone());
         context.insert("commentController".into(), json!(owner));
         context.insert("resourceScheme".into(), thread.resource["scheme"].clone());
@@ -585,7 +617,7 @@ impl Workbench {
     /// `commentsOnContextMenu`: focuses the thread's row and shows the menu but its inline group.
     pub(super) fn comments_thread_menu_actions(&self, controller: u64, thread: u64, window: &Window) -> (Vec<MenuAction>, crate::contextkey::KeyContext) {
         let Some(state) = self.comment_thread(controller, thread) else { return (Vec::new(), Default::default()) };
-        let context = self.comments_view_thread_context(controller, state, window);
+        let context = self.comments_view_thread_context(controller, state, self.key_context(window));
         (menu_group_actions(&self.comments_view_thread_menus(), MenuId::CommentsViewThreadActions, &context, |group| group != "inline"), context)
     }
 
@@ -745,6 +777,72 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&stored).unwrap()["filterHistory"], json!(["ann"]));
         cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-down"));
         assert!(workbench.update_in(cx, |workbench, window, _| workbench.comments.view.tree_focus.is_focused(window)));
+    }
+
+    /// The threads in view after random scrolls, filters and collapsed files are painted where a list that builds every row
+    /// has them (22px a line, two lines for a thread with replies), and no thread far out of view is.
+    #[gpui::test]
+    fn the_threads_in_view_are_those_of_the_whole_list(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, _, dir) = crate::workbench::goto_symbol::tests::open(cx, "comments-rows-in-view", "one\n");
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.handle_comments_request("$registerCommentController", &[json!(1), json!("review"), json!("Review"), json!("test.ext")], window, cx));
+            for thread in 0..300 {
+                let resource = exthost::scan::file_uri(&dir.join(format!("file{}.txt", thread % 6)));
+                let range = json!({ "startLineNumber": thread + 1, "startColumn": 1, "endLineNumber": thread + 1, "endColumn": 1 });
+                let comment = |id: usize| json!({ "uniqueIdInThread": id, "body": { "value": format!("Rename value{thread}") }, "userName": "Ann" });
+                let comments: Vec<Value> = (0..1 + usize::from(thread % 3 == 0)).map(comment).collect();
+                drop(workbench.handle_comments_request("$createCommentThread", &[json!(1), json!(thread), json!(format!("t{thread}")), resource, range, json!(comments), json!({ "value": "test.ext" }), json!(false)], window, cx));
+            }
+            drop(workbench.execute_command("workbench.action.focusCommentsPanel", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        // The first frame after a filter leaves one thread, scrolled past its end, shows it.
+        workbench.update(cx, |workbench, cx| workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("comments-tree"), gpui::point(0., 5000.), cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                workbench.comments.view.filters.text = "value299".into();
+                cx.notify();
+            });
+            drop(window.draw(cx));
+            assert!(workbench.read(cx).painted_hover_bounds(&gpui::SharedString::from("comments-preview-1-299-hover").into()).is_some());
+        });
+        let mut seed = 0x9e37_79b9_u32;
+        for step in 0..120 {
+            workbench.update(cx, |workbench, cx| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let random = seed as usize;
+                match random % 4 {
+                    0 => workbench.comments.view.filters.text = ["", "", "value12", "value299"][random / 4 % 4].into(),
+                    1 => workbench.toggle_comments_resource(crate::editor::uri_string("file", &dir.join(format!("file{}.txt", random / 4 % 6))), cx),
+                    _ => workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("comments-tree"), gpui::point(0., (random / 4 % 9000) as f32), cx),
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| {
+                let handle = workbench.scrollable_handle("comments-tree");
+                let list = handle.bounds();
+                assert!(list.size.height > px(100.), "{step}: the list shows, {list:?}");
+                let mut top = list.top() + handle.offset().y;
+                for row in workbench.comment_rows() {
+                    let Row::Thread(controller, thread) = row else {
+                        top += px(22.);
+                        continue;
+                    };
+                    let painted = workbench.painted_hover_bounds(&gpui::SharedString::from(format!("comments-preview-{controller}-{thread}-hover")).into()).map(|bounds| bounds.top());
+                    if top + px(22.) > list.top() && top < list.bottom() {
+                        assert!(painted.is_some_and(|painted| (painted - top).abs() <= px(1.)), "{step}: thread {thread} at {top:?}, painted at {painted:?}");
+                    }
+                    if top > list.bottom() + px(2000.) || top < list.top() - px(2000.) {
+                        assert_eq!(painted, None, "{step}: thread {thread}");
+                    }
+                    top += px(if thread % 3 == 0 { 44. } else { 22. });
+                }
+            });
+        }
     }
 
     /// commentsTreeViewer.ts `Filter`: the resolved state first, then the text on bodies and authors, `!` negating

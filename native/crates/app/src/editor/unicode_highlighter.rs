@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use super::smart_select::pattern_word_at;
+use super::smart_select::pattern_word_at_byte;
 use super::in_place_replace::DEFAULT_WORD_REGEXP;
 use super::folding::tracked;
 use super::{Position, TextModel};
@@ -197,14 +197,13 @@ pub fn compute_unicode_highlights(lines: &[String], first_line: usize, options: 
         if line.bytes().all(|byte| is_basic_ascii(char::from(byte))) {
             continue;
         }
-        for (column, c) in line.chars().enumerate() {
+        for (column, (byte, c)) in line.char_indices().enumerate() {
             if !highlighter.is_candidate(c) {
                 continue;
             }
-            // The word does not count when it ends before the character.
-            let word = pattern_word_at(&DEFAULT_WORD_REGEXP, line, column).filter(|word| word.end > column);
-            let word: Option<String> = word.map(|word| line.chars().skip(word.start).take(word.len()).collect());
-            let Some(reason) = highlighter.reason(c, word.as_deref()) else { continue };
+            // `reason` reads no word with `nonBasicASCII`. The word does not count when it ends before the character.
+            let word = if options.non_basic_ascii { None } else { pattern_word_at_byte(&DEFAULT_WORD_REGEXP, line, column, byte).filter(|(word, _)| word.end > column).map(|(_, bytes)| &line[bytes]) };
+            let Some(reason) = highlighter.reason(c, word) else { continue };
             match reason {
                 HighlightReason::Ambiguous => result.ambiguous_character_count += 1,
                 HighlightReason::Invisible => result.invisible_character_count += 1,

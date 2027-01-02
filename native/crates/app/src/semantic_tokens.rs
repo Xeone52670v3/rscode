@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::theme::ThemeKind;
 use scope_matcher::{ScopeMatcher, create_matchers};
 
-pub use model_tokens::{ModelSemanticTokens, SemanticToken, apply_content_change};
+pub use model_tokens::{ModelSemanticTokens, SemanticToken, apply_content_changes};
 pub use provider_styling::{
     SemanticTokensDto, SemanticTokensLegend, SemanticTokensProviderStyling, apply_semantic_tokens_edits,
     decode_semantic_tokens_dto, to_multiline_tokens,

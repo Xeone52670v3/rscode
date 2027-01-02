@@ -4,16 +4,20 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use search::text_search::SearchRange;
+use files::watcher::{FolderWatch, Watcher};
+use search::query::{FolderQuery, Query};
+use search::text_search::{RangeLocation, SearchRange, narrows};
 use serde_json::Value;
 
-use crate::editor::{Position, utf16_column};
+use crate::editor::Position;
 use crate::editor::find::replace_pattern::replace_with_case_preserved;
-use crate::editor::find::search::{SearchParams, escape_regexp_characters, find_matches, find_next_match};
+use crate::editor::find::search::{FindMatch, SearchParams, escape_regexp_characters, find_matches, find_next_match};
 use crate::explorer::compare_file_names;
+use crate::untitled::take_utf16;
 
 /// `MatchImpl`: one range of a text search match, with the preview lines it was found in.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +26,8 @@ pub struct Match {
     pub range: SearchRange,
     preview_lines: Arc<[String]>,
     preview_range: SearchRange,
+    /// `_rangeInPreviewText`: the match's bytes in its first preview line, to the line's end when it spans lines.
+    inside: Range<usize>,
 }
 
 /// `FileMatchImpl`: a file's matches, sorted by their start.
@@ -39,9 +45,9 @@ pub struct FileMatch {
 
 /// `MatchImpl.preview()`: the text around the match as the result row shows it.
 #[derive(Debug, PartialEq)]
-pub struct Preview {
+pub struct Preview<'a> {
     pub before: String,
-    pub full_before: String,
+    pub full_before: &'a str,
     pub inside: String,
     pub after: String,
 }
@@ -52,27 +58,65 @@ pub struct SearchResult {
     pub files: Vec<FileMatch>,
 }
 
+/// The view's last search. One typed after it can only match in the files this one matched in, as long as nothing else
+/// changed; upstream keeps such a list for file searches only (rawSearchService.ts `getCacheRow`).
+pub struct LastSearch {
+    pub query: Query,
+    /// `search_watches` as the search started.
+    pub watches: Option<Vec<FolderWatch>>,
+    /// `Complete::files`, once the search ended.
+    pub files: Option<Vec<Vec<String>>>,
+}
+
 const MAX_PREVIEW_CHARS: usize = 250;
 /// `DEFAULT_MAX_SEARCH_RESULTS`.
 const DEFAULT_MAX_SEARCH_RESULTS: usize = 20000;
 
+impl LastSearch {
+    /// The files `query` can match in; `None` when only a search of the folders tells.
+    pub fn files_for(self, query: &Query, watches: &Option<Vec<FolderWatch>>) -> Option<Vec<Vec<String>>> {
+        let unchanged = watches.is_some() && self.watches == *watches;
+        self.files.filter(|_| unchanged && narrows(&self.query, query))
+    }
+}
+
+/// The watches of the folders `query` searches; `None` when a change there could give it another file unheard.
+pub fn search_watches(query: &Query, watcher: &Watcher) -> Option<Vec<FolderWatch>> {
+    let watch = |folder_query: &FolderQuery| watcher.folder_watch(&folder_query.folder).filter(|watch| hears_every_change(folder_query, &watch.excludes));
+    query.folder_queries.iter().map(watch).collect()
+}
+
+fn hears_every_change(folder_query: &FolderQuery, watch_excludes: &[String]) -> bool {
+    // What `files.watcherExclude` leaves out by default, as long as the search leaves it out too.
+    let is_default = |pattern: &String| matches!(pattern.trim_start_matches(['*', '/']), ".git/objects/**" | ".git/subtree-cache/**" | ".hg/store/**");
+    let is_excluded = |pattern: &str| folder_query.exclude_pattern.as_ref().is_some_and(|excludes| excludes.get(pattern) == Some(&Value::Bool(true)));
+    // The ignore files above the folder and the user's own have no watch.
+    let ignore_files_inside = folder_query.disregard_ignore_files || (folder_query.disregard_parent_ignore_files && folder_query.disregard_global_ignore_files);
+    watch_excludes.iter().all(is_default) && is_excluded("**/.git") && is_excluded("**/.hg") && ignore_files_inside
+}
+
 impl Match {
     pub fn new(preview_lines: impl Into<Arc<[String]>>, preview_range: SearchRange, range: SearchRange) -> Self {
-        Match { range, preview_lines: preview_lines.into(), preview_range }
+        let line_start = SearchRange { start_line: preview_range.start_line, start_column: 0, end_line: preview_range.start_line, end_column: 0 };
+        Match { range, preview_lines: preview_lines.into(), preview_range: line_start, inside: 0..0 }.beside(preview_range, range)
+    }
+
+    /// Another match in the same preview lines, its bytes counted on from this one's: a minified line has thousands.
+    fn beside(&self, preview_range: SearchRange, range: SearchRange) -> Self {
+        let text = &self.preview_lines[preview_range.start_line];
+        let is_after = preview_range.start_line == self.preview_range.start_line && preview_range.start_column >= self.preview_range.start_column;
+        let (column, byte) = if is_after { (self.preview_range.start_column, self.inside.start) } else { (0, 0) };
+        let start = byte + take_utf16(&text[byte..], preview_range.start_column - column).len();
+        let end = match preview_range.start_line == preview_range.end_line {
+            true => start + take_utf16(&text[start..], preview_range.end_column - preview_range.start_column).len(),
+            false => text.len(),
+        };
+        Match { range, preview_lines: self.preview_lines.clone(), preview_range, inside: start..end }
     }
 
     /// `_oneLinePreviewText`.
     pub fn text(&self) -> &str {
         &self.preview_lines[self.preview_range.start_line]
-    }
-
-    /// `_rangeInPreviewText`: the match's columns in its first preview line, to the line's end when it spans lines.
-    fn columns_in_preview(&self) -> (usize, usize) {
-        let end = match self.preview_range.start_line == self.preview_range.end_line {
-            true => self.preview_range.end_column,
-            false => utf16_len(self.text()),
-        };
-        (self.preview_range.start_column, end)
     }
 
     /// `fullPreviewLines`: the preview lines the match spans.
@@ -86,21 +130,18 @@ impl Match {
     }
 
     /// `getMatchString`.
-    pub fn match_string(&self) -> String {
-        let (start, end) = self.columns_in_preview();
-        utf16_slice(self.text(), start, end)
+    pub fn match_string(&self) -> &str {
+        &self.text()[self.inside.clone()]
     }
 
     /// `MatchImpl.preview`.
-    pub fn preview(&self) -> Preview {
-        let text = self.text();
-        let (start, end) = self.columns_in_preview();
-        let full_before = utf16_slice(text, 0, start);
-        let before = lcut(&full_before, 26, "\u{2026}");
+    pub fn preview(&self) -> Preview<'_> {
+        let full_before = &self.text()[..self.inside.start];
+        let before = lcut(full_before, 26, "\u{2026}");
         let mut chars_remaining = MAX_PREVIEW_CHARS.saturating_sub(utf16_len(&before));
-        let inside = utf16_slice(&self.match_string(), 0, chars_remaining);
+        let inside = utf16_start(self.match_string(), chars_remaining);
         chars_remaining = chars_remaining.saturating_sub(utf16_len(&inside));
-        let after = utf16_slice(&utf16_slice(text, end, usize::MAX), 0, chars_remaining);
+        let after = utf16_start(&self.text()[self.inside.end..], chars_remaining);
         Preview { before, full_before, inside, after }
     }
 
@@ -109,22 +150,24 @@ impl Match {
         if include_surrounding {
             return self.preview_lines.join("\n");
         }
-        let range = &self.preview_range;
-        let mut lines: Vec<String> = self.preview_lines[range.start_line..=range.end_line].to_vec();
-        let last = lines.len() - 1;
-        lines[last] = utf16_slice(&lines[last], 0, range.end_column);
-        lines[0] = utf16_slice(&lines[0], range.start_column, usize::MAX);
-        lines.join("\n")
+        let mut text = self.match_string().to_string();
+        for line in self.preview_range.start_line + 1..=self.preview_range.end_line {
+            let end = if line == self.preview_range.end_line { self.preview_range.end_column } else { usize::MAX };
+            text.push('\n');
+            text.push_str(&utf16_start(&self.preview_lines[line], end));
+        }
+        text
     }
 
     /// `MatchImpl.replaceString`: the replacement, retried without `\r` and then with the surrounding preview for a
     /// lookahead; the raw replace pattern when nothing matches (a multiline match).
     pub fn replace_string(&self, pattern: &ReplacePattern, preserve_case: bool) -> String {
-        let full = self.full_match_text(false);
-        let surrounding = self.full_match_text(true);
-        for text in [&full, &full.replace("\r\n", "\n"), &surrounding, &surrounding.replace("\r\n", "\n")] {
-            if let Some(replace_string) = pattern.replace_string(text, preserve_case) {
-                return replace_string;
+        for include_surrounding in [false, true] {
+            let text = self.full_match_text(include_surrounding);
+            for text in [&text, &text.replace("\r\n", "\n")] {
+                if let Some(replace_string) = pattern.replace_string(text, preserve_case) {
+                    return replace_string;
+                }
             }
         }
         pattern.pattern.clone()
@@ -136,19 +179,11 @@ impl FileMatch {
         self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    /// `updateMatchesForModel`: the matches found again in the model's lines (`editorMatchesToTextSearchResults`), each
-    /// previewed by the lines it spans; dismissed ones stay out.
+    /// `updateMatchesForModel`: the matches found again in the model's lines; dismissed ones stay out.
     pub fn update_from_lines(&mut self, lines: &[String], params: &SearchParams) {
         let found = find_matches(lines, params, Position::default()..Position::new(lines.len() - 1, lines[lines.len() - 1].chars().count()), false, DEFAULT_MAX_SEARCH_RESULTS);
         self.matches.clear();
-        for found in found {
-            let (start, end) = (found.range.start, found.range.end);
-            let preview_lines = lines[start.line..=end.line].to_vec();
-            let start_column = utf16_column(&lines[start.line], start.column);
-            let end_column = utf16_column(&lines[end.line], end.column);
-            let preview = SearchRange { start_line: 0, start_column, end_line: end.line - start.line, end_column };
-            let range = SearchRange { start_line: start.line, start_column, end_line: end.line, end_column };
-            let new = Match::new(preview_lines, preview, range);
+        for new in editor_matches(lines, &found) {
             if !self.removed.iter().any(|removed| removed.range == new.range && removed.match_string() == new.match_string()) {
                 self.add(new);
             }
@@ -157,11 +192,11 @@ impl FileMatch {
 
     /// `FileMatchImpl.add`: a match with the same range and text is already there.
     fn add(&mut self, new: Match) {
-        if self.matches.iter().any(|known| known.range == new.range && known.match_string() == new.match_string()) {
-            return;
-        }
         let index = self.matches.partition_point(|known| compare_starts(&known.range, &new.range) != Ordering::Greater);
-        self.matches.insert(index, new);
+        let mut same_range = self.matches[..index].iter().rev().take_while(|known| known.range == new.range);
+        if !same_range.any(|known| known.match_string() == new.match_string()) {
+            self.matches.insert(index, new);
+        }
     }
 
     /// `getTextSearchMatchWithModelContext`: the `context` lines of a model before and after each match, never
@@ -195,13 +230,10 @@ impl SearchResult {
                 continue;
             }
             let Some(locations) = result["rangeLocations"].as_array() else { continue };
-            let preview_lines: Arc<[String]> = result["previewText"].as_str().unwrap_or_default().split('\n').map(str::to_string).collect();
-            for location in locations {
-                let (Some(preview), Some(source)) = (search_range(&location["preview"]), search_range(&location["source"])) else { continue };
-                if preview.start_line >= preview_lines.len() || preview.end_line >= preview_lines.len() {
-                    continue;
-                }
-                self.files[index].add(Match::new(preview_lines.clone(), preview, source));
+            let locations = locations.iter().filter_map(|location| Some(RangeLocation { source: search_range(&location["source"])?, preview: search_range(&location["preview"])? }));
+            let preview_lines = result["previewText"].as_str().unwrap_or_default().split('\n').map(str::to_string).collect();
+            for new in text_search_matches(preview_lines, locations) {
+                self.files[index].add(new);
             }
         }
         if self.files[index].matches.is_empty() {
@@ -220,11 +252,13 @@ impl SearchResult {
     }
 
     fn file_index(&mut self, folder: usize, path: &Path) -> usize {
-        if let Some(index) = self.files.iter().position(|file| file.path == path) {
-            return index;
-        }
         let new = FileMatch { path: path.to_path_buf(), folder, ..FileMatch::default() };
         let index = self.files.partition_point(|known| compare_file_matches(known, &new) != Ordering::Greater);
+        // Two paths that differ only in the case of a folder have the same place in the order.
+        let mut same_place = self.files[..index].iter().rev().take_while(|known| compare_file_matches(known, &new) == Ordering::Equal);
+        if let Some(back) = same_place.position(|known| known.path == path) {
+            return index - 1 - back;
+        }
         self.files.insert(index, new);
         index
     }
@@ -256,6 +290,48 @@ impl SearchResult {
     }
 }
 
+/// `editorMatchesToTextSearchResults`, uncut: Replace reads a match and what it looks around at from these lines.
+/// Matches of the same lines share one copy of them.
+fn editor_matches(lines: &[String], found: &[FindMatch]) -> Vec<Match> {
+    let mut matches = Vec::with_capacity(found.len());
+    for group in found.chunk_by(|one, next| (one.range.start.line, one.range.end.line) == (next.range.start.line, next.range.end.line)) {
+        let (first, last) = (group[0].range.start.line, group[0].range.end.line);
+        let mut position = Position::new(first, 0);
+        let mut utf16 = 0;
+        let mut rest = lines[first].chars();
+        // Counted on from the match before: a minified line has thousands.
+        let mut utf16_column = |next: Position| {
+            if next.line != position.line || next.column < position.column {
+                (position, utf16, rest) = (Position::new(next.line, 0), 0, lines[next.line].chars());
+            }
+            utf16 += rest.by_ref().take(next.column - position.column).map(char::len_utf16).sum::<usize>();
+            position = next;
+            utf16
+        };
+        let locations = group.iter().map(|found| {
+            let source = SearchRange { start_line: first, start_column: utf16_column(found.range.start), end_line: last, end_column: utf16_column(found.range.end) };
+            RangeLocation { source, preview: SearchRange { start_line: 0, end_line: last - first, ..source } }
+        });
+        matches.extend(text_search_matches(lines[first..=last].into(), locations));
+    }
+    matches
+}
+
+/// `textSearchResultToMatches`: a match per location, all with the same preview lines.
+fn text_search_matches(preview_lines: Arc<[String]>, locations: impl Iterator<Item = RangeLocation>) -> Vec<Match> {
+    let mut matches: Vec<Match> = Vec::new();
+    for RangeLocation { source, preview } in locations {
+        if preview.start_line >= preview_lines.len() || preview.end_line >= preview_lines.len() {
+            continue;
+        }
+        matches.push(match matches.last() {
+            Some(last) => last.beside(preview, source),
+            None => Match::new(preview_lines.clone(), preview, source),
+        });
+    }
+    matches
+}
+
 fn search_range(value: &Value) -> Option<SearchRange> {
     let number = |key: &str| value[key].as_u64().map(|number| number as usize);
     Some(SearchRange { start_line: number("startLineNumber")?, start_column: number("startColumn")?, end_line: number("endLineNumber")?, end_column: number("endColumn")? })
@@ -282,6 +358,7 @@ pub fn compare_paths(one: &str, other: &str) -> Ordering {
             (true, true) => return compare_file_names(one_parts[index], other_parts[index]),
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
+            (false, false) if one_parts[index] == other_parts[index] => continue,
             (false, false) => {}
         }
         let (a, b) = (one_parts[index].to_lowercase(), other_parts[index].to_lowercase());
@@ -574,42 +651,29 @@ fn js_replace(text: &str, found: &TextMatch, replacement: &str) -> String {
 
 /// `strings.lcut`: the end of `text` cut at a word boundary to fewer than `n` UTF-16 units, `prefix` before it.
 pub fn lcut(text: &str, n: usize, prefix: &str) -> String {
-    let trimmed: Vec<u16> = text.trim_start().encode_utf16().collect();
-    if trimmed.len() < n {
-        return String::from_utf16_lossy(&trimmed);
-    }
-    let is_word = |unit: u16| unit < 128 && is_word_char(unit as u8 as char);
-    let boundary = |index: usize| {
-        let left = index > 0 && is_word(trimmed[index - 1]);
-        let right = index < trimmed.len() && is_word(trimmed[index]);
-        left != right
-    };
-    let mut cut = 0;
-    for index in 0..=trimmed.len() {
-        if !boundary(index) {
-            continue;
+    let trimmed = text.trim_start();
+    let mut kept = 0;
+    let mut is_word_after = false;
+    // From the end: the text before a match on a minified line is long.
+    for (index, char) in trimmed.char_indices().rev() {
+        let is_word = is_word_char(char);
+        if kept >= n && is_word != is_word_after {
+            return format!("{prefix}{}", trimmed[index + char.len_utf8()..].trim_start());
         }
-        if trimmed.len() - index < n {
-            break;
-        }
-        cut = index;
+        kept += char.len_utf16();
+        is_word_after = is_word;
     }
-    if cut == 0 {
-        return String::from_utf16_lossy(&trimmed);
-    }
-    format!("{prefix}{}", String::from_utf16_lossy(&trimmed[cut..]).trim_start())
+    trimmed.to_string()
 }
 
 pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-/// `text.substring(start, end)` in UTF-16 units, both clamped to the text.
-pub fn utf16_slice(text: &str, start: usize, end: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let end = end.min(units.len());
-    let start = start.min(end);
-    String::from_utf16_lossy(&units[start..end])
+/// `text.substring(0, end)` in UTF-16 units.
+fn utf16_start(text: &str, end: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().take(end).collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// `buildResultCountMessage`.

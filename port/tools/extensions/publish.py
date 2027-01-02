@@ -48,8 +48,8 @@ def build(output, base, author, selected):
         names = [selected] if selected else []
     output.mkdir()
     for name in names:
-        if base and name == "examples":
-            continue  # SDK samples are not submissions.
+        if base and name in ("builtin", "examples"):
+            continue  # Shipped built-ins and SDK samples are not submissions.
         if not re.fullmatch("[a-z0-9][a-z0-9-]*", name):
             raise ValueError("invalid extension directory")
         folder = Path("extensions") / name

@@ -1,10 +1,13 @@
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 // The language detection worker (languageDetectionWebWorker.ts `getModelOperations` and `runModel`): one JSON
 // request per line on stdin, `{ id, content }`, one answer per line on stdout, `{ id, results }` or `{ id, error }`.
 const root = process.env.VSCODE_LANGUAGE_DETECTION_ROOT;
-const { ModelOperations } = await import(root + '/dist/lib/index.js');
+const { ModelOperations } = await import(pathToFileURL(join(root, 'dist', 'lib', 'index.js')).href);
 const operations = new ModelOperations({
-	modelJsonLoaderFunc: async () => JSON.parse(await Bun.file(root + '/model/model.json').text()),
-	weightsLoaderFunc: async () => await Bun.file(root + '/model/group1-shard1of1.bin').arrayBuffer(),
+	modelJsonLoaderFunc: async () => JSON.parse(await Bun.file(join(root, 'model', 'model.json')).text()),
+	weightsLoaderFunc: async () => await Bun.file(join(root, 'model', 'group1-shard1of1.bin')).arrayBuffer(),
 });
 let buffered = '';
 for await (const chunk of Bun.stdin.stream()) {

@@ -53,7 +53,7 @@ fn manifest_messages_from_the_pack_or_the_locale_file() {
     let git = dir.join("git");
     std::fs::create_dir_all(&git).unwrap();
     std::fs::write(git.join("package.nls.json"), r#"{"displayName":"Git","description":"Git SCM"}"#).unwrap();
-    let messages = localized_messages(&git, "vscode.git", &nls).unwrap();
+    let messages = localized_messages(&git, "vscode.git", &nls).unwrap().messages;
     assert_eq!((messages["displayName"].as_str(), messages["description"].as_str()), (Some("Git (fr)"), Some("Git SCM")));
 
     let user = dir.join("user");
@@ -61,8 +61,8 @@ fn manifest_messages_from_the_pack_or_the_locale_file() {
     std::fs::write(user.join("package.nls.json"), r#"{"title":"Run"}"#).unwrap();
     std::fs::write(user.join("package.nls.zh-cn.json"), r#"{"title":"运行"}"#).unwrap();
     let chinese = Nls { user_locale: "zh-cn".into(), language: "zh-cn".into(), translations: Map::new() };
-    assert_eq!(localized_messages(&user, "pub.user", &chinese).unwrap()["title"], "运行");
-    assert_eq!(localized_messages(&user, "pub.user", &Nls::english("en")).unwrap()["title"], "Run");
+    assert_eq!(localized_messages(&user, "pub.user", &chinese).unwrap().messages["title"], "运行");
+    assert_eq!(localized_messages(&user, "pub.user", &Nls::english("en")).unwrap().messages["title"], "Run");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

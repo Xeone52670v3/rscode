@@ -61,12 +61,27 @@ impl Task {
         self.source == json!({ "label": "User" })
     }
 
+    /// `TaskDefinitionDTO.from(task.getDefinition(true))`: a custom task is a `shell` or `process` task, `$composite`
+    /// without a command, keyed by its id. The host's `Task` keys a shell or process task by its execution again
+    /// (extHostTypes.ts `computeDefinitionBasedOnExecution`), which extensions match their tasks.json entries by.
+    fn definition_dto(&self) -> Value {
+        if self.definition["type"] != CUSTOMIZED_TASK_TYPE {
+            return self.definition.clone();
+        }
+        let task_type = match &self.execution {
+            None => "$composite",
+            Some(execution) if !execution["process"].is_null() => "process",
+            Some(_) => "shell",
+        };
+        json!({ "type": task_type, "id": self.id })
+    }
+
     /// `TaskDTO.from`.
     pub fn to_dto(&self) -> Value {
         let mut dto = json!({
             "_id": self.id,
             "name": self.name,
-            "definition": self.definition,
+            "definition": self.definition_dto(),
             "source": self.source,
             "execution": self.execution,
             "presentationOptions": if self.execution.is_some() { self.presentation.clone() } else { Value::Null },
@@ -104,7 +119,7 @@ impl Task {
         };
         Some(Task {
             id,
-            label: format!("{}: {name}", source["label"].as_str().unwrap_or_default()),
+            label: crate::nls::localize_args("vs/workbench/api/browser/mainThreadTask#task.label", "{0}: {1}", &[source["label"].as_str().unwrap_or_default(), name]),
             name: name.to_owned(),
             definition: identifier,
             execution: Some(execution),
@@ -161,9 +176,16 @@ impl Task {
         task
     }
 
-    /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
+    /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's, in one folder
+    /// (`_getCustomTaskPromises` goes folder by folder); without a folder open there is one set.
     pub fn configures_task(&self, provided: &Task) -> bool {
-        self.configures && self.definition["_key"] == provided.definition["_key"]
+        self.configures && self.definition["_key"] == provided.definition["_key"] && (provided.workspace_folder.is_none() || self.workspace_folder == provided.workspace_folder)
+    }
+
+    /// `getMapKey` less the instance: the folder and the id, as two folders may configure the same contributed task.
+    pub fn map_key(&self) -> String {
+        let folder = self.workspace_folder.as_deref().unwrap_or(Path::new(""));
+        format!("{}|{}", folder.display(), self.id)
     }
 }
 
@@ -221,6 +243,7 @@ pub fn parse_tasks_json(config: &Value, folder: &Path, folder_uri: &Value, defin
             definition: identifier,
             execution: None,
             source,
+            workspace_folder: Some(folder.to_path_buf()),
             configures: true,
             ..common
         });
@@ -424,6 +447,24 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors[0].starts_with("Error: there is no registered task type 'grunt'"));
         assert!(errors[1].starts_with("Error: a task must provide a label property."));
+    }
+
+    /// mainThreadTask.ts `TaskDefinitionDTO.from(task.getDefinition(true))`: the host gets a custom task as a `shell`
+    /// or `process` task (`$composite` without a command) with the task's id, which extensions that match their
+    /// tasks.json entries against `fetchTasks` rely on (rscode#2113); a configuration keeps its type's definition.
+    #[test]
+    fn a_custom_task_goes_to_the_host_as_a_shell_or_process_task() {
+        let config = json!({ "version": "2.0.0", "tasks": [
+            { "label": "echo", "type": "shell", "command": "echo hi" },
+            { "label": "list", "type": "process", "command": "ls" },
+            { "label": "both", "dependsOn": ["echo", "list"] },
+            { "type": "npm", "script": "build" }
+        ] });
+        let (tasks, errors) = parse(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let definitions: Vec<Value> = tasks.iter().map(|task| task.to_dto()["definition"].clone()).collect();
+        assert_eq!(definitions[..3], [json!({ "type": "shell", "id": tasks[0].id }), json!({ "type": "process", "id": tasks[1].id }), json!({ "type": "$composite", "id": tasks[2].id })]);
+        assert_eq!(definitions[3]["type"], "npm");
     }
 
     #[test]

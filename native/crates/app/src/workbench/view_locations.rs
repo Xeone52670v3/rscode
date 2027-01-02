@@ -208,7 +208,10 @@ impl Workbench {
 
     /// `getViewContainerByViewId`: the stored container while it exists, else the default one.
     pub(super) fn view_container(&self, view: &MovableView) -> &'static str {
-        let customizations = self.view_customizations();
+        self.view_container_in(view, &self.view_customizations())
+    }
+
+    fn view_container_in(&self, view: &MovableView, customizations: &Value) -> &'static str {
         let Some(stored) = customizations["viewLocations"][view.id].as_str() else { return view.default_container };
         if is_generated_container(stored) {
             return match customizations["viewContainerLocations"][stored].is_u64() {
@@ -216,7 +219,9 @@ impl Workbench {
                 false => view.default_container,
             };
         }
-        self.container_ids(Part::SideBar).find(|id| *id == stored).unwrap_or(view.default_container)
+        let panel = self.panel.views.iter().map(|view| view.id);
+        let contributed = self.tree_views.containers.iter().map(|container| container.id);
+        SIDE_BAR_CONTAINERS.into_iter().chain([TESTING_CONTAINER]).chain(panel).chain(contributed).find(|id| *id == stored).unwrap_or(view.default_container)
     }
 
     /// All containers, with those contributed to the requested part first and generated ones last.
@@ -281,7 +286,8 @@ impl Workbench {
     // Upstream sorts a container's views by descriptor `order` (none last); the movable views' order matches it for
     // the Explorer's views moved beside a panel view (move-view.json), not in general (port/notes.md).
     pub(super) fn views_in(&self, container: &str) -> Vec<MovableView> {
-        self.movable_views().iter().filter(|view| self.view_container(view) == container).copied().collect()
+        let customizations = self.view_customizations();
+        self.movable_views().iter().filter(|view| self.view_container_in(view, &customizations) == container).copied().collect()
     }
 
     /// `hideIfEmpty`: the Explorer, Search and Source Control leave the activity bar while none of their views shows.

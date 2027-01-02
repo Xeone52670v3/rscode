@@ -21,7 +21,7 @@ use crate::editor::{ContentChange, OpenEditor, SharedModel, TextModel, char_colu
 use crate::language_feature_debounce::FeatureDebounce;
 use crate::language_features::{Candidate, LanguageFeatures};
 use crate::semantic_tokens::{
-    SemanticToken, SemanticTokensDto, SemanticTokensLegend, SemanticTokensProviderStyling, TokenStyle, apply_content_change, apply_semantic_tokens_edits,
+    SemanticToken, SemanticTokensDto, SemanticTokensLegend, SemanticTokensProviderStyling, TokenStyle, apply_content_changes, apply_semantic_tokens_edits,
     decode_semantic_tokens_dto, is_semantic_coloring_enabled, to_multiline_tokens,
 };
 
@@ -440,9 +440,7 @@ impl Workbench {
         };
         let language = model.borrow().document.language_id.clone();
         let mut styled = self.style_semantic_tokens(handle, &data, &language, line_count);
-        for change in pending_changes {
-            apply_content_change(&mut styled, change);
-        }
+        apply_content_changes(&mut styled, pending_changes);
         self.semantic_tokens.watchers.get_mut(uri).expect("a watched model").response = Some(Response { handle, result_id, data });
         model.borrow_mut().semantic_tokens.set(styled, true);
         self.reschedule_document_tokens_if_needed(uri, pending_changes, cx);

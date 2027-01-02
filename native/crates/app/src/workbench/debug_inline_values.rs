@@ -118,9 +118,7 @@ impl Workbench {
         let handles = self.inline_values_handles(editor);
         let setting = self.setting("debug.inlineValues");
         let on = setting == true || setting == "on" || (setting == "auto" && !handles.is_empty());
-        let document = editor.document();
-        let same_file = document.scheme == "file" && frame.path() == Some(&*document.path.to_string_lossy());
-        (on && same_file).then(|| (editor.model_id, frame.clone(), handles))
+        (on && frame.is_in(&editor.document())).then(|| (editor.model_id, frame.clone(), handles))
     }
 
     /// `inlineValuesProvider.ordered(model)`, best first.

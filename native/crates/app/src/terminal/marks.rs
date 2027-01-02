@@ -10,8 +10,8 @@ use super::TerminalInstance;
 impl TerminalInstance {
     /// `_getMarkers(skipEmptyCommands: true)`: commands with an exit code, then the executed current command.
     fn command_marks(&self) -> Vec<i64> {
-        let mut marks: Vec<i64> = self.commands.iter().filter(|command| command.exit_code.is_some()).filter_map(|command| command.prompt_line.or(command.command_line)).collect();
-        if let (Some(prompt), Some(_)) = (self.current.prompt_line, self.current.executed_line) {
+        let mut marks: Vec<i64> = self.commands.iter().filter(|command| command.exit_code.is_some()).filter_map(|command| self.command_start_row(command)).collect();
+        if let (Some(prompt), Some(_)) = (self.command_row(self.current.prompt_line), self.command_row(self.current.executed_line)) {
             marks.push(prompt);
         }
         marks
@@ -20,21 +20,21 @@ impl TerminalInstance {
     /// The commands the gutter decorates: each finished one (its index in `commands`) at its prompt line with its
     /// exit code, then the prompt being entered or run, without either.
     pub fn decorated_commands(&self) -> Vec<(Option<usize>, i64, Option<i32>)> {
-        let finished = self.commands.iter().enumerate().filter_map(|(index, command)| Some((Some(index), command.prompt_line.or(command.command_line)?, command.exit_code)));
+        let finished = self.commands.iter().enumerate().filter_map(|(index, command)| Some((Some(index), self.command_start_row(command)?, command.exit_code)));
         let mut decorated: Vec<_> = finished.collect();
-        decorated.extend(self.current.prompt_line.map(|line| (None, line, None)));
+        decorated.extend(self.command_row(self.current.prompt_line).map(|line| (None, line, None)));
         decorated
     }
 
     /// `getCommandForLine` when it finds a full command: the rows of its command guide, from its prompt to the row
     /// before its end (`showCommandGuide`), none past 200 rows.
     pub fn command_guide_rows(&self, line: i64) -> Option<std::ops::Range<i64>> {
-        if self.current.prompt_line.is_some_and(|prompt| line >= prompt) {
+        if self.command_row(self.current.prompt_line).is_some_and(|prompt| line >= prompt) {
             return None;
         }
-        let command = self.commands.iter().rev().find(|command| command.prompt_line.or(command.command_line).is_some_and(|start| start <= line))?;
-        let start = command.prompt_line.or(command.command_line)?;
-        let end = command.end_line.filter(|_| command.executed_line.is_some())?;
+        let command = self.commands.iter().rev().find(|command| self.command_start_row(command).is_some_and(|start| start <= line))?;
+        let start = self.command_start_row(command)?;
+        let end = self.command_row(command.end_line).filter(|_| self.command_row(command.executed_line).is_some())?;
         (end - start <= 200).then_some(start..end)
     }
 
@@ -90,11 +90,11 @@ impl TerminalInstance {
     /// `_scrollToCommand`: the command at the mark revealed with its prompt and command lines, else the mark's line.
     fn scroll_to_command(&mut self, mark: i64) {
         self.current_mark = CurrentMark::Line(mark);
-        let command = self.commands.iter().find(|command| command.command_line == Some(mark) || command.prompt_line == Some(mark)).unwrap_or(&self.current);
-        match command.command_line {
+        let command = self.commands.iter().find(|command| self.command_row(command.command_line) == Some(mark) || self.command_row(command.prompt_line) == Some(mark)).unwrap_or(&self.current);
+        match self.command_row(command.command_line) {
             Some(start_line) => {
                 let start = start_line - (self.prompt_row_count(command, start_line) - 1);
-                let end = start_line + super::sticky_scroll::command_row_count(command, start_line) - 1;
+                let end = start_line + self.command_row_count(command, start_line) - 1;
                 self.reveal_rows(start, end);
             }
             None => self.reveal_rows(mark, mark),

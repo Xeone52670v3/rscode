@@ -75,7 +75,7 @@ struct RenderedPart {
 
 impl Workbench {
     pub(super) fn register_inlay_hints(&mut self) {
-        self.commands.register("_executeInlayHintProvider", |workbench, args, _, cx| workbench.execute_inlay_hint_provider(&args, cx));
+        self.register_model_command("_executeInlayHintProvider", |workbench, args, cx| workbench.execute_inlay_hint_provider(&args, cx));
     }
 
     /// `_update` on another model, language or provider set: the shown hints go, the cached ones of the model

@@ -36,8 +36,8 @@ impl TerminalInstance {
             lines.push(current);
         }
         let mut commands = Vec::new();
-        let finished = self.commands.iter().map(|command| (command.prompt_line.or(command.command_line), command.command.clone(), command.exit_code));
-        let running = self.current.command_line.map(|line| (Some(line), self.current.command.clone(), None));
+        let finished = self.commands.iter().map(|command| (self.command_start_row(command), command.command.clone(), command.exit_code));
+        let running = self.command_row(self.current.command_line).map(|line| (Some(line), self.current.command.clone(), None));
         for (line, command, exit_code) in finished.chain(running) {
             let Some(&editor_line) = line.and_then(|line| editor_line_of.get(usize::try_from(line).ok()?)) else { continue };
             commands.push((editor_line + 1, command, exit_code));

@@ -69,6 +69,12 @@ fn the_search_matches_codicon_metadata() {
     picker.filter();
     picker.focus_icon(picker.rendered.iter().position(|icon| *icon == "add").unwrap() as isize);
     assert_eq!(picker.icon_info(), ("Icon name: add".to_string(), Vec::new()));
+    picker.search = crate::input_box::InputBox::new("ad".into());
+    // The match in characters, and none in a text without the id.
+    for (text, info, highlights) in [("Ikona {0} (nazwa)", "Ikona add (nazwa)", vec![6..8]), ("Tên biểu tượng: {0}", "Tên biểu tượng: add", vec![16..18]), ("Name", "Name", Vec::new())] {
+        let _pack = crate::nls::test_pack::set(serde_json::json!({ "vs/base/browser/ui/icons/iconSelectBox": { "iconSelect.iconName": text } }));
+        assert_eq!(picker.icon_info(), (info.to_string(), highlights));
+    }
     picker.search = crate::input_box::InputBox::new("no matching icon".into());
     picker.filter();
     assert!(picker.rendered.is_empty());

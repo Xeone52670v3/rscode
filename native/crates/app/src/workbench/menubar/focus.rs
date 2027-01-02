@@ -35,6 +35,7 @@ pub struct MenubarFocus {
     /// `updateMnemonicVisibility`: the titles underline their mnemonics.
     pub show_mnemonics: bool,
     awaiting_alt_release: bool,
+    alt_held: bool,
     /// The focused `.menubar-menu-button` while the bar has the focus.
     handle: Option<FocusHandle>,
     focus_to_return: Option<FocusHandle>,
@@ -341,12 +342,15 @@ impl Workbench {
 
     /// `onModifierKeyToggled` of a modifier change: Alt pressed on a focused bar leaves it; the titles underline
     /// their mnemonics while Alt is held.
-    pub(in crate::workbench) fn menubar_modifiers_changed(&mut self, modifiers: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.menubar_takes_keys(window) {
+    pub(in crate::workbench) fn menubar_modifiers_changed(&mut self, event: &gpui::ModifiersChangedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.modifiers;
+        // A repeat or releasing Shift from Alt+Shift is not a new Alt press.
+        let was_held = std::mem::replace(&mut self.menubar_focus.alt_held, modifiers.alt);
+        if !self.menubar_takes_keys(window) || (event.is_snapshot && modifiers.alt) {
             return;
         }
         let alt_alone = modifiers == Modifiers { alt: true, ..Default::default() };
-        if self.menubar_focus.state >= MenubarState::Focused && alt_alone {
+        if self.menubar_focus.state >= MenubarState::Focused && alt_alone && !was_held {
             self.set_menubar_unfocused(window, cx);
             self.menubar_focus.awaiting_alt_release = true;
         }

@@ -2,9 +2,11 @@
 //! extensions' providers, run in feature terminals (shell and process) or extension pseudoterminals (custom
 //! executions), their dependencies, and problem matchers feeding the markers.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use exthost::session::ForwardedRequest;
 use futures::channel::oneshot;
@@ -95,12 +97,25 @@ pub struct TaskService {
     idle_terminals: Vec<(String, u32)>,
     /// `_sameTaskTerminals`: the terminals of ended `dedicated` tasks by task key.
     same_terminals: HashMap<String, u32>,
-    /// debugTaskRunner.ts `inactivePromise` by task id: told `false` when the task goes inactive, `true` when its
+    /// debugTaskRunner.ts `inactivePromise` by `Task::map_key`: told `false` when the task goes inactive, `true` when its
     /// process ends without an exit code; dropped when it ends with one.
     inactive_waiters: HashMap<String, Vec<oneshot::Sender<bool>>>,
     /// mainThreadTask.ts `_requestedExecutions`: the executions `$executeTask` asked for whose run has not settled, by
-    /// task id; true once `$terminateTask` asked to end one before it was active.
-    requested: HashMap<String, bool>,
+    /// task id, the last one asked for.
+    requested: HashMap<String, RequestedExecution>,
+}
+
+/// mainThreadTask.ts `IRequestedExecution`, which the run keeps when a later one of the same id takes its place.
+pub(super) type RequestedExecution = Rc<Cell<Requested>>;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Requested {
+    /// This request created an instance, rather than joining one that was already running.
+    pub(super) started: bool,
+    /// The terminal of the instance the run selected.
+    terminal: Option<u32>,
+    /// `$terminateTask` asked to end it before that.
+    terminate: bool,
 }
 
 /// `ITerminalData`: the `presentation.group` the terminal was created for and the `waitOnExit` of its last task.
@@ -110,6 +125,20 @@ struct TaskTerminal {
 }
 
 impl TaskService {
+    /// `_trackRequestedExecution`: the execution to hand to its run and to `untrack_requested`.
+    fn track_requested(&mut self, id: &str) -> RequestedExecution {
+        let requested = RequestedExecution::default();
+        self.requested.insert(id.to_owned(), requested.clone());
+        requested
+    }
+
+    /// `_untrackRequestedExecution`: a later execution of the same id stays.
+    fn untrack_requested(&mut self, id: &str, execution: &RequestedExecution) {
+        if self.requested.get(id).is_some_and(|requested| Rc::ptr_eq(requested, execution)) {
+            self.requested.remove(id);
+        }
+    }
+
     /// `_createTerminal`: a `dedicated` task takes its own ended terminal back; a `shared` one its own idle terminal,
     /// else the latest idle one created for the same group.
     fn take_terminal_to_reuse(&mut self, key: &str, panel: u64, group: Option<&str>) -> Option<u32> {
@@ -147,7 +176,7 @@ impl TaskService {
 
 pub(super) struct ActiveTask {
     task: Task,
-    /// `getMapKey`: the id and the instance number, the count of runs of the task when it started.
+    /// `getMapKey`: the folder, the id and the instance number, the count of runs of the task when it started.
     key: String,
     terminal: u32,
     /// `startId` of a custom execution (`reserveCustomExecution`).
@@ -233,7 +262,7 @@ impl Workbench {
     }
 
     pub(super) fn task_terminal(&self, task: &Task) -> Option<u32> {
-        self.tasks.active.iter().find(|active| active.task.id == task.id).map(|active| active.terminal)
+        self.tasks.active.iter().find(|active| active.task.map_key() == task.map_key()).map(|active| active.terminal)
     }
 
     pub fn handle_task_request(&mut self, request: ForwardedRequest, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
@@ -254,7 +283,7 @@ impl Workbench {
             },
             "$fetchTasks" => {
                 let filter_type = arg(0)["type"].as_str().map(str::to_owned);
-                let fetched = self.fetch_tasks(filter_type.clone(), cx);
+                let fetched = self.fetch_trusted_tasks(filter_type.clone(), window, cx);
                 let (reply, receiver) = oneshot::channel();
                 cx.background_executor()
                     .spawn(async move {
@@ -272,23 +301,42 @@ impl Workbench {
                 if value["id"].is_string() && !value["workspaceFolder"].is_null() {
                     let id = value["id"].as_str().unwrap_or_default().to_owned();
                     let task_type = value["type"].as_str().map(str::to_owned);
-                    let fetched = self.fetch_tasks(task_type, cx);
-                    // Tracked before the task is found, since a termination can arrive meanwhile.
-                    if execute {
-                        self.tasks.requested.insert(id.clone(), false);
+                    // `getWorkspace`: the folder the handle names must be open; tasks of the workspace file, of the user or of a
+                    // folder of another scheme go by id.
+                    let folder = Some(&value["workspaceFolder"]).filter(|folder| folder["scheme"] == "file").map(|folder| PathBuf::from(crate::uri::json_fs_path(folder)));
+                    let folder = folder.filter(|folder| self.workspace().and_then(|workspace| workspace.file.as_ref()) != Some(folder));
+                    if folder.is_some() && !self.folder_paths().contains(&folder) {
+                        return Outcome::error("No workspace folder");
                     }
+                    let fetched = self.fetch_trusted_tasks(task_type, window, cx);
+                    // Tracked before the task is found, since a termination can arrive meanwhile.
+                    let requested = execute.then(|| self.tasks.track_requested(&id));
                     let (reply, receiver) = oneshot::channel();
                     cx.spawn_in(window, async move |workbench, cx| {
                         let tasks = fetched.await.unwrap_or_default();
-                        let Some(task) = tasks.into_iter().find(|task| task.id == id) else {
-                            let _ = workbench.update(cx, |workbench, _| workbench.tasks.requested.remove(&id));
+                        let untrack = |workbench: &mut Workbench| {
+                            if let Some(requested) = &requested {
+                                workbench.tasks.untrack_requested(&id, requested);
+                            }
+                        };
+                        let Some(task) = tasks.into_iter().find(|task| task.id == id && (folder.is_none() || task.workspace_folder == folder)) else {
+                            let _ = workbench.update(cx, |workbench, _| untrack(workbench));
                             let _ = reply.send(Err(crate::commands::error_value("Task not found")));
                             return;
                         };
-                        let _ = reply.send(Ok(json!({ "id": id, "task": task.to_dto() })));
-                        if execute && let Ok(ran) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task(task, window, cx)) {
-                            let _ = ran.await;
-                            let _ = workbench.update(cx, |workbench, _| workbench.tasks.requested.remove(&id));
+                        let execution = json!({ "id": id, "task": task.to_dto() });
+                        let _ = reply.send(Ok(execution.clone()));
+                        if requested.is_some() && let Ok(ran) = workbench.update_in(cx, |workbench, window, cx| workbench.run_requested_task(task, requested.clone(), window, cx)) {
+                            let code = ran.await.ok().flatten();
+                            let _ = workbench.update(cx, |workbench, _| {
+                                // A task whose dependency failed never started, so no other end reaches the host, which
+                                // ignores a second one. This end has only the task's id: it would end an instance that
+                                // still runs.
+                                if code != Some(0) && !workbench.tasks.active.iter().any(|active| active.task.id == id) {
+                                    workbench.host.send("ExtHostTask", "$OnDidEndTask", vec![execution]);
+                                }
+                                untrack(workbench);
+                            });
                         }
                     })
                     .detach();
@@ -299,11 +347,11 @@ impl Workbench {
                 self.tasks.known.insert(task.id.clone(), task.clone());
                 if execute {
                     let id = task.id.clone();
-                    self.tasks.requested.insert(id.clone(), false);
-                    let ran = self.run_task(task, window, cx);
+                    let requested = self.tasks.track_requested(&id);
+                    let ran = self.run_requested_task(task, Some(requested.clone()), window, cx);
                     cx.spawn(async move |workbench, cx| {
                         let _ = ran.await;
-                        let _ = workbench.update(cx, |workbench, _| workbench.tasks.requested.remove(&id));
+                        let _ = workbench.update(cx, |workbench, _| workbench.tasks.untrack_requested(&id, &requested));
                     })
                     .detach();
                 }
@@ -319,17 +367,20 @@ impl Workbench {
             }
             "$terminateTask" => {
                 let id = arg(0).as_str().unwrap_or_default().to_owned();
-                let Some(terminal) = self.tasks.active.iter().find(|active| active.task.id == id).map(|active| active.terminal) else {
-                    // A task that has not started yet stops as soon as its terminal is attached.
-                    return match self.tasks.requested.get_mut(&id) {
-                        Some(terminate) => {
-                            *terminate = true;
-                            Outcome::done()
-                        }
-                        None => Outcome::error("Task to terminate not found"),
-                    };
+                let terminal = match self.tasks.requested.get(&id) {
+                    Some(requested) => {
+                        // A task that has not started yet stops as soon as its terminal is attached.
+                        requested.set(Requested { terminate: true, ..requested.get() });
+                        requested.get().terminal.filter(|terminal| self.tasks.active.iter().any(|active| active.terminal == *terminal))
+                    }
+                    None => match self.tasks.active.iter().find(|active| active.task.id == id) {
+                        Some(active) => Some(active.terminal),
+                        None => return Outcome::error("Task to terminate not found"),
+                    },
                 };
-                self.kill_terminal(terminal, window, cx);
+                if let Some(terminal) = terminal {
+                    self.kill_terminal(terminal, window, cx);
+                }
                 Outcome::done()
             }
             "$registerSupportedExecutions" => {
@@ -370,8 +421,28 @@ impl Workbench {
 
     pub(super) fn task_from_dto(&self, dto: &Value) -> Option<Task> {
         let task_type = dto["definition"]["type"].as_str().unwrap_or_default();
-        let folder = self.workspace().and_then(|workspace| workspace.folders.first()).and_then(|folder| folder.local_path()).map(Path::to_path_buf);
-        Task::from_dto(dto, self.tasks.definition(task_type), folder.as_deref())
+        Task::from_dto(dto, self.tasks.definition(task_type), dto_folder(dto, &self.folder_paths()))
+    }
+
+    /// The workspace folders' paths, `None` for one of another scheme.
+    fn folder_paths(&self) -> Vec<Option<PathBuf>> {
+        self.workspace().map(|workspace| workspace.folders.iter().map(|folder| folder.local_path().map(Path::to_path_buf)).collect()).unwrap_or_default()
+    }
+
+    /// abstractTaskService.ts `getTask` and `tasks` ask for workspace trust first (`_trust`): refused, there are no tasks.
+    pub(super) fn fetch_trusted_tasks(&mut self, task_type: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Fetched {
+        let (reply, receiver) = oneshot::channel();
+        drop(self.with_task_trust(window, cx, move |workbench, _, cx| {
+            let fetched = workbench.fetch_tasks(task_type, cx);
+            // On the main thread, so requests get their tasks in the order they came: a background thread could let a
+            // later `$executeTask` start first, and the `$terminateTask` of the earlier one would end it.
+            cx.spawn(async move |_, _| {
+                let _ = reply.send(fetched.await.unwrap_or_default());
+            })
+            .detach();
+            Outcome::done()
+        }));
+        receiver
     }
 
     /// `getWorkspaceTasks` then the providers (`_getGroupedTasks`): tasks.json of each folder, the provided tasks
@@ -391,7 +462,24 @@ impl Workbench {
             futures::future::select(join_all(activations), timeout).await;
             let Ok(requests) = workbench.update(cx, |workbench, _| workbench.provide_tasks(task_type.as_deref())) else { return };
             let provided = requests.await;
-            let _ = reply.send(merge_tasks(configured, provided));
+            // A configuration no provided task matches goes to its type's providers to resolve (`resolveTask`).
+            let unused: Vec<Task> = configured.iter().filter(|task| task.configures && task_type.as_deref().is_none_or(|wanted| task.definition["type"] == wanted) && !provided.iter().any(|provided| task.configures_task(provided))).cloned().collect();
+            let mut resolved = Vec::new();
+            if !unused.is_empty() {
+                let Ok(resolves) = workbench.update(cx, |workbench, cx| workbench.resolve_tasks(unused, cx)) else { return };
+                let answers = resolves.await;
+                let _ = workbench.update(cx, |workbench, _| {
+                    for (configuration, task) in answers {
+                        match task {
+                            Some(task) => resolved.push(task),
+                            None => workbench.log_unresolved_task(&configuration),
+                        }
+                    }
+                });
+            }
+            let mut tasks = merge_tasks(configured, provided);
+            tasks.extend(resolved);
+            let _ = reply.send(tasks);
         })
         .detach();
         receiver
@@ -408,13 +496,13 @@ impl Workbench {
             requests.push(self.host.call("ExtHostTask", "$provideTasks", vec![json!(handle), Value::Object(valid_types)]));
         }
         let definitions = self.tasks.definitions.clone();
-        let folder = self.workspace().and_then(|workspace| workspace.folders.first()).and_then(|folder| folder.local_path()).map(Path::to_path_buf);
+        let folders = self.folder_paths();
         async move {
             let mut provided = Vec::new();
             for set in join_all(requests).await.into_iter().flatten().flatten() {
                 for dto in set["tasks"].as_array().into_iter().flatten() {
                     let definition = definitions.iter().find(|definition| definition.task_type == dto["definition"]["type"].as_str().unwrap_or_default());
-                    if let Some(task) = Task::from_dto(dto, definition, folder.as_deref()) {
+                    if let Some(task) = Task::from_dto(dto, definition, dto_folder(dto, &folders)) {
                         provided.push(task);
                     }
                 }
@@ -423,13 +511,61 @@ impl Workbench {
         }
     }
 
+    /// `_getCustomTaskPromises`' `resolveTask` of each configuration no provided task matched: `$resolveTask` of the
+    /// providers of its type, the first that answers giving the task it configures (`cppbuild` of the C/C++ extension,
+    /// whose provider lists only the tasks of the active file, rscode#1280). Each answer is in its configuration's
+    /// folder and takes that configuration's properties (`createCustomTask`): two folders may configure the same task.
+    /// A provider that does not answer in 5 s, `$provideTasks`' limit, leaves its task unresolved: upstream waits for it,
+    /// and the whole task list with it.
+    fn resolve_tasks(&self, configurations: Vec<Task>, cx: &Context<Self>) -> impl std::future::Future<Output = Vec<(Task, Option<Task>)>> + use<> {
+        let mut requests = Vec::new();
+        for configuration in configurations {
+            let task_type = configuration.definition["type"].as_str().unwrap_or_default();
+            let dto = configuration.to_dto();
+            let calls: Vec<_> = self.tasks.providers.iter().filter(|(_, provider_type)| provider_type.as_str() == task_type).map(|(handle, _)| self.host.call("ExtHostTask", "$resolveTask", vec![json!(handle), dto.clone()])).map(|call| futures::future::select(call, cx.background_executor().timer(std::time::Duration::from_secs(5)))).collect();
+            let definition = self.tasks.definition(task_type).cloned();
+            requests.push((configuration, definition, calls));
+        }
+        async move {
+            let mut resolved = Vec::new();
+            for (configuration, definition, calls) in requests {
+                // A provider without the task, or one that throws, leaves it to the next (`Ignore errors`).
+                let task = join_all(calls).await.into_iter().filter_map(|answer| match answer {
+                    futures::future::Either::Left((Ok(Ok(dto)), _)) => Some(dto),
+                    _ => None,
+                }).find_map(|dto| Task::from_dto(&dto, definition.as_ref(), configuration.workspace_folder.as_deref()).filter(|task| configuration.configures_task(task)));
+                let task = task.map(|task| task.customize(&configuration));
+                resolved.push((configuration, task));
+            }
+            resolved
+        }
+    }
+
+    /// `TaskService.noConfiguration`: a configuration no provider resolved is ignored, and the Tasks output says so.
+    fn log_unresolved_task(&self, configuration: &Task) {
+        let mut element = configuration.definition.clone();
+        if let Some(object) = element.as_object_mut() {
+            object.remove("_key");
+        }
+        // `JSON.stringify(element, undefined, 4)`: a 4-space indent that leaves the strings as written.
+        let mut out = Vec::new();
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+        serde::Serialize::serialize(&element, &mut serde_json::Serializer::with_formatter(&mut out, formatter)).expect("a JSON value serializes");
+        let element = String::from_utf8(out).expect("JSON is UTF-8");
+        let task_type = configuration.definition["type"].as_str().unwrap_or_default();
+        self.log_task_error(&crate::nls::localize_args(
+            "vs/workbench/contrib/tasks/browser/abstractTaskService#TaskService.noConfiguration",
+            "Error: The {0} task detection didn't contribute a task for the following configuration:\n{1}\nThe task will be ignored.",
+            &[task_type, &element],
+        ));
+    }
 
     /// tasks.json of each folder through the configuration service (`.vscode/` and `.rscode/`), then
     /// `_computeWorkspaceFileTasks`: the workspace file under its first folder, then
     /// `_computeUserTasks`: the profile's tasks.json in the first folder, or the user home in an empty window.
     pub(super) fn configured_tasks(&mut self) -> Vec<Task> {
         let workspace_file = self.workspace().and_then(|workspace| workspace.file.clone());
-        let folders: Vec<PathBuf> = self.workspace().map(|workspace| workspace.folders.iter().filter_map(|folder| folder.local_path()).map(Path::to_path_buf).collect()).unwrap_or_default();
+        let folders: Vec<PathBuf> = self.folder_paths().into_iter().flatten().collect();
         let mut tasks = Vec::new();
         for folder in &folders {
             let inspected = self.settings.lock().unwrap().configuration.inspect("tasks", &config::configuration::Overrides { resource: Some(folder), override_identifier: None });
@@ -459,13 +595,24 @@ impl Workbench {
 
     /// `_computeTasksForSingleConfig`: the tasks of one tasks.json value; `uuid_scope` keeps each file's task ids apart.
     fn parse_configured_tasks(&mut self, config: &Value, folder: &Path, uuid_scope: PathBuf) -> Vec<Task> {
-        let folder_uri = json!({ "$mid": 1, "scheme": "file", "path": folder });
+        let folder_uri = exthost::scan::file_uri(folder);
         let uuids = &mut self.tasks.uuids;
         let (parsed, errors) = parse_tasks_json(config, folder, &folder_uri, &self.tasks.definitions, &mut |label| uuids.entry((uuid_scope.clone(), label.to_owned())).or_insert_with(exthost::main_thread_storage::generate_uuid).clone());
         for error in errors {
             self.log_task_error(&error);
         }
         parsed
+    }
+
+    /// terminalTaskSystem.ts `dependencyFailed`: the Tasks output names the missing dependency, and the task runs without it.
+    fn show_missing_dependency(&mut self, task: &Task, reference: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let name = reference.as_str().map_or_else(|| reference.to_string(), str::to_owned);
+        let folder = match &task.workspace_folder {
+            Some(folder) if !task.is_user() => crate::debug::uri_string(&exthost::scan::file_uri(folder)),
+            _ => USER_TASKS_GROUP_KEY.to_owned(),
+        };
+        self.log_task_error(&crate::nls::localize_args("vs/workbench/contrib/tasks/browser/terminalTaskSystem#dependencyFailed", "Couldn't resolve dependent task '{0}' in workspace folder '{1}'", &[&name, &folder]));
+        self.show_output_channel(TASKS_OUTPUT_CHANNEL_ID, true, window, cx);
     }
 
     /// `_outputChannel.append`: configuration errors go to the Tasks output channel.
@@ -481,7 +628,20 @@ impl Workbench {
 
     /// `run`: dependencies first, then the task; the receiver gets its exit code once it ends.
     pub(super) fn run_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
+        self.run_requested_task(task, None, window, cx)
+    }
+
+    /// `run` with the `$executeTask` it is for (`onDidSelectInstance`); without workspace trust (`_trust`) nothing runs.
+    fn run_requested_task(&mut self, task: Task, requested: Option<RequestedExecution>, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
         let (reply, receiver) = oneshot::channel();
+        drop(self.with_task_trust(window, cx, move |workbench, window, cx| {
+            workbench.run_trusted_task(task, requested, reply, window, cx);
+            Outcome::done()
+        }));
+        receiver
+    }
+
+    fn run_trusted_task(&mut self, task: Task, requested: Option<RequestedExecution>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
         // `CustomExecutionAccepted` (`reserveCustomExecution`): the host keeps a custom execution's callback from
         // the moment the run is accepted, before its dependencies, until `$OnDidEndTask` with the start id.
         let custom = task.execution.as_ref().is_some_and(|execution| execution["customExecution"] == "customExecution");
@@ -490,13 +650,24 @@ impl Workbench {
             self.host.send("ExtHostTask", "$onWillStartTask", vec![json!(task.id), json!(start_id)]);
         }
         if task.depends_on.is_empty() {
-            self.start_task(task, start_id, reply, window, cx);
-            return receiver;
+            return self.start_task(task, requested, start_id, reply, window, cx);
         }
         let fetched = self.fetch_tasks(None, cx);
         cx.spawn_in(window, async move |workbench, cx| {
-            let all = fetched.await.unwrap_or_default();
-            let dependencies: Vec<Task> = task.depends_on.iter().filter_map(|reference| find_task(&all, reference)).collect();
+            let mut all = fetched.await.unwrap_or_default();
+            // `TaskDependency.uriFromSource`: a user task depends on the user's tasks alone.
+            if task.is_user() {
+                all.retain(Task::is_user);
+            }
+            let mut dependencies = Vec::new();
+            for reference in &task.depends_on {
+                match find_folder_task(&all, task.workspace_folder.as_deref(), reference) {
+                    Some(dependency) => dependencies.push(dependency),
+                    None => {
+                        let _ = workbench.update_in(cx, |workbench, window, cx| workbench.show_missing_dependency(&task, reference, window, cx));
+                    }
+                }
+            }
             let ok = run_dependencies(&workbench, cx, dependencies, task.depends_in_sequence).await;
             if !ok {
                 // `executeTask` resolves with no exit code when a dependency failed; `CustomExecutionFinished`.
@@ -507,17 +678,16 @@ impl Workbench {
                 let _ = reply.send(None);
                 return;
             }
-            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.start_task(task, start_id, reply, window, cx));
+            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.start_task(task, requested, start_id, reply, window, cx));
         })
         .detach();
-        receiver
     }
 
     /// `_executeCommand`: the task's `${command:...}` and `${input:...}` are asked for first (`_acquireInput`), then it
     /// runs with them replaced; a cancelled prompt ends the task without running it.
-    fn start_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_task(&mut self, task: Task, requested: Option<RequestedExecution>, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(variables) = super::configuration_resolver::task_interactive_variables(&task) else {
-            return self.launch_task(task, start_id, reply, window, cx);
+            return self.launch_task(task, requested, start_id, reply, window, cx);
         };
         // `resolveWithInteraction` with ConfigurationTarget.USER for a user task: the inputs of the profile's tasks.json.
         let inputs = match task.is_user() {
@@ -527,7 +697,7 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             let resolved = super::configuration_resolver::resolve_with_interaction(&workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default()).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
-                Ok(Some(resolved)) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), start_id, reply, window, cx),
+                Ok(Some(resolved)) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), requested, start_id, reply, window, cx),
                 outcome => {
                     if let Err(message) = outcome {
                         workbench.notify_error(message);
@@ -543,16 +713,20 @@ impl Workbench {
     }
 
     /// terminalTaskSystem.ts `_executeInTerminal`: a terminal named after the task runs it.
-    fn launch_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch_task(&mut self, task: Task, requested: Option<RequestedExecution>, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
         // `run`: past `runOptions.instanceLimit` (1 by default) the task does not start again; the caller waits for the
         // newest instance and `_handleInstancePolicy` applies.
-        let instances: Vec<usize> = (0..self.tasks.active.len()).filter(|&index| self.tasks.active[index].task.id == task.id).collect();
-        let limit = task.run_options["instanceLimit"].as_u64().unwrap_or(1) as usize;
+        let instances: Vec<usize> = (0..self.tasks.active.len()).filter(|&index| self.tasks.active[index].task.map_key() == task.map_key()).collect();
+        let limit = task.run_options["instanceLimit"].as_u64().unwrap_or(1).max(1) as usize;
         if task.execution.is_some() && instances.len() >= limit {
             let newest = *instances.last().expect("the limit is at least one instance");
             self.tasks.active[newest].waiters.push(reply);
             if let Some(start_id) = start_id {
                 self.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
+            }
+            // `_setRequestedExecutionTask`: the instance the run selected is the one to end.
+            if self.select_requested_instance(requested, self.tasks.active[newest].terminal, window, cx) {
+                return;
             }
             self.handle_instance_policy(&task, instances, window, cx);
             return;
@@ -590,7 +764,7 @@ impl Workbench {
         let presentation = &task.presentation;
         let panel = presentation["panel"].as_u64().unwrap_or(PANEL_SHARED);
         let group = presentation["group"].as_str().map(str::to_owned);
-        let key = format!("{}|{}", task.id, instances.len());
+        let key = format!("{}|{}", task.map_key(), instances.len());
         let wait_on_exit = wait_on_exit(presentation, task.is_background);
         let reused = self.tasks.take_terminal_to_reuse(&key, panel, group.as_deref()).filter(|&terminal| self.terminal_view.instance(terminal).is_some());
         let terminal = match reused {
@@ -635,21 +809,21 @@ impl Workbench {
         let execution_dto = json!({ "id": task.id, "task": task.to_dto() });
         // `resolvedDefinition`: the definition with its variables resolved, as the custom execution callback sees it.
         let resolved_definition = self.resolve_variables(&task.definition, self.task_folder(&task)).unwrap_or_else(|_| task.definition.clone());
-        self.host.send("ExtHostTask", "$onDidStartTask", vec![execution_dto.clone(), json!(terminal), resolved_definition, json!(start_id)]);
+        self.host.send("ExtHostTask", "$onDidStartTask", vec![execution_dto.clone(), json!(terminal), resolved_definition, start_id_argument(start_id.as_deref())]);
         let pid = self.terminal_view.instance(terminal).and_then(|instance| instance.pid);
         if let Some(pid) = pid {
             self.host.send("ExtHostTask", "$onDidStartTaskProcess", vec![json!({ "id": task.id, "processId": pid })]);
         }
         let mut collector = self.task_collector(&task);
+        let mut busy = !task.is_background;
         if let Some(collector) = &mut collector {
             // `aboutToStart`: background matchers active on start begin with the task.
-            collector.about_to_start(&WorkbenchMarkers(self));
+            busy |= collector.about_to_start(&WorkbenchMarkers(self)).contains(&CollectorEvent::BackgroundProcessingBegins);
         }
         if collector.is_some() {
             self.host.send("ExtHostTask", "$onDidStartTaskProblemMatchers", vec![json!({ "execution": execution_dto })]);
         }
         let has_collector = collector.is_some();
-        let busy = !task.is_background;
         self.tasks.active.push(ActiveTask { task, key, terminal, start_id, process_started: pid.is_some(), collector, waiters: vec![reply], busy, started: busy });
         // `addTerminal`, then `ProcessStarted`.
         if let Some(instance) = self.terminal_view.instance_mut(terminal) {
@@ -657,10 +831,22 @@ impl Workbench {
         }
         self.task_status_active(terminal, has_collector);
         // terminalTaskSystem.ts `_attachTerminal`: a termination requested before the terminal was attached.
-        let id = &self.tasks.active.last().expect("pushed above").task.id;
-        if self.tasks.requested.get(id) == Some(&true) {
+        if let Some(run) = &requested {
+            run.set(Requested { started: true, ..run.get() });
+        }
+        self.select_requested_instance(requested, terminal, window, cx);
+    }
+
+    /// `_setRequestedExecutionTask`: the instance an extension's run selected, ended at once when `$terminateTask` came
+    /// first; returns whether it was.
+    fn select_requested_instance(&mut self, requested: Option<RequestedExecution>, terminal: u32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(requested) = requested else { return false };
+        let terminate = requested.get().terminate;
+        requested.set(Requested { terminal: Some(terminal), ..requested.get() });
+        if terminate {
             self.kill_terminal(terminal, window, cx);
         }
+        terminate
     }
 
     /// `_handleInstancePolicy`: the task's terminal shows, then the newest or oldest instance restarts, nothing
@@ -805,7 +991,8 @@ impl Workbench {
         let Some(index) = self.tasks.active.iter().position(|active| active.terminal == terminal) else { return };
         let Some(mut collector) = self.tasks.active[index].collector.take() else { return };
         let mut changes = Vec::new();
-        let events = collector.process_output(text, &WorkbenchMarkers(self), &mut changes);
+        let conpty = self.terminal_view.instance(terminal).filter(|t| cfg!(windows) && !t.launch.extension_pty).map(|t| (t.term.columns(), t.term.screen_lines()));
+        let events = collector.process_output(text, conpty, &WorkbenchMarkers(self), &mut changes);
         for event in events {
             match event {
                 CollectorEvent::BackgroundProcessingBegins => {
@@ -815,7 +1002,7 @@ impl Workbench {
                 }
                 CollectorEvent::BackgroundProcessingEnds => {
                     self.tasks.active[index].busy = false;
-                    for waiter in self.tasks.inactive_waiters.remove(&self.tasks.active[index].task.id).into_iter().flatten() {
+                    for waiter in self.tasks.inactive_waiters.remove(&self.tasks.active[index].task.map_key()).into_iter().flatten() {
                         let _ = waiter.send(false);
                     }
                     self.task_status_inactive(terminal, &collector);
@@ -960,12 +1147,12 @@ impl Workbench {
             self.show_task_terminal_silently(active.terminal, cx);
         }
         self.task_status_end(active.terminal, code, active.task.is_background, max_severity);
-        self.host.send("ExtHostTask", "$OnDidEndTask", vec![execution, json!(active.start_id)]);
+        self.host.send("ExtHostTask", "$OnDidEndTask", vec![execution, start_id_argument(active.start_id.as_deref())]);
         for waiter in active.waiters {
             let _ = waiter.send(code);
         }
         // `ProcessEnded` without an exit code comes first; a busy run then goes `Inactive`.
-        let inactive_waiters = self.tasks.inactive_waiters.remove(&active.task.id).unwrap_or_default();
+        let inactive_waiters = self.tasks.inactive_waiters.remove(&active.task.map_key()).unwrap_or_default();
         if code.is_none() || active.busy {
             for waiter in inactive_waiters {
                 let _ = waiter.send(code.is_none());
@@ -976,35 +1163,39 @@ impl Workbench {
     /// debugTaskRunner.ts `runTask` on the task service: a running instance that is not busy needs nothing, a busy
     /// one is waited for until it goes inactive, else the task runs; a background run is waited for until inactive.
     pub(super) fn run_task_for_debug(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
-        let running = self.tasks.active.iter().find(|active| active.task.id == task.id).map(|active| active.busy);
+        self.run_tracked_debug_task(task, None, window, cx)
+    }
+
+    pub(super) fn run_tracked_debug_task(&mut self, task: Task, requested: Option<RequestedExecution>, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
+        let running = self.tasks.active.iter().find(|active| active.task.map_key() == task.map_key()).map(|active| active.busy);
         if running == Some(false) {
             return DebugTaskWait::Idle;
         }
         if running.is_none() && !task.is_background {
-            return DebugTaskWait::Exit(self.run_task(task, window, cx));
+            return DebugTaskWait::Exit(self.run_requested_task(task, requested, window, cx));
         }
         let (sender, receiver) = oneshot::channel();
-        self.tasks.inactive_waiters.entry(task.id.clone()).or_default().push(sender);
+        self.tasks.inactive_waiters.entry(task.map_key()).or_default().push(sender);
         if running.is_none() {
-            drop(self.run_task(task, window, cx));
+            drop(self.run_requested_task(task, requested, window, cx));
         }
         DebugTaskWait::Inactive(receiver)
     }
 
     /// Whether a launched task fired `Active` (debugTaskRunner.ts `taskStarted`), `None` before it launched.
-    pub(super) fn debug_task_started(&self, id: &str) -> Option<bool> {
-        self.tasks.active.iter().find(|active| active.task.id == id).map(|active| active.started)
+    pub(super) fn debug_task_started(&self, task: &Task) -> Option<bool> {
+        self.tasks.active.iter().find(|active| active.task.map_key() == task.map_key()).map(|active| active.started)
     }
 
     fn apply_marker_changes(&mut self, changes: Vec<MarkerChange>, cx: &mut Context<Self>) {
         for change in changes {
             match change {
                 MarkerChange::Set { owner, resource, markers } => {
-                    let uri = json!({ "$mid": 1, "scheme": "file", "path": resource });
+                    let uri = exthost::scan::file_uri(&resource);
                     self.change_many_markers(&owner, &json!([[uri, markers, false]]), cx);
                 }
                 MarkerChange::Remove { owner, resources } => {
-                    let entries: Vec<Value> = resources.iter().map(|resource| json!([{ "$mid": 1, "scheme": "file", "path": resource }, [], false])).collect();
+                    let entries: Vec<Value> = resources.iter().map(|resource| json!([exthost::scan::file_uri(resource), [], false])).collect();
                     self.change_many_markers(&owner, &json!(entries), cx);
                 }
             }
@@ -1044,6 +1235,12 @@ impl Workbench {
     }
 }
 
+/// The start id of a custom execution, `undefined` for any other task: extHostTask.ts `$OnDidEndTask` ignores the end
+/// of a task whose start id is `null`.
+fn start_id_argument(start_id: Option<&str>) -> Value {
+    start_id.map_or_else(exthost::rpc::undefined, |id| json!(id))
+}
+
 async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, dependencies: Vec<Task>, in_sequence: bool) -> bool {
     if in_sequence {
         for task in dependencies {
@@ -1062,6 +1259,12 @@ async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindo
     join_all(started).await.into_iter().all(|code| code.ok().flatten() == Some(0))
 }
 
+/// `TaskSourceDTO.to`: the folder a provider's task names as its scope, else the first one.
+fn dto_folder<'a>(dto: &Value, folders: &'a [Option<PathBuf>]) -> Option<&'a Path> {
+    let scope = Some(&dto["source"]["scope"]).filter(|scope| scope.is_object()).map(|scope| PathBuf::from(crate::uri::json_fs_path(scope)));
+    folders.iter().find(|folder| scope.is_some() && **folder == scope).or(folders.first())?.as_deref()
+}
+
 /// `getTask`: a label (the configured name or `source: name`) or a task identifier.
 pub(super) fn find_task(tasks: &[Task], reference: &Value) -> Option<Task> {
     match reference {
@@ -1072,6 +1275,15 @@ pub(super) fn find_task(tasks: &[Task], reference: &Value) -> Option<Task> {
         }
         _ => None,
     }
+}
+
+/// `ITaskService.getTask(folder, identifier)`: the folder's task, else the user's, never another folder's. Without a
+/// folder, any task.
+pub(super) fn find_folder_task(tasks: &[Task], folder: Option<&Path>, reference: &Value) -> Option<Task> {
+    let Some(folder) = folder else { return find_task(tasks, reference) };
+    let (user, others): (Vec<Task>, Vec<Task>) = tasks.iter().cloned().partition(Task::is_user);
+    let own: Vec<Task> = others.into_iter().filter(|task| task.workspace_folder.as_deref() == Some(folder)).collect();
+    find_task(&own, reference).or_else(|| find_task(&user, reference))
 }
 
 /// `_getGroupedTasks`: configured tasks replace the provided tasks they configure; the rest stay.
@@ -1102,6 +1314,8 @@ fn shell_command_line(execution: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use gpui::Entity;
+
     use super::*;
 
     #[test]
@@ -1130,6 +1344,311 @@ mod tests {
         assert_eq!(tasks.take_terminal_to_reuse("b|0", PANEL_NEW, None), None);
         tasks.forget_terminal(2);
         assert_eq!(tasks.take_terminal_to_reuse("b|0", PANEL_SHARED, Some("build")), None);
+    }
+
+    /// A multi-root window whose folders b and c configure the same `cppbuild` task under labels of their own, c's the
+    /// default build task, beside a folder a that configures none, with one `cppbuild` provider.
+    fn two_folders_configure_one_task<'a>(name: &str, cx: &'a mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, PathBuf, &'a mut gpui::VisualTestContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("code-gpui-task-{name}-{}", std::process::id()));
+        let configuration = |label: &str, default: bool| json!({ "type": "cppbuild", "label": label, "command": "/usr/bin/g++", "args": ["-g", "a.cpp"], "group": { "kind": "build", "isDefault": default }, "problemMatcher": [] });
+        for (folder, tasks) in [("a", vec![]), ("b", vec![configuration("b: build", false)]), ("c", vec![configuration("c: build", true)])] {
+            std::fs::create_dir_all(dir.join(folder).join(".vscode")).unwrap();
+            std::fs::write(dir.join(folder).join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": tasks }).to_string()).unwrap();
+        }
+        let workspace_file = dir.join("test.code-workspace");
+        std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "a" }, { "path": "b" }, { "path": "c" }] }"#).unwrap();
+        let workspace = config::workspace::Workspace::open(workspace_file);
+        let (sender, host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace.clone()), crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace));
+        let contributes = json!({ "taskDefinitions": [{ "type": "cppbuild", "required": ["command"], "properties": { "command": { "type": "string" }, "args": { "type": "array" } } }] });
+        workbench.update(cx, |workbench, _| {
+            *workbench.settings.lock().unwrap() = settings;
+            workbench.tasks = TaskService::new(&[("ms-vscode.cpptools", &contributes)]);
+            workbench.tasks.providers.push((1, "cppbuild".into()));
+        });
+        (workbench, host, dir, cx)
+    }
+
+    /// The host's `cppbuild` task of `id`, in the folder `scope` when it names one.
+    fn cppbuild_task(id: &Value, scope: Option<&Path>, execution: Value) -> Value {
+        json!({ "_id": id, "name": "cpp: build", "definition": { "type": "cppbuild", "command": "/usr/bin/g++", "args": ["-g", "a.cpp"] }, "source": { "label": "C/C++", "extensionId": "ms-vscode.cpptools", "scope": scope.map(|path| json!({ "$mid": 1, "scheme": "file", "path": path })) }, "execution": execution, "problemMatchers": [] })
+    }
+
+    /// Answers the host's calls: `provided` to `$provideTasks`, and the task asked for, run by `execution`, to
+    /// `$resolveTask`, whose arguments it returns.
+    fn answer_tasks(host: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, provided: &[Value], execution: &Value, cx: &mut gpui::VisualTestContext) -> Vec<Vec<Value>> {
+        let mut asked = Vec::new();
+        for _ in 0..6 {
+            cx.run_until_parked();
+            for message in host.try_iter() {
+                let answer = match message.method {
+                    "$provideTasks" => json!({ "tasks": provided }),
+                    "$resolveTask" => {
+                        asked.push(message.args.clone());
+                        cppbuild_task(&message.args[1]["_id"], None, execution.clone())
+                    }
+                    _ => Value::Null,
+                };
+                if let Some(reply) = message.reply {
+                    let _ = reply.send(Ok(answer));
+                }
+            }
+        }
+        asked
+    }
+
+    /// terminalTaskSystem.ts calls aboutToStart before the first line. Debug must wait for Inactive even when
+    /// the preLaunchTask was already running and has printed nothing yet.
+    #[gpui::test]
+    fn debug_waits_for_a_silent_active_on_start_task(cx: &mut gpui::TestAppContext) {
+        use futures::FutureExt;
+
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("active-on-start", cx);
+        let execution = json!({ "customExecution": "customExecution" });
+        let mut watch = cppbuild_task(&json!("watch"), Some(&dir.join("a")), execution.clone());
+        watch["isBackground"] = json!(true);
+        watch["problemMatchers"] = json!([{
+            "owner": "watch", "pattern": { "regexp": r"^(.*):(\d+): (.*)$", "file": 1, "line": 2, "message": 3 },
+            "background": { "activeOnStart": true, "beginsPattern": "^busy$", "endsPattern": "^ready$" }
+        }]);
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task_command(json!("watch"), window, cx)));
+        answer_tasks(&host, std::slice::from_ref(&watch), &execution, cx);
+        let terminal = workbench.read_with(cx, |workbench, _| workbench.tasks.active[0].terminal);
+        let mut launch = workbench.update_in(cx, |_, window, cx| cx.spawn_in(window, async move |workbench, cx| {
+            super::super::debug_task_runner::run_task(&workbench, cx, None, &json!("watch"), None).await
+        }));
+        answer_tasks(&host, &[watch], &execution, cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+        assert!((&mut launch).now_or_never().is_none(), "a silent watcher is still busy past the task tracking timeout");
+        workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "ready\n", cx));
+        cx.run_until_parked();
+        assert!(matches!(launch.now_or_never(), Some(Ok(None))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// abstractTaskService.ts `_getCustomTaskPromises`: a tasks.json configuration of a contributed type that no
+    /// provided task matches goes to the type's provider (`$resolveTask`), whose answer is the task it configures.
+    /// The C/C++ extension provides `cppbuild` tasks for the active file only, so `cpp: build` was dropped (rscode#1280).
+    /// A provided task takes the configuration of its own folder only.
+    #[gpui::test]
+    fn a_configuration_no_provided_task_matches_is_resolved_by_its_provider(cx: &mut gpui::TestAppContext) {
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("resolve", cx);
+        let execution = json!({ "command": "/usr/bin/g++", "args": ["-g", "a.cpp"] });
+        for (provided, resolved) in [(None, 2), (Some(cppbuild_task(&json!("p"), Some(&dir.join("b")), execution.clone())), 1)] {
+            let fetched = workbench.update(cx, |workbench, cx| workbench.fetch_tasks(None, cx));
+            let asked = answer_tasks(&host, provided.as_slice(), &execution, cx);
+            let tasks = futures::executor::block_on(fetched).unwrap();
+            assert_eq!(asked.len(), resolved, "the provider is asked for the configurations without a provided task");
+            assert_eq!((asked[0][0].clone(), asked[0][1]["definition"]["type"].clone()), (json!(1), json!("cppbuild")));
+            assert!(asked.iter().any(|args| args[1]["source"]["scope"]["path"] == exthost::scan::file_uri(&dir.join("c"))["path"]));
+            assert_eq!(tasks.len(), 2, "each folder's configuration is a task");
+            for folder in ["b", "c"] {
+                let task = tasks.iter().find(|task| task.label == format!("{folder}: build")).expect("the resolved task is listed");
+                let execution = task.execution.as_ref().unwrap();
+                assert_eq!(execution["command"], "/usr/bin/g++");
+                assert!(!task.configures, "the configuration is merged into the resolved task");
+                assert_eq!(task.workspace_folder.as_deref(), Some(dir.join(folder).as_path()));
+                let cwd = workbench.read_with(cx, |workbench, _| workbench.task_launch_config(task, execution).0.cwd);
+                assert_eq!(cwd, dir.join(folder), "it runs in the folder that configures it");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `getMapKey` holds the folder: Run Build Task runs the default of its own folder, and the other folder's task of
+    /// the same definition runs beside it.
+    #[gpui::test]
+    fn one_task_of_two_folders_runs_in_each(cx: &mut gpui::TestAppContext) {
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("folders", cx);
+        let execution = json!({ "customExecution": "customExecution" });
+        let running = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| (task.label, task.workspace_folder.unwrap())).collect::<Vec<_>>());
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_group_command("build", window, cx)));
+        answer_tasks(&host, &[], &execution, cx);
+        assert_eq!(running(cx), [("c: build".to_owned(), dir.join("c"))]);
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task_command(json!("b: build"), window, cx)));
+        answer_tasks(&host, &[], &execution, cx);
+        assert_eq!(running(cx), [("c: build".to_owned(), dir.join("c")), ("b: build".to_owned(), dir.join("b"))]);
+        // debugTaskRunner.ts: a launch does not take another folder's idle run of the same id for its own.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.tasks.active.iter_mut().for_each(|active| active.busy = false);
+            let task = workbench.running_tasks().remove(0);
+            assert!(matches!(workbench.run_task_for_debug(task.clone(), window, cx), DebugTaskWait::Idle));
+            let other = Task { workspace_folder: Some(dir.join("a")), ..task };
+            assert!(matches!(workbench.run_task_for_debug(other, window, cx), DebugTaskWait::Exit(_)));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// mainThreadTask.ts `$executeTask` and `$terminateTask`: an extension's run is of the folder its handle names, and
+    /// its stop ends that run, not the other folder's of the same id, nor one the user starts meanwhile.
+    #[gpui::test]
+    fn an_extension_runs_and_stops_the_task_of_its_folder(cx: &mut gpui::TestAppContext) {
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("handles", cx);
+        let execution = json!({ "customExecution": "customExecution" });
+        let fetched = workbench.update(cx, |workbench, cx| workbench.fetch_tasks(None, cx));
+        answer_tasks(&host, &[], &execution, cx);
+        let tasks = futures::executor::block_on(fetched).unwrap();
+        assert_eq!(tasks[0].id, tasks[1].id, "the host knows both by one id");
+        let request = |method: &str, value: Value, cx: &mut gpui::VisualTestContext| {
+            let request = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: method.into(), args: vec![value] };
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(request, window, cx)));
+        };
+        let handle = |folder: &str| json!({ "id": tasks[0].id, "workspaceFolder": { "$mid": 1, "scheme": "file", "path": dir.join(folder) }, "type": "cppbuild" });
+        let running = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| task.label).collect::<Vec<_>>());
+
+        // A folder that is not open has no tasks, though another has one of the id.
+        let gone = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![handle("gone")] };
+        assert!(matches!(workbench.update_in(cx, |workbench, window, cx| workbench.handle_task_request(gone, window, cx)), Outcome::Ready(Err(_))));
+
+        // taskConfiguration.ts `fromConfiguration`: an `instanceLimit` of 0 is 1.
+        let mut none = tasks[0].clone();
+        none.run_options = json!({ "instanceLimit": 0 });
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task(none, window, cx)));
+        assert_eq!(running(cx), [tasks[0].label.as_str()]);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
+
+        for folder in ["b", "c"] {
+            request("$executeTask", handle(folder), cx);
+            answer_tasks(&host, &[], &execution, cx);
+        }
+        assert_eq!(running(cx), ["b: build", "c: build"]);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
+        assert_eq!(running(cx), ["b: build"], "the last run asked for ends");
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
+        assert!(running(cx).is_empty());
+
+        // Stopped while c is looked up; the user starts b before it is found.
+        request("$executeTask", handle("c"), cx);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        let b = tasks.iter().find(|task| task.label == "b: build").unwrap().clone();
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task(b, window, cx)));
+        assert_eq!(running(cx), ["b: build"]);
+        answer_tasks(&host, &[], &execution, cx);
+        assert_eq!(running(cx), ["b: build"], "c started and stopped");
+
+        // Stopped while c is looked up, and asked for again before it is found: only the second run goes on.
+        request("$executeTask", handle("c"), cx);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        let mut starts = 0;
+        for round in 0..6 {
+            // One answer behind, so its lookup ends second: the test scheduler ends equal ones in a random order.
+            if round == 1 {
+                request("$executeTask", handle("c"), cx);
+            }
+            cx.run_until_parked();
+            for message in host.try_iter() {
+                starts += usize::from(message.method == "$onDidStartTask");
+                let answer = match message.method {
+                    "$provideTasks" => json!({ "tasks": [] }),
+                    "$resolveTask" => cppbuild_task(&message.args[1]["_id"], None, execution.clone()),
+                    _ => Value::Null,
+                };
+                if let Some(reply) = message.reply {
+                    let _ = reply.send(Ok(answer));
+                }
+            }
+        }
+        assert_eq!((starts, running(cx)), (2, vec!["b: build".to_owned(), "c: build".into()]));
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
+        assert_eq!(running(cx), ["b: build"]);
+
+        // With two instances allowed, the user's own, started after the extension's, goes on.
+        let mut twice = tasks.iter().find(|task| task.label == "c: build").unwrap().clone();
+        twice.run_options = json!({ "instanceLimit": 2 });
+        let requested = workbench.update_in(cx, |workbench, window, cx| {
+            let requested = workbench.tasks.track_requested(&twice.id);
+            drop(workbench.run_requested_task(twice.clone(), Some(requested.clone()), window, cx));
+            drop(workbench.run_task(twice.clone(), window, cx));
+            requested
+        });
+        let terminals = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.tasks.active.iter().map(|active| active.terminal).collect::<Vec<_>>());
+        let before = terminals(cx);
+        assert_eq!((before.len(), requested.get().terminal), (3, Some(before[1])));
+        request("$terminateTask", json!(twice.id), cx);
+        cx.run_until_parked();
+        assert_eq!(terminals(cx), [before[0], before[2]], "the extension's instance ends");
+        workbench.update(cx, |workbench, _| workbench.tasks.untrack_requested(&twice.id, &requested));
+        assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.requested.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// abstractTaskService.ts `_trust`: in Restricted Mode no provider sees a tasks.json entry and no extension runs one
+    /// until the user trusts the workspace.
+    #[gpui::test]
+    fn an_extension_lists_and_runs_tasks_in_a_trusted_workspace_only(cx: &mut gpui::TestAppContext) {
+        use crate::workspace_trust::{Startup, WorkspaceTrust};
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("trust", cx);
+        let execution = json!({ "customExecution": "customExecution" });
+        let fetched = workbench.update(cx, |workbench, cx| workbench.fetch_tasks(None, cx));
+        answer_tasks(&host, &[], &execution, cx);
+        let id = futures::executor::block_on(fetched).unwrap()[0].id.clone();
+        workbench.update(cx, |workbench, _| {
+            let workspace = workbench.workspace().cloned();
+            let startup = Startup { enabled: true, workspace: workspace.as_ref(), empty_window_trusted: false, workspace_storage: &mut workbench.workspace_storage.lock().unwrap(), user_data: Path::new("") };
+            let trust = WorkspaceTrust::new(std::sync::Arc::new(std::sync::Mutex::new(storage::Storage::in_memory())), startup);
+            workbench.workspace_trust = trust;
+        });
+        let handle = json!({ "id": id, "workspaceFolder": { "$mid": 1, "scheme": "file", "path": dir.join("c") }, "type": "cppbuild" });
+        for (trusted, listed) in [(false, 0), (true, 2)] {
+            // A task of the extension's own, which the host sends whole.
+            let own = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![cppbuild_task(&json!("own"), None, execution.clone())] };
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(own, window, cx)));
+            let mut answers = Vec::new();
+            for (method, value) in [("$fetchTasks", Value::Null), ("$executeTask", handle.clone())] {
+                let request = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: method.into(), args: vec![value] };
+                let Outcome::Pending(answer) = workbench.update_in(cx, |workbench, window, cx| workbench.handle_task_request(request, window, cx)) else { panic!("{method} waits for the answer") };
+                answers.push(answer);
+            }
+            assert!(answer_tasks(&host, &[], &execution, cx).is_empty(), "no provider is asked before the user answers");
+            workbench.update(cx, |workbench, _| {
+                workbench.workspace_trust.set_workspace_trust(trusted, &mut workbench.workspace_storage.lock().unwrap(), false).unwrap();
+                for request in workbench.workspace_trust.requests.drain(..) {
+                    let _ = request.send(Ok(if trusted { json!(true) } else { Value::Null }));
+                }
+            });
+            assert_eq!(answer_tasks(&host, &[], &execution, cx).is_empty(), !trusted);
+            let mut answers = answers.into_iter().map(|answer| futures::executor::block_on(answer).unwrap());
+            assert_eq!(answers.next().unwrap().unwrap().as_array().unwrap().len(), listed);
+            assert_eq!(answers.next().unwrap().is_ok(), trusted);
+            let running = workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| task.label).collect::<Vec<_>>());
+            assert_eq!(running, if trusted { vec!["C/C++: cpp: build", "c: build"] } else { vec![] });
+            assert_eq!(workbench.read_with(cx, |workbench, _| workbench.tasks.requested.is_empty()), !trusted);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider that never answers `$resolveTask` leaves its configurations out after 5 s, not the whole list.
+    #[gpui::test]
+    fn a_provider_that_never_resolves_does_not_hold_the_task_list(cx: &mut gpui::TestAppContext) {
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("stalled", cx);
+        let mut fetched = workbench.update(cx, |workbench, cx| workbench.fetch_tasks(None, cx));
+        let provided = cppbuild_task(&json!("p"), Some(&dir.join("b")), json!({ "command": "/usr/bin/g++" }));
+        let mut unanswered = Vec::new();
+        for _ in 0..6 {
+            cx.run_until_parked();
+            for message in host.try_iter() {
+                match (message.method, message.reply) {
+                    ("$provideTasks", Some(reply)) => drop(reply.send(Ok(json!({ "tasks": [provided.clone()] })))),
+                    ("$resolveTask", reply) => unanswered.push(reply),
+                    (_, Some(reply)) => drop(reply.send(Ok(Value::Null))),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((unanswered.len(), fetched.try_recv().unwrap().is_none()), (1, true), "waiting for the provider");
+        cx.executor().advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        let tasks = fetched.try_recv().unwrap().expect("the list without the task");
+        assert_eq!(tasks.iter().map(|task| task.label.as_str()).collect::<Vec<_>>(), ["b: build"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -1241,6 +1760,136 @@ mod tests {
         assert_eq!(events(cx), ended);
     }
 
+    #[cfg(windows)]
+    #[gpui::test]
+    fn task_markers_send_file_uris_on_add_and_remove(cx: &mut gpui::TestAppContext) {
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("marker-uri", cx);
+        let resource = PathBuf::from(r"C:\src\a.cpp");
+        let set = MarkerChange::Set { owner: "cpp".into(), resource: resource.clone(), markers: vec![json!({ "message": "error" })] };
+        let remove = MarkerChange::Remove { owner: "cpp".into(), resources: vec![resource] };
+        workbench.update(cx, |workbench, cx| workbench.apply_marker_changes(vec![set, remove], cx));
+        let paths: Vec<_> = host.try_iter().filter(|m| m.method == "$acceptMarkersChange").map(|m| m.args[0][0][0]["path"].clone()).collect();
+        assert_eq!(paths, ["/C:/src/a.cpp"; 2]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// mainThreadTask.ts sends `starting?.id` with `$onDidStartTask` and no start id with a shell task's `$OnDidEndTask`.
+    /// extHostTask.ts tells them from a custom execution's by `undefined`: with `null` it drops the end, and the task
+    /// stays in `tasks.taskExecutions`.
+    #[gpui::test]
+    fn only_a_custom_execution_sends_a_start_id(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (sender, host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        workbench.update(cx, |workbench, _| workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]));
+        // The start ids of `$onWillStartTask`, `$onDidStartTask` and `$OnDidEndTask`.
+        let mut start_ids = |execution: Value| {
+            let dto = json!({ "_id": "gulp-build", "name": "build", "definition": { "type": "gulp", "task": "build" }, "source": { "label": "gulp" }, "execution": execution, "problemMatchers": [] });
+            let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![dto] };
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(request, window, cx)));
+            cx.run_until_parked();
+            let (mut reserved, mut started) = (None, None);
+            for message in host.try_iter() {
+                match message.method {
+                    "$onWillStartTask" => reserved = Some(message.args[1].clone()),
+                    "$onDidStartTask" => started = Some((message.args[1].as_u64().unwrap() as u32, message.args[3].clone())),
+                    _ => {}
+                }
+            }
+            let (terminal, started) = started.expect("the task started");
+            workbench.update_in(cx, |workbench, window, cx| workbench.task_process_exited(terminal, Some(0), window, cx));
+            let ended = host.try_iter().find(|message| message.method == "$OnDidEndTask").expect("the task ended").args[1].clone();
+            (reserved, started, ended)
+        };
+
+        let undefined = exthost::rpc::undefined();
+        assert_eq!(start_ids(json!({ "commandLine": "exit 0" })), (None, undefined.clone(), undefined), "a shell task");
+
+        let (reserved, started, ended) = start_ids(json!({ "customExecution": "customExecution" }));
+        let reserved = reserved.expect("a custom execution is reserved");
+        assert!(reserved.is_string());
+        assert_eq!((&started, &ended), (&reserved, &reserved), "a custom execution");
+    }
+
+    /// A workbench whose folder's tasks.json has `tasks`, with their ids.
+    fn workbench_with_tasks<'a>(cx: &'a mut gpui::TestAppContext, dir: &Path, tasks: Value) -> (Entity<Workbench>, std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, Vec<String>, &'a mut gpui::VisualTestContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(dir.join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": tasks }).to_string()).unwrap();
+        let workspace = config::workspace::Workspace { file: None, folders: vec![config::workspace::WorkspaceFolder::file(dir.to_path_buf(), "folder".into())], transient: false };
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+        let (sender, host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+        let ids = workbench.update(cx, |workbench, _| {
+            workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
+            workbench.configured_tasks().into_iter().map(|task| task.id).collect()
+        });
+        (workbench, host, ids, cx)
+    }
+
+    /// The ids of the tasks that end when the process of `terminal` exits with `code`.
+    fn ended_by_exit(workbench: &Entity<Workbench>, host: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, cx: &mut gpui::VisualTestContext, terminal: u32, code: i32) -> Vec<String> {
+        workbench.update_in(cx, |workbench, window, cx| workbench.task_process_exited(terminal, Some(code), window, cx));
+        cx.run_until_parked();
+        host.try_iter().filter(|message| message.method == "$OnDidEndTask").map(|message| message.args[0]["id"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// `$executeTask` of the task `id`, whose dependency exits with `code`: the ids of the tasks that end then.
+    fn ended_by_dependency(workbench: &Entity<Workbench>, host: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, cx: &mut gpui::VisualTestContext, id: &str, code: i32) -> Vec<String> {
+        let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![json!({ "id": id, "workspaceFolder": {} })] };
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(request, window, cx)));
+        let mut terminal = None;
+        for _ in 0..4 {
+            cx.run_until_parked();
+            // `_activateTaskProviders` waits for the host's answers.
+            for message in host.try_iter() {
+                if message.method == "$onDidStartTask" {
+                    terminal = message.args[1].as_u64();
+                } else if let Some(reply) = message.reply {
+                    let _ = reply.send(Ok(Value::Null));
+                }
+            }
+        }
+        ended_by_exit(workbench, host, cx, terminal.expect("the dependency started") as u32, code)
+    }
+
+    /// mainThreadTask.ts `$executeTask` ends a task that never started because a dependency failed: the host has had
+    /// its execution since `$getTaskExecution`. After a dependency that succeeds it sends nothing more, as upstream.
+    #[gpui::test]
+    fn a_task_whose_dependency_failed_ends_in_the_host(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rscode-failed-dependency-{}", std::process::id()));
+        let (workbench, host, ids, cx) = workbench_with_tasks(cx, &dir, json!([{ "label": "step", "type": "shell", "command": "exit 0" }, { "label": "all", "dependsOn": ["step"] }]));
+        let [step, all] = &ids[..] else { panic!("two tasks: {ids:?}") };
+
+        let failed = ended_by_dependency(&workbench, &host, cx, all, 1);
+        let succeeded = ended_by_dependency(&workbench, &host, cx, all, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(failed, [step.clone(), all.clone()], "the dependency failed");
+        assert_eq!(succeeded, [step.clone()], "the dependency succeeded");
+    }
+
+    /// The end of a run whose dependency failed names the task alone, so the host would end the instance that still
+    /// runs. terminalTaskSystem.ts `run` never gets there: it checks `instanceLimit` before the dependencies.
+    #[gpui::test]
+    fn a_failed_dependency_does_not_end_the_running_instance_in_the_host(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rscode-failed-dependency-running-{}", std::process::id()));
+        let (workbench, host, ids, cx) = workbench_with_tasks(cx, &dir, json!([{ "label": "step", "type": "shell", "command": "exit 0" }, { "label": "build", "type": "shell", "command": "exit 0", "dependsOn": ["step"] }]));
+        let [step, build] = &ids[..] else { panic!("two tasks: {ids:?}") };
+
+        let first = ended_by_dependency(&workbench, &host, cx, build, 0);
+        let running: Vec<(String, u32)> = workbench.update(cx, |workbench, _| workbench.tasks.active.iter().map(|active| (active.task.id.clone(), active.terminal)).collect());
+        let second = ended_by_dependency(&workbench, &host, cx, build, 1);
+        let last = ended_by_exit(&workbench, &host, cx, running[0].1, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first, [step.clone()]);
+        assert_eq!(running.iter().map(|(id, _)| id).collect::<Vec<_>>(), [build], "the first run started");
+        assert_eq!(second, [step.clone()], "the first run goes on");
+        assert_eq!(last, [build.clone()], "the first run ended");
+    }
+
     /// terminalTaskSystem.ts `_executeCommand` resolves the matchers' `${workspaceFolder}` (`_collectMatcherVariables`)
     /// of a task without a folder against `folders[0]`, as its command.
     #[gpui::test]
@@ -1300,8 +1949,14 @@ mod tests {
         workbench.update(cx, |workbench, _| {
             workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.active.extend([running("build", "a"), running("watch", "b")]);
-            let folder_uri = exthost::scan::file_uri(&dir.join("a"));
-            workbench.debug.sessions.push(crate::debug::session::Session::new("s".into(), 1, json!({ "name": "Launch", "type": "node", "request": "attach" }), json!({}), Some(folder_uri), json!({})));
+            let root = crate::debug::session::CompoundRoot::default();
+            for (id, handle, folder) in [("s", 1, "a"), ("peer", 2, "b"), ("child", 3, "a")] {
+                let folder_uri = exthost::scan::file_uri(&dir.join(folder));
+                let options = if id == "child" { json!({ "parentSessionID": "peer", "lifecycleManagedByParent": true }) } else { json!({}) };
+                let mut session = crate::debug::session::Session::new(id.into(), handle, json!({ "name": "Launch", "type": "node", "request": "attach" }), json!({}), Some(folder_uri), options);
+                session.compound_root = Some(root.clone());
+                workbench.debug.sessions.push(session);
+            }
         });
         let folders = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.workspace().unwrap().folders.iter().map(|folder| folder.name.clone()).collect::<Vec<_>>());
         let remove_first = |force: bool, cx: &mut gpui::VisualTestContext| {
@@ -1324,6 +1979,10 @@ mod tests {
         remove_first(false, cx);
         answer(0, cx);
         assert_eq!(folders(cx), ["a", "b"], "the folder stays until the debug session ended");
+        assert!(workbench.read_with(cx, |workbench, _| !workbench.debug.session("peer").unwrap().terminated), "the other folder keeps its session");
+        // Let the peer exit before changing the first folder triggers a separate extension host restart prompt.
+        workbench.update_in(cx, |workbench, window, cx| workbench.session_ended("child", window, cx));
+        workbench.update_in(cx, |workbench, window, cx| workbench.session_ended("peer", window, cx));
         workbench.update_in(cx, |workbench, window, cx| workbench.session_ended("s", window, cx));
         cx.run_until_parked();
         assert_eq!(folders(cx), ["b"]);
@@ -1479,5 +2138,18 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(labels, vec!["folder-a-task", "workspace-task"]);
+    }
+
+    #[test]
+    fn a_folder_s_task_is_its_own_or_the_user_s() {
+        let task = |folder: &str, label: &str, source: &str| Task { label: label.into(), source: json!({ "label": source }), workspace_folder: Some(folder.into()), ..Task::default() };
+        // The user's tasks are in the first folder.
+        let tasks = [task("/a", "build", "User"), task("/a", "lint", "User"), task("/a", "build", "Workspace"), task("/b", "build", "Workspace"), task("/a", "gulp: test", "gulp")];
+        let find = |folder: Option<&str>, label: &str| find_folder_task(&tasks, folder.map(Path::new), &json!(label)).map(|task| (task.workspace_folder.unwrap(), task.source["label"].clone()));
+        assert_eq!(find(Some("/a"), "build"), Some(("/a".into(), json!("Workspace"))));
+        assert_eq!(find(Some("/b"), "build"), Some(("/b".into(), json!("Workspace"))));
+        assert_eq!(find(Some("/b"), "lint"), Some(("/a".into(), json!("User"))));
+        assert_eq!(find(Some("/b"), "gulp: test"), None, "another folder's task");
+        assert!(find(None, "gulp: test").is_some());
     }
 }

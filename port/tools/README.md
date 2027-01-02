@@ -6,7 +6,7 @@ Run commands from the checkout root. Open a script for its arguments and environ
 
 | Task | Tools |
 | --- | --- |
-| Prepare the build | [Extension host](build/build-exthost), [built-in extensions](build/fetch-builtin-extensions), [Ghostty Zig packages](build/fetch-ghostty-zig-packages) |
+| Prepare the build | [Everything a fresh checkout needs](setup), or one step of it: [extension host](build/build-exthost), [built-in extensions](build/fetch-builtin-extensions), [Ghostty Zig packages](build/fetch-ghostty-zig-packages) |
 | Build for another OS | [Linux container](build/linux-build), [run directly on the Studio](linux/run), [Windows cross-build](build/windows-build) |
 | Manage the Studio | [Run a command](infra/studio), [clean mirrors](infra/studio-clean), [create a VM](infra/gui-vm), [allocate a desktop](infra/gui-lane), [limit concurrent builds](infra/build-slot) |
 | Test the app | [Rust tests](checks/cargo-test), [window startup](checks/run-app-check), [packaged app](checks/app-smoke), [Linux and Windows smoke test](linux/smoke) |
@@ -28,8 +28,8 @@ Run commands from the checkout root. Open a script for its arguments and environ
 
 | Task | Tools |
 | --- | --- |
-| Track the port | [Check the ledger](ledger/ledger-check.ts), [compare GitHub issues](ledger/ledger-issues.ts), [generate units](ledger/gen-ledger.ts), [update coverage](ledger/readme-coverage.ts), [compare upstream tags](ledger/uplift-diff.ts) |
-| Check a change | [Documentation links and symbols](ci/docs-check.ts), [licenses](ci/check-licenses), [CI job selection](ci/ci-changes) |
+| Track the port | [Check the ledger](ledger/ledger-check.ts), [compare GitHub issues](ledger/ledger-issues.ts), [generate units](ledger/gen-ledger.ts), [update coverage](ledger/readme-coverage.ts), [add AI usage to the cost chart](ledger/ai-usage.ts), [compare upstream tags](ledger/uplift-diff.ts) |
+| Check a change | [Documentation links and symbols](ci/docs-check.ts), [licenses](ci/check-licenses), [CI job selection](ci/ci-changes), [CI test shards](ci/test-shard) |
 | Reuse shared code | [Upstream paths and charts](lib/), [package contents](package/app-files.ts), [shipped dependencies](package/shipped-files.ts), [TypeScript server](tsrs/) |
 
 ## Package and release
@@ -43,4 +43,4 @@ Run commands from the checkout root. Open a script for its arguments and environ
 
 Keep tests and private helpers beside the tool they serve. Put shared workspaces and input steps in [fixtures](../fixtures/) and check reports in [results](../results/). Add new commands to the relevant task above.
 
-Run `bun test port/tools port/extensions` for the Bun suite. Run `python3 port/tools/package/test_install.py` and `python3 port/tools/windows/store_test.py` for the installer and Store tests.
+Run `bun test port/tools extensions/builtin` for the Bun suite. Run `python3 port/tools/package/test_install.py` and `python3 port/tools/windows/store_test.py` for the installer and Store tests.

@@ -66,7 +66,7 @@ fn guess(bytes: &[u8], candidates: Option<Value>) -> Option<String> {
 fn start_worker(app_root: &Path) -> std::io::Result<Worker> {
     let mut command = Command::new(exthost::Runtime::Bun.executable());
     command
-        .args(["--eval", include_str!("encoding_guess/worker.mjs")])
+        .args(["--no-env-file", "--eval", include_str!("encoding_guess/worker.mjs")])
         .env("VSCODE_NODE_MODULES", app_root.join("node_modules"))
         .env("DO_NOT_TRACK", "1")
         .stdin(Stdio::piped())

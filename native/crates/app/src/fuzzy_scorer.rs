@@ -466,38 +466,20 @@ fn compare_by_match_length(matches_a: Option<&[std::ops::Range<usize>]>, matches
     }
 }
 
+/// `fallbackCompare`, but texts that differ only in case, which `compare_anything` finds equal, go on to the next
+/// comparison, and a missing text counts as an empty one. Upstream's is no total order, and Rust's sorts may panic on one.
 fn fallback_compare(item_a: &ScorerItem, item_b: &ScorerItem, query: &PreparedQuery) -> Ordering {
-    let description_length = |item: &ScorerItem| item.description.map_or(0, |description| description.chars().count());
-    let length_a = item_a.label.chars().count() + description_length(item_a);
-    let length_b = item_b.label.chars().count() + description_length(item_b);
-    if length_a != length_b {
-        return length_a.cmp(&length_b);
-    }
-
-    let path_a = item_a.path.filter(|path| !path.is_empty());
-    let path_b = item_b.path.filter(|path| !path.is_empty());
-    if let (Some(path_a), Some(path_b)) = (path_a, path_b) {
-        let (length_a, length_b) = (path_a.chars().count(), path_b.chars().count());
-        if length_a != length_b {
-            return length_a.cmp(&length_b);
-        }
-    }
-
-    let look_for = &query.piece.normalized;
-    if item_a.label != item_b.label {
-        return filters::compare_anything(item_a.label, item_b.label, look_for);
-    }
-    if let (Some(description_a), Some(description_b)) = (item_a.description.filter(|d| !d.is_empty()), item_b.description.filter(|d| !d.is_empty())) {
-        if description_a != description_b {
-            return filters::compare_anything(description_a, description_b, look_for);
-        }
-    }
-    if let (Some(path_a), Some(path_b)) = (path_a, path_b) {
-        if path_a != path_b {
-            return filters::compare_anything(path_a, path_b, look_for);
-        }
-    }
-    Ordering::Equal
+    let (description_a, description_b) = (item_a.description.unwrap_or_default(), item_b.description.unwrap_or_default());
+    let (path_a, path_b) = (item_a.path.unwrap_or_default(), item_b.path.unwrap_or_default());
+    let length = |text: &str| text.chars().count();
+    // Equal for `compare_anything`, found without its lowercase copies.
+    let compare = |a: &str, b: &str| if a.eq_ignore_ascii_case(b) { Ordering::Equal } else { filters::compare_anything(a, b, &query.piece.normalized) };
+    (length(item_a.label) + length(description_a))
+        .cmp(&(length(item_b.label) + length(description_b)))
+        .then_with(|| length(path_a).cmp(&length(path_b)))
+        .then_with(|| compare(item_a.label, item_b.label))
+        .then_with(|| compare(description_a, description_b))
+        .then_with(|| compare(path_a, path_b))
 }
 
 /// `IPreparedQueryPiece`.

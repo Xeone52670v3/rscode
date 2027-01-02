@@ -30,21 +30,21 @@ impl TerminalInstance {
         }
         let base_y = self.term.history_size() as i64;
         let viewport_y = base_y - self.term.display_offset() as i64;
-        let partial = self.current.prompt_line.is_some_and(|line| viewport_y >= line);
+        let partial = self.command_row(self.current.prompt_line).is_some_and(|line| viewport_y >= line);
         let command = if partial { &self.current } else { self.command_for_line(viewport_y)? };
         let trimmed = command.command.trim().to_lowercase();
         if !trimmed.is_empty() && ignored_commands.iter().any(|ignored| ignored.to_lowercase() == trimmed) {
             return None;
         }
-        let start_line = command.command_line?;
-        if partial && command.executed_line.is_none() {
+        let start_line = self.command_row(command.command_line)?;
+        if partial && self.command_row(command.executed_line).is_none() {
             return None;
         }
 
         let prompt_rows = self.prompt_row_count(command, start_line);
-        let command_rows = command_row_count(command, start_line);
+        let command_rows = self.command_row_count(command, start_line);
         let sticky_start = start_line - (prompt_rows - 1);
-        let row_offset = match command.end_line {
+        let row_offset = match self.command_row(command.end_line) {
             Some(end) if !partial => (viewport_y - end + 1).max(0),
             _ => 0,
         };
@@ -69,7 +69,7 @@ impl TerminalInstance {
         }
 
         let mut shift = 0;
-        if !partial && let Some(end) = command.end_line {
+        if !partial && let Some(end) = self.command_row(command.end_line) {
             let last_line = end.min(base_y + cursor.line.0 as i64);
             shift = (viewport_y + count - last_line).max(0) as usize;
         }
@@ -78,16 +78,23 @@ impl TerminalInstance {
 
     /// `getCommandForLine` for the finished commands: the last one whose prompt (or command start) is at or above it.
     fn command_for_line(&self, line: i64) -> Option<&FinishedCommand> {
-        self.commands.iter().rev().find(|command| command.prompt_line.or(command.command_line).is_some_and(|start| start <= line))
+        self.commands.iter().rev().find(|command| self.command_start_row(command).is_some_and(|start| start <= line))
     }
 
     /// `getPromptRowCount`: the prompt's rows up to the command start, leading blank lines left out.
     pub(super) fn prompt_row_count(&self, command: &FinishedCommand, start_line: i64) -> i64 {
-        let Some(mut prompt_line) = command.prompt_line else { return 1 };
+        let Some(mut prompt_line) = self.command_row(command.prompt_line) else { return 1 };
         while prompt_line < start_line && self.row_text(prompt_line).is_empty() {
             prompt_line += 1;
         }
         start_line - prompt_line + 1
+    }
+
+    /// `getCommandRowCount`: the rows from the command start to C, less the last when C is at its first column.
+    pub(super) fn command_row_count(&self, command: &FinishedCommand, start_line: i64) -> i64 {
+        let Some(executed_line) = self.command_row(command.executed_line) else { return 1 };
+        let rows = executed_line.max(start_line) - start_line + 1;
+        if command.executed_column == Some(0) { rows - 1 } else { rows }
     }
 
     /// A buffer line's text, trailing blanks dropped (`translateToString(true)`).
@@ -101,13 +108,6 @@ impl TerminalInstance {
         let text: String = (0..self.term.columns()).map(|column| row[Column(column)].c).collect();
         text.trim_end_matches([' ', '\0']).to_owned()
     }
-}
-
-/// `getCommandRowCount`: the rows from the command start to C, less the last when C is at its first column.
-pub(super) fn command_row_count(command: &FinishedCommand, start_line: i64) -> i64 {
-    let Some(executed_line) = command.executed_line else { return 1 };
-    let rows = executed_line.max(start_line) - start_line + 1;
-    if command.executed_column == Some(0) { rows - 1 } else { rows }
 }
 
 #[cfg(test)]

@@ -59,9 +59,11 @@ The budget: one echoed key and the draw, over a full scrollback, under 16 ms at 
 
 ## Shell integration
 
-`app/src/workbench/terminal_host.rs::prepare_terminal_launch` gives each launch a nonce and changes its arguments and environment so that bash, zsh, fish or pwsh loads upstream's own scripts from `src/vs/workbench/contrib/terminal/common/scripts` under the workbench's `app_root` (`app/src/terminal/injection.rs::injection`, upstream's `terminalEnvironment.ts`). For zsh the four zsh scripts are copied as dotfiles into a `ZDOTDIR` under the temp folder. A task terminal (`is_feature_terminal`) and a disabled `terminal.integrated.shellIntegration.enabled` get no injection.
+`app/src/workbench/terminal_host.rs::prepare_terminal_launch` gives each launch a nonce and changes its arguments and environment so that bash, zsh, fish or pwsh loads upstream's own scripts from `src/vs/workbench/contrib/terminal/common/scripts` under the workbench's `app_root` (`app/src/terminal/injection.rs::injection`, upstream's `terminalEnvironment.ts`). For zsh the four zsh scripts are copied as dotfiles into a `ZDOTDIR` in the user data, not in the temp folder as upstream does; zsh starts without the injection when a copy fails. A task terminal (`is_feature_terminal`) and a disabled `terminal.integrated.shellIntegration.enabled` get no injection.
 
 The sequences are read before the parser, not by it. `app/src/terminal/shell_integration.rs::scan` finds every OSC sequence in a chunk, and `process` feeds the screen up to the end of each one before it handles it. So the cursor is where the shell printed the mark, and the text between C and D is the command's output.
+
+`app/src/terminal.rs::FinishedCommand` keeps that text as the process wrote it, escape sequences included, for Copy Output, View Command Output and `onDidExecuteTerminalCommand`. `app/src/terminal.rs::trim_output` drops the oldest text once the commands of a terminal together pass 8 bytes for each cell of the scrollback and the screen, and what a program draws on the alternate screen is not kept. Quick fixes read the buffer instead.
 
 - The whole chunk still goes to the screen, sequences included. OSC 633, 133, 1337, 7, 99 and 52 are acted on from the scanner's result, never from a libghostty-vt callback.
 - A sequence can be cut by the end of a chunk. The scanner keeps its state between chunks, so one `ShellIntegration` belongs to one instance for its whole life.

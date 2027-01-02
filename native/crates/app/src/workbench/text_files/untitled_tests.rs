@@ -179,6 +179,51 @@ fn close_save_as(s: &mut Untitled<'_>, destination: Option<PathBuf>) {
     s.cx.run_until_parked();
 }
 
+/// An extension may save a draft twice; the name is free after the first save, and a new draft takes it.
+#[gpui::test]
+fn a_second_save_dialog_of_a_saved_draft_leaves_the_new_draft_alone(cx: &mut TestAppContext) {
+    let mut s = untitled("second-save-dialog", "{}", cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "first");
+    let uri = json!({ "scheme": "untitled", "path": "Untitled-1" });
+    let [mut first, mut second] = [(); 2].map(|()| s.workbench.update(s.cx, |w, cx| w.try_save_document(&uri, cx)).unwrap());
+    s.cx.run_until_parked();
+    let (saved, other) = (s.dir.join("first.txt"), s.dir.join("second.txt"));
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(first.try_recv().unwrap(), Some(true));
+    assert_eq!(std::fs::read(&saved).unwrap(), b"first");
+
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "new draft");
+    s.cx.simulate_new_path_selection(|_| Some(other.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(second.try_recv().unwrap(), Some(false));
+    assert!(!other.exists());
+    assert!(s.is_dirty("Untitled-1"));
+}
+
+/// The same with the draft in two groups: the group that still shows it has no text to write over the saved file.
+#[gpui::test]
+fn a_second_save_dialog_of_a_split_draft_keeps_the_saved_file(cx: &mut TestAppContext) {
+    let mut s = untitled("second-save-split", "{}", cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "first");
+    s.run("workbench.action.splitEditor", vec![]);
+    let uri = json!({ "scheme": "untitled", "path": "Untitled-1" });
+    let [mut first, mut second] = [(); 2].map(|()| s.workbench.update(s.cx, |w, cx| w.try_save_document(&uri, cx)).unwrap());
+    s.cx.run_until_parked();
+    let saved = s.dir.join("first.txt");
+    for _ in 0..2 {
+        s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+        s.cx.run_until_parked();
+    }
+    assert_eq!((first.try_recv().unwrap(), second.try_recv().unwrap()), (Some(true), Some(false)));
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "first");
+}
+
 #[gpui::test]
 fn close_save_as_preserves_a_dirty_hard_link_destination(cx: &mut TestAppContext) {
     let mut s = untitled("close-save-hard-link", r#"{ "window.dialogStyle": "custom" }"#, cx);
@@ -196,6 +241,130 @@ fn close_save_as_preserves_a_dirty_hard_link_destination(cx: &mut TestAppContext
     close_save_as(&mut s, Some(alias));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
     assert!(s.is_dirty("Untitled-1"));
+}
+
+/// The provider has not replied when the user explicitly saves the destination.
+/// The worker must discard its temporary file even when the save used another name or another window.
+#[gpui::test]
+fn a_delayed_media_copy_cannot_replace_a_later_text_save(cx: &mut TestAppContext) {
+    for case in ["target", "window", "hard-link", "different", #[cfg(unix)] "dangling"] {
+        let s = untitled(&format!("save-media-race-{case}"), "{}", cx);
+        let image = s.dir.join("a.png");
+        let target = s.dir.join("target.txt");
+        std::fs::write(&image, "image").unwrap();
+        std::fs::write(&target, "before").unwrap();
+        let other = s.dir.join("other.txt");
+        let path = match case {
+            "hard-link" => {
+                std::fs::hard_link(&target, &other).unwrap();
+                other
+            }
+            #[cfg(unix)]
+            "dangling" => {
+                std::os::unix::fs::symlink("target.txt", &other).unwrap();
+                other
+            }
+            "different" => {
+                std::fs::write(&other, "before").unwrap();
+                other
+            }
+            _ => target.clone(),
+        };
+        s.workbench.update_in(s.cx, |w, window, cx| {
+            w.open_file(path.clone(), true, window, cx);
+            w.open_file(image.clone(), true, window, cx);
+        });
+        let saver = if case == "window" {
+            let other = s.cx.add_window(|_, cx| crate::workbench::media_preview::tests::save_as_workbench(cx));
+            other.update(s.cx, |w, window, cx| w.open_file(path.clone(), true, window, cx)).unwrap();
+            other.root(s.cx).unwrap()
+        } else {
+            s.workbench.clone()
+        };
+        s.cx.run_until_parked();
+        // Complete the preview's initial file stat, leaving only the Git read below pending.
+        s.host.try_iter().filter_map(|message| message.files).for_each(|job| job.run(&mut files::disk::Disk));
+        s.cx.run_until_parked();
+        if case == "dangling" {
+            std::fs::remove_file(&target).unwrap();
+        }
+        let mut copied = s.workbench.update(s.cx, |w, cx| {
+            let preview = &mut w.webview_panels.panels[0];
+            preview.media.as_mut().unwrap().resource.scheme = "git".into();
+            let id = preview.path.clone();
+            w.save_media_preview_as(&id, cx)
+        });
+        s.cx.simulate_new_path_selection(|_| Some(target.clone()));
+        s.cx.run_until_parked();
+        let read = s.host.try_iter().find_map(|message| message.files).expect("pending git read");
+        for text in ["saved!", "latest"] {
+            let save = saver.update(s.cx, |w, cx| {
+                w.update_model("file", &path, text, false, cx);
+                w.save_model_with("file".into(), path.clone(), crate::workbench::auto_save::SaveReason::Explicit, super::SaveOptions::default(), cx)
+            });
+            assert_eq!(super::saved_now(save), Some(true), "{case}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        read.run(&mut crate::workbench::media_preview::tests::GitFiles);
+        s.cx.run_until_parked();
+        assert_eq!(copied.try_recv().unwrap(), Some(case == "different"), "{case}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"latest");
+        if case == "different" {
+            assert_eq!(std::fs::read(&target).unwrap(), vec![0x89; 2048]);
+        } else {
+            assert_eq!(std::fs::read(&target).unwrap(), b"latest");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_text_save_cannot_report_success_during_the_media_rename(cx: &mut TestAppContext) {
+    let s = untitled("save-media-rename", "{}", cx);
+    let path = s.dir.join("target.txt");
+    std::fs::write(&path, "before").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(path.clone(), true, window, cx);
+        w.update_model("file", &path, "edit", false, cx);
+        let (saving, claim) = w.track_media_copy(&path).unwrap();
+        assert!(!claim.swap(true, std::sync::atomic::Ordering::Relaxed));
+        let save = w.save_model_with("file".into(), path.clone(), crate::workbench::auto_save::SaveReason::Explicit, super::SaveOptions::default(), cx);
+        assert_eq!(super::saved_now(save), Some(false));
+        assert!(w.editors.model("file", &path).unwrap().is_dirty());
+        drop(saving);
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"before");
+}
+
+/// The Save As of a media preview writes its target once the file is read, so a draft that closes meanwhile is not saved
+/// there: the copy would replace it. After the copy it is.
+#[gpui::test]
+fn close_save_as_preserves_the_target_of_a_media_copy(cx: &mut TestAppContext) {
+    let mut s = untitled("close-save-media-copy", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    let (image, target) = (s.dir.join("a.png"), s.dir.join("copy.png"));
+    std::fs::write(&image, "image").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.skip_dialogs = false;
+        w.open_file(image.clone(), true, window, cx);
+    });
+    s.cx.run_until_parked();
+    // Another provider's file is read by the host, which waits for the test.
+    s.workbench.update(s.cx, |w, _| w.webview_panels.panels[0].media.as_mut().unwrap().resource.scheme = "git".into());
+    s.run("workbench.action.files.saveAs", vec![]);
+    s.cx.simulate_new_path_selection(|_| Some(target.clone()));
+    s.cx.run_until_parked();
+
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "draft");
+    close_save_as(&mut s, Some(target.clone()));
+    assert!(s.is_dirty("Untitled-1"), "a pending copy must not consume the draft");
+    assert!(!target.exists());
+
+    // The disk has no provider for the scheme, so the copy fails and the target is free again.
+    s.host.try_iter().filter_map(|message| message.files).for_each(|work| work.run(&mut files::disk::Disk));
+    s.cx.run_until_parked();
+    assert!(!target.exists());
+    close_save_as(&mut s, Some(target.clone()));
+    assert_eq!(std::fs::read(&target).unwrap(), b"draft");
 }
 
 #[gpui::test]
@@ -257,6 +426,7 @@ fn close_save_as_checks_target_and_waits_for_the_standard_participants(cx: &mut 
     ] }))).unwrap();
     s.cx.run_until_parked();
     let resolve = s.host.try_iter().find(|m| m.method == "$resolveCodeAction").expect("resolve second action");
+    assert!(resolve.cancellable, "resolveCodeAction providers receive a cancellation token");
     resolve.reply.unwrap().send(Ok(json!({ "command": { "id": "test.unrelatedCommand" } }))).unwrap();
     s.cx.run_until_parked();
     assert!(!s.host.try_iter().any(|m| m.method == "$executeContributedCommand"));

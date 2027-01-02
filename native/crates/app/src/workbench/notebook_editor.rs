@@ -127,14 +127,6 @@ impl NotebookViews {
         self.views.values_mut().filter_map(|view| view.webview.as_mut()).map(|back_layer| &mut back_layer.webview)
     }
 
-    pub(super) fn webview_keyboard_state(&self, tab: u32) -> Option<(u64, bool)> {
-        self.views.get(&tab)?.webview.as_ref().map(|back_layer| (back_layer.webview.instance_id(), back_layer.webview.has_keyboard()))
-    }
-
-    pub(super) fn any_webview_has_keyboard(&self) -> bool {
-        self.views.values().any(|view| view.webview.as_ref().is_some_and(|back_layer| back_layer.webview.has_keyboard()))
-    }
-
     pub(super) fn new(cx: &mut Context<Workbench>) -> Self {
         NotebookViews {
             views: HashMap::new(),
@@ -246,6 +238,8 @@ fn cell_path_into(uri: &Value, buffer: &mut String) -> bool {
 struct NotebookView {
     scroll_top: f32,
     webview: Option<BackLayer>,
+    #[cfg(test)]
+    recorded: Option<Rc<crate::webview::Placement>>,
     /// The list's bounds as last laid out, in window coordinates.
     bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Markup cells in edit mode, by handle.
@@ -286,8 +280,8 @@ struct BackLayer {
     last_scroll: Value,
     /// `_getResourceRootsCache`, to which the bound kernel's extension folder is added.
     resource_roots: Vec<std::path::PathBuf>,
-    /// backLayerWebView.ts `_currentKernel` (its id) and `_preloadsCache` (webview URIs).
-    kernel: Option<String>,
+    /// backLayerWebView.ts `_currentKernel` (its host's start and its id) and `_preloadsCache` (webview URIs).
+    kernel: Option<(u32, String)>,
     preloaded: HashSet<String>,
 }
 
@@ -343,6 +337,10 @@ impl Workbench {
             self.notebook_views.views.entry(*tab).or_default();
         }
         for (tab, view) in &mut self.notebook_views.views {
+            #[cfg(windows)]
+            if view.webview.as_ref().is_some_and(|layer| layer.webview.view().is_closed()) {
+                view.webview = None;
+            }
             if active.as_ref().is_none_or(|(active, _)| active != tab) {
                 view.webview = None;
             } else if let Some(back_layer) = &view.webview
@@ -404,17 +402,19 @@ impl Workbench {
     fn load_kernel_preloads(&mut self, tab: u32, notebook: &str) -> bool {
         let Some(model) = self.host.notebooks.model(notebook) else { return true };
         let kernel = self.host.notebooks.kernels.matching(&model.view_type, notebook).1.cloned();
-        let had_preloads = |id: &str| self.host.notebooks.kernels.kernels.iter().any(|kernel| kernel.id == id && !kernel.preloads.is_empty());
         let Some(view) = self.notebook_views.views.get_mut(&tab) else { return false };
         let Some(back_layer) = view.webview.as_mut() else { return false };
-        if back_layer.kernel == kernel.as_ref().map(|kernel| kernel.id.clone()) {
+        // backLayerWebView.ts compares kernel objects: one of a new host is another kernel, whatever its id.
+        let bound = kernel.as_ref().map(|kernel| (self.extension_host_starts, kernel.id.clone()));
+        if back_layer.kernel == bound {
             return true;
         }
-        if back_layer.kernel.as_deref().is_some_and(had_preloads) {
+        // A host restart clears the kernels first, so the old kernel's own list cannot tell.
+        if !back_layer.preloaded.is_empty() {
             view.webview = None;
             return false;
         }
-        back_layer.kernel = kernel.as_ref().map(|kernel| kernel.id.clone());
+        back_layer.kernel = bound;
         let Some(kernel) = kernel else { return true };
         let mut roots = back_layer.resource_roots.clone();
         roots.extend(uri_parts(&kernel.extension_location).ok().and_then(|(scheme, path)| (scheme == "file" && path.is_absolute()).then_some(path)));
@@ -551,6 +551,16 @@ impl Workbench {
         }
     }
 
+    /// The root runs sync_back_layer. Only the editor that still shows this tab places the clip.
+    fn redraw_initialized_back_layer(&self, tab: u32, cx: &mut Context<Self>) {
+        if self.editors.active_tab().is_some_and(|active| active.model_id == tab) {
+            self.redraw_root(cx);
+            if let Some(view) = self.editor_view_for_group(self.editors.id) {
+                gpui::App::notify(cx, view);
+            }
+        }
+    }
+
     fn handle_notebook_message(&mut self, tab: u32, message: &Value, window: &mut Window, cx: &mut Context<Self>) {
         let options = self.notebook_webview_options();
         let view = self.notebook_views.views.get_mut(&tab).expect("an event of a live webview");
@@ -560,6 +570,7 @@ impl Workbench {
                 back_layer.initialized = true;
                 back_layer.post(json!({ "type": "notebookStyles", "styles": options["styles"] }));
                 back_layer.post(json!({ "type": "notebookOptions", "options": { "dragAndDropEnabled": false }, "renderOptions": options["renderOptions"] }));
+                self.redraw_initialized_back_layer(tab, cx);
             }
             "dimension" => {
                 let mut acks = Vec::new();
@@ -669,9 +680,13 @@ impl Workbench {
             return;
         }
         self.host.notebooks.renderer_messages.insert(renderer_id.clone(), vec![(editor_id, message)]);
+        let start = self.extension_host_starts;
         cx.spawn(async move |workbench, cx| {
             let _ = activation.await;
             workbench.update(cx, |workbench, _| {
+                if !workbench.is_current_host(start) {
+                    return;
+                }
                 for (editor_id, message) in workbench.host.notebooks.renderer_messages.remove(&renderer_id).expect("queued above") {
                     workbench.host.send("ExtHostNotebookRenderers", "$postRendererMessage", vec![json!(editor_id), json!(renderer_id), message]);
                 }
@@ -1181,6 +1196,39 @@ impl Workbench {
         }
     }
 
+    /// mainThreadNotebookEditors.ts: each notebook editor the host has hears its `onDidChangeSelection`, and
+    /// `_updateEditorViewColumns` sends the view column of every shown one when any of them changes.
+    pub(super) fn send_notebook_editor_properties(&mut self) {
+        // Runs every frame: a window without notebooks has nothing to compare, unless the last one just closed.
+        if self.host.notebooks.editors.is_empty() && self.host.notebooks.sent_view_columns.is_empty() {
+            return;
+        }
+        let visible = self.visible_notebook_editors();
+        let notebooks = &mut self.host.notebooks;
+        let columns: serde_json::Map<String, Value> = visible
+            .into_iter()
+            .filter_map(|(column, tab_model_id)| notebooks.editor(tab_model_id).filter(|editor| notebooks.sent_editors.contains(&editor.id)).map(|editor| (editor.id.clone(), json!(column))))
+            .collect();
+        let mut selections = Vec::new();
+        for editor in &mut notebooks.editors {
+            if notebooks.sent_editors.contains(&editor.id) && editor.sent_selections != editor.selections {
+                editor.sent_selections = editor.selections.clone();
+                selections.push((editor.id.clone(), editor.selections.clone()));
+            }
+        }
+        let columns_changed = columns != notebooks.sent_view_columns;
+        if columns_changed {
+            notebooks.sent_view_columns = columns.clone();
+        }
+        for (id, ranges) in selections {
+            let wire: Vec<Value> = ranges.iter().map(|(start, end)| json!({ "start": start, "end": end })).collect();
+            self.host.send("ExtHostNotebookEditors", "$acceptEditorPropertiesChanged", vec![json!(id), json!({ "selections": { "selections": wire } })]);
+        }
+        if columns_changed {
+            self.host.send("ExtHostNotebookEditors", "$acceptEditorViewColumns", vec![Value::Object(columns)]);
+        }
+    }
+
     /// listView.ts `render` of each notebook editor's cell list: the rows overlapping its viewport, none before its
     /// first layout; the host hears of the code editors whose model changed.
     pub(super) fn render_notebook_cell_lists(&mut self) {
@@ -1363,17 +1411,17 @@ impl Workbench {
         let in_view = |row: &CellRow| focused_index == Some(row.index) || (row.layout.top + row.layout.height >= scroll_top - overscan && row.layout.top <= scroll_top + viewport + overscan);
         // The back layer draws over GPUI: it leaves the find widget uncovered.
         let find_hole = self.notebook_find_widget_bounds(tab, list_width);
-        let webview = view.and_then(|view| view.webview.as_ref()).filter(|layer| layer.initialized).map(|layer| (layer.webview.view(), layer.clip.clone()));
+        let layer = view.and_then(|view| view.webview.as_ref());
+        // The notebook can move while its host page is still loading, before its first placement.
+        #[cfg(windows)]
+        let layer = layer.filter(|layer| layer.clip.reattach(window));
+        let webview = layer.filter(|layer| layer.initialized).map(|layer| layer.webview.placement(&self.notifications.overlay, Some(&layer.clip)));
+        #[cfg(test)]
+        let webview = webview.or_else(|| view.and_then(|view| view.recorded.clone()));
         let covered = self.webview_covered();
         // The webview takes presses over outputs and previews only (`ClipView`).
-        let mut hit_rects = Vec::new();
-        for row in rows.iter().filter(|row| !row.hidden && in_view(row)) {
-            let top = row.layout.top - scroll_top;
-            match row.kind == CODE || row.editing {
-                true => hit_rects.push(Bounds::new(point(px(layout::CODE_CELL_LEFT_MARGIN + layout::CELL_RUN_GUTTER), px(top + row.layout.output_top)), size(px(10000.), px(row.layout.height - row.layout.output_top - layout::BOTTOM_TOOLBAR_GAP - layout::CELL_BOTTOM_MARGIN)))),
-                false => hit_rects.push(Bounds::new(point(px(layout::MARKDOWN_CELL_GUTTER), px(top)), size(px(10000.), px(row.layout.output_top)))),
-            }
-        }
+        let visible_rows = rows.iter().filter(|row| !row.hidden && in_view(row));
+        let hit_rects = if webview.is_some() && !covered { back_layer_hit_rects(visible_rows.clone(), scroll_top) } else { Vec::new() };
         let mut list = div()
             .id(("notebook-list", tab as usize))
             .track_focus(&self.notebook_views.list_focus)
@@ -1388,22 +1436,22 @@ impl Workbench {
                         if bounds_cell.replace(bounds).size.height != bounds.size.height {
                             super::part_view::redraw_after_frame(window, cx);
                         }
-                        let Some((view, clip)) = &webview else { return };
+                        let Some(view) = &webview else { return };
                         if covered {
-                            clip.hide();
+                            view.hide_clip();
                             return;
                         }
                         let frame = Bounds::new(point(px(0.), px(-scroll_top)), size(bounds.size.width, px(content_height.max(f32::from(bounds.size.height) + scroll_top))));
                         // The cells end 16px left of the list's right edge: the 10px ruler and scrollbar there stay uncovered.
                         let clip_bounds = Bounds::new(bounds.origin, size(bounds.size.width - px(overview_ruler::RULER_WIDTH), bounds.size.height));
-                        clip.place(view, window, clip_bounds, frame, hit_rects.clone(), find_hole, cx);
+                        view.place_in_clip(window, clip_bounds, frame, hit_rects.clone(), find_hole, cx);
                     },
                     |_, _, _, _| {},
                 )
                 .absolute()
                 .inset_0(),
             );
-        for row in rows.iter().filter(|row| !row.hidden && in_view(row)) {
+        for row in visible_rows {
             let focused = focused_index == Some(row.index);
             list = list.child(self.notebook_cell(tab, model, row, focused, scroll_top, window, cx));
         }
@@ -1856,6 +1904,23 @@ fn cell_id(handle: u64) -> String {
     format!("cell-{handle}")
 }
 
+/// Regions of `visible_rows` the back layer webview owns (non-empty cell outputs and markdown previews).
+fn back_layer_hit_rects<'a>(visible_rows: impl IntoIterator<Item = &'a CellRow>, scroll_top: f32) -> Vec<Bounds<Pixels>> {
+    let mut hit_rects = Vec::new();
+    for row in visible_rows {
+        let top = row.layout.top - scroll_top;
+        if row.kind == CODE || row.editing {
+            let outputs_height = row.layout.height - row.layout.output_top - layout::BOTTOM_TOOLBAR_GAP - layout::CELL_BOTTOM_MARGIN;
+            if outputs_height > 0. {
+                hit_rects.push(Bounds::new(point(px(layout::CODE_CELL_LEFT_MARGIN + layout::CELL_RUN_GUTTER), px(top + row.layout.output_top)), size(px(10000.), px(outputs_height))));
+            }
+        } else if row.layout.output_top > 0. {
+            hit_rects.push(Bounds::new(point(px(layout::MARKDOWN_CELL_GUTTER), px(top)), size(px(10000.), px(row.layout.output_top))));
+        }
+    }
+    hit_rects
+}
+
 fn parse_cell_id(id: &str) -> Option<u64> {
     id.strip_prefix("cell-")?.parse().ok()
 }
@@ -1933,5 +1998,27 @@ mod unit_tests {
             assert!(crate::webview::is_contained(&resource, &crate::webview::file_roots(&[asset_root])));
         }
         assert!(!catalog[0].location.is_absolute(), "the shared extension catalog is unchanged");
+    }
+
+    #[test]
+    fn back_layer_hit_rects_skip_empty_code_outputs_and_include_markdown_previews() {
+        let (layouts, _) = layout::layout(
+            &[
+                CellInput::Editor { lines: 1, outputs_height: 0., markup: false },
+                CellInput::Editor { lines: 1, outputs_height: 40., markup: false },
+                CellInput::Preview { height: Some(55.), collapsed: false },
+            ],
+            20.,
+        );
+        let code_empty = CellRow { handle: 1, index: 0, kind: CODE, editing: false, layout: layouts[0], hidden: false, fold: None };
+        let code_with_output = CellRow { handle: 2, index: 1, kind: CODE, editing: false, layout: layouts[1], hidden: false, fold: None };
+        let markdown_preview = CellRow { handle: 3, index: 2, kind: MARKUP, editing: false, layout: layouts[2], hidden: false, fold: None };
+        let rects = back_layer_hit_rects([&code_empty, &code_with_output, &markdown_preview], 10.);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].origin.x, px(layout::CODE_CELL_LEFT_MARGIN + layout::CELL_RUN_GUTTER));
+        assert_eq!(rects[0].size.height, px(40.));
+        assert_eq!(rects[1].origin.x, px(layout::MARKDOWN_CELL_GUTTER));
+        assert_eq!(rects[1].origin.y, px(layouts[2].top - 10.));
+        assert_eq!(rects[1].size.height, px(55.));
     }
 }

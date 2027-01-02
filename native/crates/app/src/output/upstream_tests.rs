@@ -14,10 +14,10 @@ fn should_parse_timestamp_correctly() {
     let local = |text: &str| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.3f").unwrap().and_local_timezone(chrono::Local).unwrap().timestamp_millis();
     for timestamp in ["2023-01-01 00:00:00.000", "2023-12-31 23:59:59.999", "2023-06-15 12:30:45.500"] {
         let (entry, _) = entry_at(&format!("{timestamp} [info] Test message"), 0).unwrap();
-        assert_eq!(entry.timestamp, local(timestamp), "Failed for timestamp: {timestamp}");
+        assert_eq!(entry.timestamp, Some(local(timestamp)), "Failed for timestamp: {timestamp}");
     }
     let (entry, _) = entry_at("2023-01-01 00:00:00.001 [info] a", 0).unwrap();
-    assert_eq!(entry.timestamp - local("2023-01-01 00:00:00.000"), 1);
+    assert_eq!(entry.timestamp, Some(local("2023-01-01 00:00:00.000") + 1));
 }
 
 #[test]

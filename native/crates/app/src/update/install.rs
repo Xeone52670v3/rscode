@@ -8,6 +8,8 @@ use std::process::Command;
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
 
+use crate::nls::localize_args;
+
 /// The app bundle the running executable sits in (`<bundle>.app/Contents/MacOS/<executable>`); none when it runs
 /// out of a build folder.
 #[cfg(target_os = "macos")]
@@ -27,6 +29,9 @@ pub fn running_bundle() -> Option<PathBuf> {
 /// Squirrel.Mac's `<bundle id>.ShipIt` cache folder: the download (`update`, removed at startup) and the helper's log.
 pub fn shipit_dir() -> PathBuf {
     let id = crate::product::get("darwinBundleIdentifier").as_str().expect("product.json has darwinBundleIdentifier");
+    if cfg!(windows) {
+        return std::env::temp_dir().join(format!("{id}.ShipIt"));
+    }
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(format!("Library/Caches/{id}.ShipIt"))
 }
 
@@ -42,9 +47,11 @@ pub fn check_writable(bundle: &Path) -> anyhow::Result<()> {
     };
     let translocated = bundle.components().any(|part| part.as_os_str() == "AppTranslocation");
     if translocated || !writable(bundle) || !bundle.parent().is_some_and(writable) {
-        bail!(
-            "Cannot update while running on a read-only volume. The application is on a read-only volume. Please move the application and try again. If you're on macOS Sierra or later, you'll need to move the application out of the Downloads directory. See https://github.com/Squirrel/Squirrel.Mac/issues/182 for more information."
-        );
+        bail!(localize_args(
+            "rscode/update#readOnlyVolume",
+            "Cannot update while running on a read-only volume. The application is on a read-only volume. Please move the application and try again. If you're on macOS Sierra or later, you'll need to move the application out of the Downloads directory. See {0} for more information.",
+            &["https://github.com/Squirrel/Squirrel.Mac/issues/182"],
+        ));
     }
     Ok(())
 }
@@ -55,11 +62,11 @@ pub fn verify_download(zip: &Path, sha256hash: &str, staging: &Path, installed: 
     check_sha256(zip, sha256hash)?;
     let extracted = staging.join("extracted");
     let _ = std::fs::remove_dir_all(&extracted);
-    run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(&extracted)).context("Could not extract the update")?;
+    run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(&extracted)).with_context(|| localize_args("rscode/update#extractFailed", "Could not extract the update", &[]))?;
     let mut entries = std::fs::read_dir(&extracted)?.collect::<Result<Vec<_>, _>>()?;
     let app = match entries.pop() {
         Some(entry) if entries.is_empty() && entry.path().extension().is_some_and(|extension| extension == "app") && entry.file_type()?.is_dir() => entry.path(),
-        _ => bail!("The update zip does not hold exactly one app bundle"),
+        _ => bail!(localize_args("rscode/update#zipNotOneApp", "The update zip does not hold exactly one app bundle", &[])),
     };
     verify_signature(&app, installed)?;
     Ok(app)
@@ -69,7 +76,7 @@ pub fn verify_download(zip: &Path, sha256hash: &str, staging: &Path, installed: 
 pub fn check_sha256(path: &Path, sha256hash: &str) -> anyhow::Result<()> {
     let actual = sha256_file(path)?;
     if actual != sha256hash {
-        bail!("The update's SHA-256 {actual} is not the feed's {sha256hash}");
+        bail!(localize_args("rscode/update#hashMismatch", "The update's SHA-256 {0} is not the feed's {1}", &[&actual, sha256hash]));
     }
     Ok(())
 }
@@ -94,14 +101,14 @@ fn sha256_file(path: &Path) -> anyhow::Result<String> {
 pub fn verify_signature(candidate: &Path, installed: &Path) -> anyhow::Result<()> {
     let (identifier, team) = signing_identity(installed)?;
     let Some(team) = team else {
-        bail!("{} is not signed with a Developer ID, so an update cannot be verified", installed.display());
+        bail!(localize_args("rscode/update#installedNotSigned", "{0} is not signed with a Developer ID, so an update cannot be verified", &[&installed.to_string_lossy()]));
     };
     let (candidate_identifier, candidate_team) = signing_identity(candidate)?;
     let (identifier, requirement) = accepted_identity(&identifier, &designated_requirement(installed)?, &candidate_identifier);
     run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "-R"]).arg(format!("={requirement}")).arg(candidate))
-        .with_context(|| format!("The update's code signature is not valid or does not satisfy {requirement}"))?;
+        .with_context(|| localize_args("rscode/update#signatureInvalid", "The update's code signature is not valid or does not satisfy {0}", &[&requirement]))?;
     if candidate_identifier != identifier || candidate_team.as_deref() != Some(team.as_str()) {
-        bail!("The update is signed as {candidate_identifier} ({}), not as {identifier} ({team})", candidate_team.as_deref().unwrap_or("no Team ID"));
+        bail!(localize_args("rscode/update#signedByAnother", "The update is signed as {0} ({1}), not as {2} ({3})", &[&candidate_identifier, candidate_team.as_deref().unwrap_or(&localize_args("rscode/update#noTeamId", "no Team ID", &[])), &identifier, &team]));
     }
     Ok(())
 }
@@ -121,16 +128,16 @@ fn accepted_identity(identifier: &str, requirement: &str, candidate_identifier: 
 
 /// `Identifier` and `TeamIdentifier` of `codesign -dv` (none for "not set").
 fn signing_identity(bundle: &Path) -> anyhow::Result<(String, Option<String>)> {
-    let details = run(Command::new("/usr/bin/codesign").args(["-dv", "--verbose=2"]).arg(bundle)).with_context(|| format!("{} is not signed", bundle.display()))?;
+    let details = run(Command::new("/usr/bin/codesign").args(["-dv", "--verbose=2"]).arg(bundle)).with_context(|| localize_args("rscode/update#notSigned", "{0} is not signed", &[&bundle.to_string_lossy()]))?;
     let field = |name: &str| details.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::to_owned);
-    let identifier = field("Identifier").context("codesign printed no Identifier")?;
+    let identifier = field("Identifier").with_context(|| localize_args("rscode/update#noIdentifier", "codesign printed no Identifier", &[]))?;
     Ok((identifier, field("TeamIdentifier").filter(|team| team != "not set")))
 }
 
 fn designated_requirement(bundle: &Path) -> anyhow::Result<String> {
     let output = run(Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(bundle))?;
     // An implicit requirement prints as "# designated => ...".
-    output.lines().find_map(|line| line.trim_start_matches("# ").strip_prefix("designated => ")).map(str::to_owned).context("codesign printed no designated requirement")
+    output.lines().find_map(|line| line.trim_start_matches("# ").strip_prefix("designated => ")).map(str::to_owned).with_context(|| localize_args("rscode/update#noRequirement", "codesign printed no designated requirement", &[]))
 }
 
 /// The helper's first argument: `rscode --apply-update <pid> <staged .app> <installed .app> [--relaunch <args>...]`.
@@ -167,6 +174,9 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
     }
     if let Some(args) = relaunch {
         let executable = bundle_executable(installed)?;
+        #[cfg(target_os = "macos")]
+        run(&mut relaunch_command(installed, args, Path::new("."))).with_context(|| format!("relaunching {}", installed.display()))?;
+        #[cfg(not(target_os = "macos"))]
         Command::new(&executable).args(args).spawn().with_context(|| format!("relaunching {}", executable.display()))?;
         log(format!("relaunched {}", executable.display()));
     }
@@ -174,6 +184,30 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
         std::fs::remove_dir_all(&aside)?;
     }
     swapped
+}
+
+#[cfg(target_os = "macos")]
+pub const RELAUNCH_CWD: &str = "RSCODE_UPDATE_CWD";
+
+/// Let LaunchServices start the installed bundle so terminal children do not inherit the old
+/// application's identity from the update helper (rscode#1478).
+#[cfg(target_os = "macos")]
+fn relaunch_command(installed: &Path, args: &[String], cwd: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    command.args(["-n", "-a"]).arg(installed).arg("--args").args(args);
+    // Relative data and extension flags use the process directory, which can differ from VSCODE_CWD.
+    // macOS volume paths follow a rename without following a replacement at the old path.
+    use std::os::unix::fs::MetadataExt;
+    command.current_dir("/").env_remove(RELAUNCH_CWD);
+    if let Ok(meta) = cwd.metadata() {
+        let reference = PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()));
+        if reference.is_dir() {
+            command.env(RELAUNCH_CWD, reference);
+        } else if let Ok(path) = cwd.canonicalize() {
+            command.env(RELAUNCH_CWD, path);
+        }
+    }
+    command
 }
 
 /// updateService.win32.ts `doQuitAndInstall` without background updates: Restart to Update runs the downloaded user
@@ -247,3 +281,13 @@ fn run(command: &mut Command) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    #[test]
+    fn shipit_dir_is_absolute_inside_temp_on_windows() {
+        let dir = super::shipit_dir();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+    }
+}

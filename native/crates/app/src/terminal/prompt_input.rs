@@ -14,6 +14,8 @@ pub enum PromptInputState {
     #[default]
     Unknown,
     Input,
+    /// The shell is still reading input, but the B marker scrolled out or was erased.
+    InputWithoutMarker,
     Execute,
 }
 
@@ -58,6 +60,12 @@ impl PromptInputModel {
     /// `value`: the full prompt input including ghost text.
     pub fn value(&self) -> &str {
         &self.value
+    }
+
+    /// An erase can arrive in the same PTY read as the typed text, before `sync`
+    /// can see it. Only a fresh prompt or command completion confirms an empty line.
+    pub fn has_pending_input(&self) -> bool {
+        self.state == PromptInputState::InputWithoutMarker || !self.value.is_empty()
     }
 
     /// `prefix`: the input up to the cursor, never ghost text.
@@ -157,6 +165,17 @@ impl PromptInputModel {
         true
     }
 
+    /// Losing B leaves the last observed value unconfirmed. Stop reading the buffer
+    /// until a new B, even if the shell redraws without first sending C or D.
+    pub(super) fn move_command_start(&mut self, line: Option<i64>) {
+        self.command_start_line = line;
+        if line.is_none() && self.state == PromptInputState::Input {
+            self.state = PromptInputState::InputWithoutMarker;
+            self.cursor_index = None;
+            self.ghost_text_index = None;
+        }
+    }
+
     /// promptInputModel.ts `_handleCommandStartChanged`: the command now starts at the cursor's column.
     pub fn command_start_changed(&mut self, term: &Term) {
         if self.state != PromptInputState::Input {
@@ -186,6 +205,9 @@ impl PromptInputModel {
 
     /// promptInputModel.ts `_handleCommandFinished`: an empty value keeps `runCommand` from sending ^C.
     pub fn command_finished(&mut self) {
+        if self.state == PromptInputState::InputWithoutMarker {
+            self.state = PromptInputState::Unknown;
+        }
         self.value.clear();
     }
 

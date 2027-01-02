@@ -13,7 +13,7 @@ use std::time::Duration;
 use gpui::{AnyElement, BoxShadow, Context, Div, FontWeight, Rgba, StyledText, Window, canvas, div, point, prelude::*, px};
 use serde_json::{Value, json};
 
-use super::diff_editor_view::{DiffOwner, char_ranges_with, diagonal_fill};
+use super::diff_editor_view::{DiffOwner, char_ranges_with, deleted_line_layout, diagonal_fill};
 use super::diff_gutter::{GutterItem, HunkAction, HunkContext, hunk_context};
 use super::font_info::EditorFontStyled as _;
 use super::unchanged_regions_view::{BAR_BOX, bar_cursor};
@@ -537,9 +537,10 @@ impl Workbench {
                 let (original, modified) = (original.flatten().map(|model| model.text_model()), modified.flatten().map(|model| model.text_model()));
                 let version = |model: &Option<std::cell::Ref<TextModel>>| model.as_ref().map_or(0, |model| model.version_id);
                 let versions = (version(&original), version(&modified));
-                if let Some(delay) = next_diff(file.diff.as_ref(), &mut file.pending_diff, versions, options, cx.background_executor().now()) {
+                let tab_size = modified.as_ref().or(original.as_ref()).map_or(4, |model| model.document.indentation.tab_size);
+                if let Some(delay) = next_diff(file.diff.as_ref(), &mut file.pending_diff, versions, options, tab_size, cx.background_executor().now()) {
                     let owner = DiffOwner { id, key: Rc::default(), original: file.original.clone(), modified: file.modified.clone() };
-                    file.pending_diff = Some(Self::start_diff(owner, versions, options, delay, cx));
+                    file.pending_diff = Some(Self::start_diff(owner, versions, options, tab_size, delay, cx));
                 }
                 file.update(original.as_deref(), modified.as_deref(), counts);
             }
@@ -575,9 +576,10 @@ impl Workbench {
             file.clear_layout();
             let rows = self.multi_diff_rows(file, side_by_side);
             if side_by_side {
-                file.place_layout(ZoneSide::Original, &rows, line_height, variant.placeholder_height);
+                file.place_layout(ZoneSide::Original, &rows, line_height, variant.placeholder_height, 0.);
             }
-            file.place_layout(ZoneSide::Modified, &rows, line_height, variant.placeholder_height);
+            let deleted_columns = file.diff.as_ref().filter(|_| !side_by_side).map_or(0., |diff| diff.deleted_columns);
+            file.place_layout(ZoneSide::Modified, &rows, line_height, variant.placeholder_height, deleted_columns);
             let file_height = self.multi_diff_file_height(file, side_by_side, line_height);
             content_spans.push((file_top + variant.editor_top, file_height - variant.header_height - variant.content_bottom_padding));
             file_top += file_height;
@@ -1455,7 +1457,7 @@ impl Workbench {
             Some(source) => crate::editor::uri_value(&source.scheme, &source.path),
             None => self.editors.active_tab().expect("drawn for the active tab").document().uri(),
         };
-        let content_menu = self.multi_diff_floating_menu(&toolbar_context, resource, window, cx);
+        let content_menu = self.multi_diff_floating_menu(&toolbar_context, resource, cx);
         let font = self.global_editor_font(window);
         div()
             .id("multi-diff-editor")
@@ -1791,6 +1793,7 @@ impl Workbench {
     /// (`_linesContent.setLeft`): the text, its guides and its character backgrounds move by the modified editor's
     /// scroll left, the margin and the sign stay.
     fn multi_diff_line(&self, file_index: usize, file: &FileDiff, model: Option<&OpenEditor>, index: usize, original_number: bool, metrics: EditorMetrics) -> Div {
+        // shortcut: a deleted file has no modified editor to scroll, upgrade with an empty model for it (multiDiffEditorViewModel.ts).
         let scroll_left = file.editor(ZoneSide::Modified).map_or(0., |editor| editor.scroll.left);
         let side = ZoneSide::Original;
         let line_number = index + 1;
@@ -1803,21 +1806,22 @@ impl Workbench {
         let mut scrolled = div().absolute().top_0().bottom_0().right_0().left(px(-scroll_left));
         let document = model.map(|model| model.document());
         let text = document.as_ref().and_then(|document| document.lines.get(index));
+        let tab_size = file.editor(ZoneSide::Modified).or(model).map_or(4, |editor| editor.document().indentation.tab_size);
         if let Some(change) = change {
             content = content.children(self.line_background(side));
             if let (Some(model), Some(text), false) = (model, text, change.modified.is_empty()) {
-                let layout = model.model_text_layout(index);
+                let layout = deleted_line_layout(model, index, tab_size);
                 let ranges = char_ranges_with(change, side, line_number, text.chars().count(), metrics.char_width, true, |column| layout.text_x_at(column));
                 scrolled = scrolled.children(ranges.into_iter().map(|(left, width)| self.char_background(side, left, width)));
             }
         }
         if let (Some(model), Some(text)) = (model, text) {
-            let tab_size = model.document().indentation.tab_size;
             for level in 0..model.text_model().guides.get(index).copied().unwrap_or(0) {
                 let x = (level * model.document().indentation.indent_size()) as f32 * metrics.char_width;
                 scrolled = scrolled.child(div().absolute().top_0().left(px(x)).w(px(1.)).h_full().bg(self.color("editorIndentGuide.background1")));
             }
             let highlights = model.document().tokens.highlights(&self.theme, &self.languages, &model.document().lines, index, tab_size, self.bracket_pair_colorization(model));
+            // shortcut: a line longer than `stopRenderingLineAfter` is drawn whole, upgrade with `line_overflow` (viewLineRenderer.ts).
             scrolled = scrolled.child(div().debug_selector(move || format!("multi-diff-deleted-line-{file_index}-{line_number}")).absolute().top_0().left_0().whitespace_nowrap().child(StyledText::new(expand_tabs(text, tab_size)).with_highlights(highlights)));
         }
         let content = content.child(scrolled);

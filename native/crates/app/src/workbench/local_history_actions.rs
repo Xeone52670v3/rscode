@@ -224,7 +224,7 @@ impl Workbench {
 
     fn local_history_document(&self, path: &Path) -> Result<TextDocument, String> {
         let (location, _) = entry_parts(path).ok_or_else(|| format!("Unable to resolve resource {}", path.display()))?;
-        let bytes = std::fs::read(&location).map_err(|error| format!("Unable to read file '{}' ({error})", location.display()))?;
+        let bytes = std::fs::read(&location).map_err(|error| crate::nls::localize_args("vs/platform/files/common/fileService#err.read", "Unable to read file '{0}' ({1})", &[&location.to_string_lossy(), &error.to_string()]))?;
         Ok(TextDocument::from_bytes(LOCAL_HISTORY_SCHEME, path, &bytes, None, &self.languages, &self.settings.lock().unwrap()))
     }
 
@@ -509,7 +509,7 @@ impl Workbench {
             let result = local_history::remove_all(&history_home);
             let _ = workbench.update(cx, |workbench, cx| {
                 if let Err(error) = result {
-                    workbench.notify_error(format!("Unable to delete the local history ({error})"));
+                    workbench.notify_error(crate::nls::localize_args("rscode/workbench/errors#deleteLocalHistory", "Unable to delete the local history ({0})", &[&error.to_string()]));
                 }
                 workbench.local_history_changed(cx);
             });
@@ -548,7 +548,7 @@ impl Workbench {
                 drop(settings);
                 let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64);
                 if let Err(error) = local_history::add_entry(&self.history_home(), &uri_string(&file.0, &file.1), &file.1, Some(&source), None, timestamp, &limits) {
-                    self.notify_error(format!("Unable to create a local history entry for '{}' ({error})", file.1.display()));
+                    self.notify_error(crate::nls::localize_args("rscode/workbench/errors#createLocalHistoryEntry", "Unable to create a local history entry for '{0}' ({1})", &[&file.1.to_string_lossy(), &error.to_string()]));
                 }
                 self.local_history_changed(cx);
             }

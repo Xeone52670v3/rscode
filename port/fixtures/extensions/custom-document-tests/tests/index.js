@@ -74,6 +74,27 @@ const checks = {
 		await run('workbench.action.files.save');
 		await waitFor(() => !activeTab().isDirty, 'clean after save');
 	},
+	// mainThreadEditorTabs.ts: `_onDidTabClose`, then `onDidRemoveGroup`.
+	async 'The last tab of a group tells its close before the group goes'() {
+		await openDocument('a');
+		const { tabGroups } = vscode.window;
+		const file = vscode.Uri.joinPath(root, 'second-group.cdoc');
+		await fs.promises.writeFile(file.fsPath, 'b');
+		await run('vscode.openWith', file, 'testCustomDocument.cdoc', vscode.ViewColumn.Two);
+		await waitFor(() => tabGroups.all.length === 2 && `${activeTab()?.input?.uri}` === `${file}`, 'the custom editor in a second group');
+		const told = [];
+		const listeners = [
+			tabGroups.onDidChangeTabs(({ closed }) => told.push(...closed.map(tab => `tab ${tab.input.uri}`))),
+			tabGroups.onDidChangeTabGroups(({ closed }) => told.push(...closed.map(() => 'group'))),
+		];
+		try {
+			await run('workbench.action.closeActiveEditor');
+			await waitFor(() => tabGroups.all.length === 1, 'the second group to go');
+			assert.deepStrictEqual(told, [`tab ${file}`, 'group']);
+		} finally {
+			listeners.forEach(listener => listener.dispose());
+		}
+	},
 };
 
 exports.run = async () => {

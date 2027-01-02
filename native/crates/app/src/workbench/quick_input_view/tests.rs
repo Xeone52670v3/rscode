@@ -11,6 +11,35 @@ use crate::workbench::Workbench;
 use storage::Storage;
 
 #[gpui::test]
+fn only_paste_reads_the_clipboard_in_quick_open(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        Workbench::new(theme, app_root, None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx)
+    });
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.quickOpen", vec![], window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("needle");
+
+    let reads = cx.clipboard_read_count();
+    for (command, value, extra_reads) in [
+        ("editor.action.selectAll", "needle", 0),
+        ("editor.action.clipboardCopyAction", "needle", 0),
+        ("editor.action.clipboardCutAction", "", 0),
+        ("undo", "needle", 0),
+        ("redo", "", 0),
+        ("editor.action.clipboardPasteAction", "needle", 1),
+    ] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(matches!(workbench.execute_command(command, vec![], window, cx), crate::commands::Outcome::Ready(Ok(_))), "{command}");
+            assert_eq!(workbench.quick_inputs.current().unwrap().input_box.value, value, "{command}");
+        });
+        assert_eq!(cx.clipboard_read_count(), reads + extra_reads, "{command}");
+    }
+}
+
+#[gpui::test]
 fn dragging_the_header_moves_the_quick_input_and_a_double_click_puts_it_back(cx: &mut TestAppContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
@@ -94,7 +123,157 @@ fn the_quick_input_stays_open_while_the_window_is_inactive(cx: &mut TestAppConte
     cx.update(|window, cx| window.blur(cx));
     cx.run_until_parked();
     assert!(!shown(cx), "a real focus out hides it");
+
+    // quickInputService.ts `ignoreFocusOut`.
+    workbench.update(cx, |workbench, _| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+        workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+        workbench.update_setting("workbench.quickOpen.closeOnFocusLost", serde_json::json!(false));
+    });
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-p"));
+    assert!(shown(cx));
+    cx.update(|window, cx| window.blur(cx));
+    cx.run_until_parked();
+    assert!(shown(cx), "closeOnFocusLost off keeps it open");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// quickInputController.ts `previousFocusElement`: with `closeOnFocusLost` off another control can have the focus in
+/// between. A press on the open quick input makes that one the control the focus goes back to.
+#[gpui::test]
+fn a_quick_input_focused_again_returns_the_focus_to_the_last_control(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-quick-refocus-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "text").unwrap();
+    let (workbench, cx) = cx.add_window_view(|window, cx| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), std::sync::Arc::new(std::sync::Mutex::new(settings)), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        workbench.update_setting("workbench.quickOpen.closeOnFocusLost", serde_json::json!(false));
+        workbench.open_file(file.clone(), true, window, cx);
+        workbench
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.blur(cx);
+    });
+    cx.run_until_parked();
+    // Nothing has the focus when it opens; the editor gets it while it stays open.
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-p"));
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.visible.is_some()));
+    let widget = cx.debug_bounds("quick-input-widget").expect("the quick input is drawn");
+    cx.simulate_click(widget.origin + gpui::point(gpui::px(80.), gpui::px(18.)), gpui::Modifiers::none());
+    let focus = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| (workbench.quick_inputs.focus.contains_focused(window, cx), workbench.editor_focus.is_focused(window)));
+    assert_eq!(focus(cx), (true, false), "a press on the input focuses it");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(focus(cx), (false, true), "Escape gives the focus back to the editor");
+
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-p"));
+    cx.update(|window, cx| window.blur(cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.focusQuickOpen", Vec::new(), window, cx)));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(focus(cx), (false, true), "blur to a non-focusable target keeps the last control");
+
+    for click in [true, false] {
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-p"));
+        workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.status_bar_focus, cx));
+        cx.run_until_parked();
+        if click {
+            let widget = cx.debug_bounds("quick-input-widget").unwrap();
+            cx.simulate_click(widget.origin + point(px(80.), px(18.)), Modifiers::none());
+        } else {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.focusQuickOpen", Vec::new(), window, cx)));
+        }
+        assert_eq!(focus(cx), (true, false));
+        cx.simulate_keystrokes("escape");
+        assert!(workbench.update_in(cx, |workbench, window, _| workbench.status_bar_focus.is_focused(window)), "the last control before re-entry, click = {click}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn quick_navigate_waits_for_a_real_release_after_a_focus_snapshot(cx: &mut TestAppContext) {
+    use crate::main_thread_quick_open::Owner;
+    use crate::quick_input::{Entry, Item, Kind, QuickInput};
+
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let (sender, host) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, Languages::new(&[]), crate::default_settings(), HostSync::new(sender), cx));
+    cx.update(|window, _| window.activate_window());
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.open_untitled(None, window, cx);
+        let id = workbench.quick_inputs.add(QuickInput::new(0, Kind::QuickPick), Owner::Session(1));
+        workbench.show_quick_input(id, window, cx);
+        let input = workbench.quick_inputs.get_mut(id).unwrap();
+        input.set_items(vec![Entry::Item(Item { handle: 1, label: "One".into(), ..Item::default() })]);
+        input.set_active_items(&[1]);
+        input.quick_navigate = crate::keybindings::parse_keybinding("ctrl+q");
+    });
+    cx.run_until_parked();
+    let accepts = || host.try_iter().filter(|message| message.method == "$onDidAccept").count();
+
+    // Ctrl was released in another window. Keep the picker and its one-shot binding.
+    cx.simulate_modifiers_change(Modifiers::control());
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_modifiers_snapshot(Modifiers::none());
+    assert_eq!(accepts(), 0);
+    workbench.read_with(cx, |workbench, _| {
+        let input = workbench.quick_inputs.current().unwrap();
+        assert_eq!(input.held_modifiers, Modifiers::none());
+        assert!(!input.quick_navigate.is_empty());
+        assert!(input.selected_handles().is_empty());
+    });
+
+    // A real release in the editor cannot accept a picker retained on blur either.
+    cx.simulate_modifiers_change(Modifiers::control());
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.quick_inputs.current_mut().unwrap().ignore_focus_out = true;
+        window.focus(&workbench.editor_focus, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert_eq!(accepts(), 0);
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert_eq!(workbench.quick_inputs.current().unwrap().held_modifiers, Modifiers::none());
+        window.focus(&workbench.quick_inputs.focus, cx);
+    });
+    cx.run_until_parked();
+
+    // No dispatch target received this release. Refocusing must forget that Ctrl was held.
+    cx.simulate_modifiers_change(Modifiers::control());
+    cx.update(|window, cx| window.blur(cx));
+    cx.run_until_parked();
+    cx.simulate_modifiers_change(Modifiers::none());
+    workbench.update_in(cx, |workbench, window, cx| workbench.focus_quick_input(window, cx));
+    cx.run_until_parked();
+    cx.simulate_modifiers_change(Modifiers::shift());
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert_eq!(accepts(), 0);
+
+    // Return holding Ctrl. The first keyup in the picker accepts its active item once.
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_modifiers_snapshot(Modifiers::control());
+    assert_eq!(accepts(), 0);
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert_eq!(accepts(), 1);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().selected_handles()), [1]);
+    cx.simulate_modifiers_change(Modifiers::control());
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert_eq!(accepts(), 0);
 }
 
 #[gpui::test]
@@ -232,7 +411,12 @@ fn the_close_animation_ends_after_150ms_and_reopening_discards_it(cx: &mut TestA
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Default High Contrast").unwrap();
-    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    // Pin both animation gates so the host's accessibility preferences cannot change the timer test.
+    let dir = std::env::temp_dir().join(format!("code-gpui-quick-close-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    std::fs::write(dir.join("User/settings.json"), r#"{"workbench.experimental.modernUI":true,"workbench.reduceMotion":"off","workbench.modernUIFrostedGlass":false}"#).unwrap();
+    let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), Arc::new(Mutex::new(settings)), HostSync::new(std::sync::mpsc::channel().0), cx));
     let id = workbench.update_in(cx, |workbench, window, cx| {
         let id = workbench.quick_inputs.add(QuickInput::new(0, Kind::QuickPick), Owner::Session(1));
         workbench.show_quick_input(id, window, cx);
@@ -257,6 +441,13 @@ fn the_close_animation_ends_after_150ms_and_reopening_discards_it(cx: &mut TestA
     cx.executor().advance_clock(std::time::Duration::from_millis(150));
     cx.run_until_parked();
     assert_eq!(state(cx), (false, true), "the old close timer changes nothing");
+
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.reduceMotion", serde_json::json!("on"));
+        workbench.hide_quick_input_by_id(id, window, cx);
+    });
+    assert_eq!(state(cx), (false, false), "reduced motion closes immediately");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A row hovered before the user types keeps its index while the list narrows under the pointer.

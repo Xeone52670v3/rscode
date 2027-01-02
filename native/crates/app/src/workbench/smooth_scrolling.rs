@@ -28,10 +28,14 @@ impl Workbench {
     /// Runs `scroll` on the active editor from the future scroll position and, with `editor.smoothScrolling`,
     /// animates from the current one to where it lands. Returns whether the editor scrolled.
     pub(super) fn scroll_smoothly(&mut self, cx: &mut Context<Self>, scroll: impl FnOnce(&mut OpenEditor, Viewport)) -> bool {
+        // A folder opened without an editor, an empty group and a host reveal reach here with nothing to scroll.
+        if self.editors.active().is_none() {
+            return false;
+        }
         let smooth = self.active_editor_option(&SMOOTH_SCROLLING);
         let viewport = self.editors.viewport;
         let running = self.smooth_scrolling.take();
-        let editor = self.editors.active_mut().expect("an editor scrolls only while open");
+        let editor = self.editors.active_mut().expect("checked above");
         let current = editor.scroll;
         let running = running.filter(|running| running.model_id == editor.model_id && running.applied == current);
         if let Some(running) = &running {
@@ -62,7 +66,7 @@ impl Workbench {
 
     /// A scroll already made from `current` (a find reveal), animated as `scroll_smoothly` would.
     pub(super) fn animate_scroll_from(&mut self, current: Scroll, cx: &mut Context<Self>) -> bool {
-        let editor = self.editors.active_mut().expect("an editor scrolls only while open");
+        let Some(editor) = self.editors.active_mut() else { return false };
         let target = std::mem::replace(&mut editor.scroll, current);
         self.scroll_smoothly(cx, |editor, _| editor.scroll = target)
     }

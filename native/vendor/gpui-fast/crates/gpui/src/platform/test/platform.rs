@@ -33,6 +33,8 @@ pub(crate) struct TestPlatform {
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     pub(crate) active_cursor: Mutex<CursorStyle>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) clipboard_read_count: Cell<usize>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
     #[cfg(target_os = "macos")]
@@ -205,6 +207,8 @@ impl TestPlatform {
             expect_restart: Default::default(),
             did_quit: Cell::new(false),
             current_clipboard_item: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            clipboard_read_count: Cell::new(0),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             current_primary_item: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -728,6 +732,9 @@ impl Platform for TestPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.clipboard_read_count
+            .set(self.clipboard_read_count.get() + 1);
         self.current_clipboard_item.lock().clone()
     }
 

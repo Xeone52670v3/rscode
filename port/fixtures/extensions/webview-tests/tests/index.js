@@ -199,6 +199,41 @@ const checks = {
 		await vscode.commands.executeCommand('workbench.action.closeAllEditors');
 		assert.strictEqual(await loadScript('http://localhost:80@example.com/'), 'blocked', 'a loopback user name');
 	},
+	async 'webviews should respect frame-ancestors for embedded loopback pages'() {
+		const requests = new Set();
+		const server = http.createServer((request, response) => {
+			requests.add(request.url);
+			const allowed = request.url === '/allowed';
+			response.writeHead(200, {
+				'Content-Type': 'text/html',
+				'Content-Security-Policy': "frame-ancestors " + (allowed ? 'vscode-webview: vscode-file:' : "'none'"),
+			});
+			response.end(html(`<script>parent.postMessage('${allowed ? 'allowed' : 'blocked'}', '*')</script>`));
+		});
+		await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+		register({ dispose: () => server.close() });
+		const origin = `http://127.0.0.1:${server.address().port}`;
+		const panel = createPanel({ enableScripts: true });
+		const response = getMessage(panel);
+		panel.webview.html = html(`
+			<script>
+				const vscode = acquireVsCodeApi();
+				const replies = [];
+				window.addEventListener('message', event => {
+					if (event.origin === '${origin}') replies.push(event.data);
+				});
+				window.addEventListener('load', () => setTimeout(() => {
+					vscode.postMessage({ origin: window.origin, secure: !!crypto.subtle, replies });
+				}, 250));
+			</script>
+			<iframe src="${origin}/blocked"></iframe>
+			<iframe src="${origin}/allowed"></iframe>`);
+		const result = await response;
+		assert.ok(requests.has('/allowed') && requests.has('/blocked'));
+		assert.match(result.origin, /^vscode-webview:\/\/[0-9a-v]{52}$/);
+		assert.strictEqual(result.secure, true);
+		assert.deepStrictEqual(result.replies, ['allowed']);
+	},
 	async 'webviews should load http scripts from loopback'() {
 		const server = http.createServer((request, response) => {
 			response.writeHead(200, { 'Content-Type': 'text/javascript' });

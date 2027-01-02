@@ -63,6 +63,8 @@ pub(super) struct Suggest {
     /// `_requestedProviders` (empty for all of them) and `_showedItems`: only a request that is no retrigger resets them.
     requested_providers: Vec<u64>,
     showed_items: bool,
+    #[cfg(test)]
+    clipboard_reads: usize,
 }
 
 struct PendingAdditionalEdits {
@@ -160,7 +162,7 @@ impl Workbench {
             Outcome::done()
         });
         self.register_suggest_widget_commands();
-        self.commands.register("_executeCompletionItemProvider", |workbench, args, _, cx| workbench.execute_completion_item_provider(&args, cx));
+        self.register_model_command("_executeCompletionItemProvider", |workbench, args, cx| workbench.execute_completion_item_provider(&args, cx));
     }
 
     /// `cancel`: the request and the timer stop, the session ends, the widget hides unless it retriggers.
@@ -191,6 +193,14 @@ impl Workbench {
         self.clear_suggest();
     }
 
+    /// The `onDidChangeModel` listener of `SuggestModel`: a session of another model ends.
+    pub(super) fn suggest_model_changed(&mut self, cx: &mut Context<Self>) {
+        let model_id = self.editors.active().map(|editor| editor.model_id);
+        if self.suggest.session.as_ref().is_some_and(|session| Some(session.model_id) != model_id) {
+            self.cancel_suggest(false, cx);
+        }
+    }
+
     /// `onDidChangeModelContent` and `onDidChangeCursorSelection` of the model: an edit refilters a running session;
     /// typing forward starts the quick suggest timer; a keyboard move refilters; anything else cancels.
     pub(super) fn suggest_editor_changed(&mut self, content_changed: bool, source: &str, cx: &mut Context<Self>) {
@@ -198,9 +208,7 @@ impl Workbench {
         let selection = editor.selection();
         let model_id = editor.model_id;
         let previous = self.suggest.last_selection.replace((model_id, selection));
-        if self.suggest.session.as_ref().is_some_and(|session| session.model_id != model_id) {
-            self.cancel_suggest(false, cx);
-        }
+        self.suggest_model_changed(cx);
         let composing = self.marked_text.is_some();
         if content_changed && !composing && self.suggest.session.is_some() {
             self.refilter_suggest(true, cx);
@@ -837,7 +845,19 @@ impl Workbench {
     pub(super) fn insert_suggestion(&mut self, index: usize, flags: InsertFlags, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.suggest.session.as_mut() else { return };
         let Some(item) = session.model.as_mut().and_then(|model| model.items().get(index).cloned()) else { return };
-        let clipboard = session.options.clipboard.clone().or_else(|| cx.read_from_clipboard().and_then(|clipboard| clipboard.text()));
+        let as_snippet = item.insert_text_rules & INSERT_AS_SNIPPET != 0;
+        // suggest.ts checks InsertAsSnippet before snippetParser.ts's guessNeedsClipboard.
+        let clipboard = if as_snippet && (item.insert_text.contains("$CLIPBOARD") || item.insert_text.contains("${CLIPBOARD")) {
+            session.options.clipboard.clone().or_else(|| {
+                #[cfg(test)]
+                {
+                    self.suggest.clipboard_reads += 1;
+                }
+                cx.read_from_clipboard().and_then(|clipboard| clipboard.text())
+            })
+        } else {
+            None
+        };
         self.memorize_suggestion(&item, cx);
         self.inline_completions_suggest_accepted(&item);
         let (overwrite_before, overwrite_after) = self.suggest_overwrite(&item, flags.alternative_overwrite);
@@ -868,7 +888,7 @@ impl Workbench {
                 .collect();
             change = editor.execute_edits(edits, None, EditReason::Unknown("suggestController.additionalTextEdits.sync"));
         }
-        let template = match item.insert_text_rules & INSERT_AS_SNIPPET != 0 {
+        let template = match as_snippet {
             true => item.insert_text.clone(),
             false => escape_snippet(&item.insert_text),
         };

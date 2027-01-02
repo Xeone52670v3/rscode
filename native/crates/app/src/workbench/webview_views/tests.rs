@@ -48,6 +48,71 @@ fn register_provider(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) 
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_views_request("$registerWebviewViewProvider", &[json!({ "id": "test.views" }), json!("test.web"), json!({})], window, cx)));
 }
 
+#[cfg(windows)]
+#[gpui::test]
+fn an_unresolved_webview_focused_from_an_editor_window_belongs_to_main(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = webview_view_window(cx, "auxiliary-focus");
+    register_provider(&workbench, cx);
+    drop(workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_setContext", vec![json!("test.show"), json!(true)], window, cx)));
+    draw(cx);
+    let main = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.watch_window_focus(window, cx);
+        workbench.webview_panels.simulate_webview2 = true;
+        workbench.open_empty_editor_window(window, cx);
+        window.window_handle()
+    });
+    cx.run_until_parked();
+    let auxiliary = cx.windows().into_iter().find(|owner| *owner != main).unwrap();
+    auxiliary.update(cx, |_, window, _| window.activate_window()).unwrap();
+    cx.run_until_parked();
+    let part = auxiliary.update(cx, |_, window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let part = workbench.auxiliary_part_of_window(window).unwrap();
+            assert!(workbench.webview_panel_mut("webview-view-1").is_none());
+            drop(workbench.execute_command("test.web.focus", Vec::new(), window, cx));
+            workbench.update_webview_panels(window, cx);
+            assert!(workbench.webview_panel_mut("webview-view-1").unwrap().webview.is_none(), "an auxiliary update cannot create a main-only pane");
+            part
+        })
+    }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(receiver.try_iter().filter(|message| message.method == "$resolveWebviewView").count(), 1);
+    let page = main.update(cx, |_, window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let live = workbench.webview_panel_mut("webview-view-1").unwrap().webview.as_ref().unwrap();
+            assert!(live.view().belongs_to(window));
+            assert!(!live.has_keyboard());
+            let page = live.instance();
+            workbench.close_auxiliary_window(part, cx);
+            page
+        })
+    }).unwrap();
+    cx.run_until_parked();
+    assert!(!cx.windows().contains(&auxiliary));
+    main.update(cx, |_, _, cx| {
+        workbench.update(cx, |workbench, _| {
+            let live = workbench.webview_panel_mut("webview-view-1").unwrap().webview.as_ref().unwrap();
+            assert!(page.matches(&live.instance()));
+            live.receive_for_test(r#"{"channel":"webview-ready"}"#);
+        });
+    }).unwrap();
+    cx.run_until_parked();
+    draw(cx);
+    main.update(cx, |_, window, cx| {
+        assert!(window.is_window_active());
+        assert!(window.focused(cx).is_none());
+        workbench.update(cx, |workbench, _| {
+            let live = workbench.webview_panel_mut("webview-view-1").unwrap().webview.as_ref().unwrap();
+            assert!(page.matches(&live.instance()) && live.view().belongs_to(window));
+            assert!(live.is_ready() && live.has_keyboard());
+            live.receive_for_test(r#"{"channel":"did-focus"}"#);
+        });
+    }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.focused_webview_view()), Some("test.web"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// viewsExtensionPoint.ts registers a `type: webview` view in its own container under its `when`, like a tree view:
 /// a Source Control webview view resolves only while its `when` holds and its pane shows, and badges Source Control.
 #[gpui::test]
@@ -104,5 +169,39 @@ fn a_webview_view_resolves_again_after_a_host_restart(cx: &mut TestAppContext) {
     assert_ne!(second, first, "a late call for the old webview does not reach the new one");
     set_html(&second[0], "new", cx);
     assert_eq!(pages(cx), [(second[0].clone(), "new".to_owned())]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// mainThreadWebviewViews.ts `webviewView.onDispose`: a view whose `when` turns false loses its pane, so the extension
+/// hears it hide, then `$disposeWebviewView`, and the next show resolves a new webview. A hidden side bar only hides it.
+#[gpui::test]
+fn a_webview_view_is_disposed_when_its_when_turns_false(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = webview_view_window(cx, "dispose");
+    register_provider(&workbench, cx);
+    let run = |command: &str, args: Vec<Value>, cx: &mut VisualTestContext| {
+        drop(workbench.update_in(cx, |workbench, window, cx| workbench.execute_command(command, args, window, cx)));
+        draw(cx);
+    };
+    let messages = || {
+        let methods = ["$resolveWebviewView", "$onDidChangeWebviewViewVisibility", "$disposeWebviewView"];
+        receiver.try_iter().filter(|message| methods.contains(&message.method)).map(|message| (message.method, message.args[0].clone(), message.args.get(1).cloned().unwrap_or(Value::Null))).collect::<Vec<_>>()
+    };
+    let first = json!("webview-view-1");
+    run("_setContext", vec![json!("test.show"), json!(true)], cx);
+    run("test.web.focus", Vec::new(), cx);
+    assert_eq!(messages(), [("$resolveWebviewView", first.clone(), json!("test.web"))]);
+
+    run("workbench.action.toggleSidebarVisibility", Vec::new(), cx);
+    run("workbench.action.toggleSidebarVisibility", Vec::new(), cx);
+    let shown = |visible: bool| ("$onDidChangeWebviewViewVisibility", first.clone(), json!(visible));
+    assert_eq!(messages(), [shown(false), shown(true)], "the pane stays, so the webview does too");
+
+    run("_setContext", vec![json!("test.show"), json!(false)], cx);
+    assert_eq!(messages(), [shown(false), ("$disposeWebviewView", first, Value::Null)]);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.webview_panels.panels.len()), 0, "the webview goes with the pane");
+
+    run("_setContext", vec![json!("test.show"), json!(true)], cx);
+    run("test.web.focus", Vec::new(), cx);
+    assert_eq!(messages(), [("$resolveWebviewView", json!("webview-view-2"), json!("test.web"))]);
     std::fs::remove_dir_all(&dir).unwrap();
 }

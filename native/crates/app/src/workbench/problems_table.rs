@@ -11,6 +11,7 @@ use serde_json::json;
 use super::Workbench;
 use super::keybindings_editor_view::highlighted;
 use super::output_view::bounds_tracker;
+use super::problems_view::ResourceMarkers;
 use crate::filters::{Matches, matches_fuzzy};
 use crate::markers::{ERROR, INFO, Marker, WARNING};
 use crate::markers_filter::{FilterOptions, marker_code, matches_fuzzy2};
@@ -33,7 +34,7 @@ const COLUMNS: [Column; 5] = [
 /// `MarkerTableItem`: a marker with the filter text's matches in its columns.
 pub struct TableItem {
     pub marker: Arc<Marker>,
-    pub file: String,
+    pub file: Rc<str>,
     pub source: Matches,
     pub code: Matches,
     pub message: Matches,
@@ -42,38 +43,42 @@ pub struct TableItem {
 
 /// `MarkersTable.reset`: globs, severity, source and text filters on each marker; a negated text keeps the markers
 /// it does not match. Sorted by severity, resource, then range.
-pub fn table_items(markers: &[Arc<Marker>], options: &FilterOptions, path_of: impl Fn(&Marker) -> String, file_label: impl Fn(&Marker) -> String) -> Vec<TableItem> {
+pub fn table_items(resources: &[ResourceMarkers], options: &FilterOptions, path_of: impl Fn(&str) -> String, file_label: impl Fn(&str) -> String) -> Vec<TableItem> {
     let mut items = Vec::new();
-    for marker in markers {
-        let path = path_of(marker);
-        let item = |source, code, message, file_matches| TableItem { marker: marker.clone(), file: file_label(marker), source, code, message, file_matches };
+    for resource in resources {
+        let path = path_of(&resource.resource);
         if options.excludes.matches(&path) {
             continue;
         }
-        if options.includes.matches(&path) {
-            items.push(item(vec![], vec![], vec![], vec![]));
-            continue;
-        }
-        let severity = match marker.severity {
-            ERROR => options.show_errors,
-            WARNING => options.show_warnings,
-            INFO => options.show_infos,
-            _ => false,
-        };
-        if !severity || !options.matches_source_filters(marker.source.as_deref()) {
-            continue;
-        }
-        if options.text.is_empty() {
-            items.push(item(vec![], vec![], vec![], vec![]));
-            continue;
-        }
-        let source = marker.source.as_deref().and_then(|source| matches_fuzzy2(&options.text, source));
-        let code = marker_code(marker).and_then(|code| matches_fuzzy2(&options.text, &code));
-        let message = matches_fuzzy(&options.text, &marker.message);
-        let file = matches_fuzzy(&options.text, &file_label(marker));
-        let matched = source.is_some() || code.is_some() || message.is_some() || file.is_some();
-        if matched != options.negate {
-            items.push(item(source.unwrap_or_default(), code.unwrap_or_default(), message.unwrap_or_default(), file.unwrap_or_default()));
+        let included = options.includes.matches(&path);
+        let file: Rc<str> = file_label(&resource.resource).into();
+        for marker in &resource.markers {
+            let item = |source, code, message, file_matches| TableItem { marker: marker.clone(), file: file.clone(), source, code, message, file_matches };
+            if included {
+                items.push(item(vec![], vec![], vec![], vec![]));
+                continue;
+            }
+            let severity = match marker.severity {
+                ERROR => options.show_errors,
+                WARNING => options.show_warnings,
+                INFO => options.show_infos,
+                _ => false,
+            };
+            if !severity || !options.matches_source_filters(marker.source.as_deref()) {
+                continue;
+            }
+            if options.text.is_empty() {
+                items.push(item(vec![], vec![], vec![], vec![]));
+                continue;
+            }
+            let source = marker.source.as_deref().and_then(|source| matches_fuzzy2(&options.text, source));
+            let code = marker_code(marker).and_then(|code| matches_fuzzy2(&options.text, &code));
+            let message = matches_fuzzy(&options.text, &marker.message);
+            let file_matches = matches_fuzzy(&options.text, &file);
+            let matched = source.is_some() || code.is_some() || message.is_some() || file_matches.is_some();
+            if matched != options.negate {
+                items.push(item(source.unwrap_or_default(), code.unwrap_or_default(), message.unwrap_or_default(), file_matches.unwrap_or_default()));
+            }
         }
     }
     items.sort_by(|a, b| {
@@ -117,7 +122,7 @@ impl Workbench {
             .font_weight(FontWeight::SEMIBOLD)
             .children(COLUMNS.iter().zip(&columns).map(|((title, ..), width)| div().w(px(*width)).flex_none().pl(px(10.)).truncate().child(title())));
         // listView.ts renders only the rows in view; the rows out of it are one space of their height on each side.
-        let view = self.list_view_range("problems-tree", window);
+        let view = self.list_view_range("problems-tree", f32::from(window.viewport_size().height));
         let first = ((view.start / ROW_HEIGHT).floor().max(0.) as usize).min(items.len());
         let end = ((view.end / ROW_HEIGHT).ceil().max(0.) as usize).clamp(first, items.len());
         let space = |rows: usize| div().h(px(ROW_HEIGHT * rows as f32)).flex_none().into_any_element();
@@ -273,6 +278,7 @@ mod tests {
 
     use super::*;
     use crate::markers_filter::FilesExclude;
+    use crate::workbench::problems_view::resource_markers;
 
     fn marker(resource: &str, severity: u8, message: &str, line: usize) -> Arc<Marker> {
         Arc::new(Marker::new("owner", resource, &json!({ "severity": severity, "message": message, "source": "ts", "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 2 })).unwrap())
@@ -280,9 +286,9 @@ mod tests {
 
     fn rows(markers: &[Arc<Marker>], filter: &str) -> Vec<(String, usize)> {
         let options = FilterOptions::new(filter, FilesExclude::ByRoot(Vec::new()), true, true, true);
-        let path = |marker: &Marker| marker.resource.trim_start_matches("file://").to_owned();
-        let file = |marker: &Marker| marker.resource.rsplit('/').next().unwrap().to_owned();
-        table_items(markers, &options, path, file).iter().map(|item| (item.file.clone(), item.marker.start_line)).collect()
+        let path = |resource: &str| resource.trim_start_matches("file://").to_owned();
+        let file = |resource: &str| resource.rsplit('/').next().unwrap().to_owned();
+        table_items(&resource_markers(markers.to_vec()), &options, path, file).iter().map(|item| (item.file.to_string(), item.marker.start_line)).collect()
     }
 
     #[test]
@@ -292,5 +298,6 @@ mod tests {
         assert_eq!(rows(&markers, "unused"), [("b.ts".to_owned(), 1)]);
         assert_eq!(rows(&markers, "!missing"), [("b.ts".to_owned(), 1)]);
         assert_eq!(rows(&markers, "a.ts").len(), 2);
+        assert_eq!(rows(&markers, "!a.ts"), [("b.ts".to_owned(), 4), ("b.ts".to_owned(), 1)]);
     }
 }

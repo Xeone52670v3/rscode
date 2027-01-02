@@ -88,6 +88,8 @@ pub struct Paths {
 pub struct Profiles {
     pub profiles_home: PathBuf,
     profiles_cache_home: PathBuf,
+    /// Only allocated if startup could not read the initial profiles and associations.
+    retry_load: Option<Box<Paths>>,
     /// The default profile first, then the stored ones.
     persisted: Vec<Profile>,
     transient: Vec<Profile>,
@@ -160,7 +162,20 @@ impl Profiles {
                 empty_windows.insert(window.clone(), id.to_string());
             }
         }
-        Profiles { profiles_home, profiles_cache_home, persisted, transient: Vec::new(), empty_windows, transient_empty_windows: BTreeMap::new() }
+        let retry_load = state.read_failed().then(|| Box::new(paths.clone()));
+        Profiles { profiles_home, profiles_cache_home, retry_load, persisted, transient: Vec::new(), empty_windows, transient_empty_windows: BTreeMap::new() }
+    }
+
+    /// A workspace association rewrites the whole profile list. Never publish a partial
+    /// startup snapshot or clean its folders. A later locked edit to a loaded list is safe.
+    pub fn ensure_loaded(&mut self, state: &FileStorage) -> Result<(), String> {
+        if let Some(paths) = &self.retry_load {
+            if state.read_failed() {
+                return Err("Cannot read the profile list. Try again when storage.json is available.".into());
+            }
+            *self = Self::load(state, paths);
+        }
+        Ok(())
     }
 
     pub fn default_profile(&self) -> &Profile {
@@ -174,6 +189,7 @@ impl Profiles {
 
     /// `createTransientProfile`: named `Temp <n>` after the highest `Temp <n>` so far.
     pub fn create_transient_profile(&mut self, workspace: Option<&WorkspaceId>, state: &mut FileStorage) -> Result<(Profile, Change), String> {
+        self.ensure_loaded(state)?;
         let mut index = 0;
         for profile in self.persisted.iter().chain(&self.transient) {
             let number = profile.name.split_once("Temp ").and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
@@ -190,6 +206,7 @@ impl Profiles {
 
     /// `createProfile`: creates the profile's folder; a persistent profile's name must be unique.
     pub fn create_profile(&mut self, id: &str, name: &str, mut options: Options, workspace: Option<&WorkspaceId>, state: &mut FileStorage) -> Result<(Profile, Change), String> {
+        self.ensure_loaded(state)?;
         if name.is_empty() {
             return Err("Name of the profile is mandatory and must be of type `string`".into());
         }
@@ -213,6 +230,7 @@ impl Profiles {
     /// `updateProfile`: a profile's name, icon, flags or workspaces; giving workspaces to one profile takes them
     /// from the others. The default profile only takes workspaces.
     pub fn update_profile(&mut self, id: &str, options: UpdateOptions, state: &mut FileStorage) -> Result<(Profile, Change), String> {
+        self.ensure_loaded(state)?;
         let Some(profile) = self.find(id).cloned() else { return Err(format!("Profile '{id}' does not exist")) };
         let mut updated = Vec::new();
         for existing in self.persisted.iter().chain(&self.transient) {
@@ -250,6 +268,7 @@ impl Profiles {
 
     /// `removeProfile`: drops the profile and its cache folder; its folder goes on the next `clean_up`.
     pub fn remove_profile(&mut self, id: &str, state: &mut FileStorage) -> Result<Change, String> {
+        self.ensure_loaded(state)?;
         let Some(profile) = self.find(id).cloned() else { return Err(format!("Profile '{id}' does not exist")) };
         if profile.is_default {
             return Err("Cannot remove default profile".into());
@@ -264,6 +283,7 @@ impl Profiles {
 
     /// `setProfileForWorkspace`.
     pub fn set_profile_for_workspace(&mut self, workspace: &WorkspaceId, id: &str, state: &mut FileStorage) -> Result<Change, String> {
+        self.ensure_loaded(state)?;
         let Some(profile) = self.find(id).cloned() else { return Err(format!("Profile '{id}' does not exist")) };
         match workspace {
             WorkspaceId::Uri(uri) => {
@@ -284,6 +304,9 @@ impl Profiles {
 
     /// `unsetWorkspace`.
     pub fn unset_workspace(&mut self, workspace: &WorkspaceId, transient: bool, state: &mut FileStorage) -> Change {
+        if self.ensure_loaded(state).is_err() {
+            return Change::default();
+        }
         match workspace {
             WorkspaceId::Uri(uri) => {
                 let Some(profile) = self.profile_for_workspace(workspace).cloned() else { return Change::default() };
@@ -300,6 +323,9 @@ impl Profiles {
 
     /// `resetWorkspaces`.
     pub fn reset_workspaces(&mut self, state: &mut FileStorage) -> Change {
+        if self.ensure_loaded(state).is_err() {
+            return Change::default();
+        }
         self.empty_windows.clear();
         self.transient_empty_windows.clear();
         let updated: Vec<Profile> = self.persisted.iter().chain(&self.transient).map(|profile| Profile { workspaces: None, ..profile.clone() }).collect();
@@ -319,9 +345,14 @@ impl Profiles {
 
     /// `cleanUp`: deletes the folders under `profiles` no profile uses, and drops invalid stored profiles.
     pub fn clean_up(&mut self, state: &mut FileStorage) {
+        if self.ensure_loaded(state).is_err() {
+            return;
+        }
         for entry in fs::read_dir(&self.profiles_home).into_iter().flatten().flatten() {
             let path = entry.path();
-            let used = self.persisted.iter().chain(&self.transient).any(|profile| profile.location == path);
+            let used = self.persisted.iter().chain(&self.transient).any(|profile| {
+                profile_relative_path(&profile.location, &path, cfg!(windows)).is_some_and(|rest| rest.as_os_str().is_empty())
+            });
             if path.is_dir() && entry.file_name() != SYSTEM_PROFILES_HOME && !used {
                 if let Err(error) = fs::remove_dir_all(&path) {
                     eprintln!("[profiles] Error deleting redundant profile folders {}: {error}", path.display());
@@ -337,6 +368,9 @@ impl Profiles {
 
     /// `cleanUpTransientProfiles`: removes the transient profiles no workspace or window uses.
     pub fn clean_up_transient_profiles(&mut self, state: &mut FileStorage) {
+        if self.ensure_loaded(state).is_err() {
+            return;
+        }
         let unused: Vec<String> = self.transient.iter().filter(|profile| !self.is_associated(profile)).map(|profile| profile.id.clone()).collect();
         for id in unused {
             let _ = self.remove_profile(&id, state);
@@ -408,7 +442,7 @@ impl Profiles {
         let mut workspaces = Map::new();
         for profile in &self.persisted {
             if !profile.is_default {
-                let location = profile.location.strip_prefix(&self.profiles_home).map_or_else(|_| profile.location.to_string_lossy(), |relative| relative.to_string_lossy());
+                let location = profile_relative_path(&profile.location, &self.profiles_home, cfg!(windows)).unwrap_or(&profile.location).to_string_lossy();
                 let mut entry = json!({ "location": location, "name": profile.name });
                 if let Some(icon) = &profile.icon {
                     entry["icon"] = json!(icon);
@@ -434,10 +468,50 @@ fn valid_stored_profile(stored: &Value, profiles_home: &Path) -> Option<(String,
     let name = stored["name"].as_str().filter(|name| !name.is_empty())?;
     let location = match &stored["location"] {
         Value::String(relative) if !relative.is_empty() => profiles_home.join(relative),
-        Value::Object(uri) => PathBuf::from(uri.get("path")?.as_str()?),
+        Value::Object(uri) => uri_location_path(uri, cfg!(windows))?,
         _ => return None,
     };
     Some((name.to_string(), location))
+}
+
+fn uri_location_path(uri: &Map<String, Value>, windows: bool) -> Option<PathBuf> {
+    let path = uri.get("path")?.as_str()?;
+    // Keep an opaque provider's stored path as supplied. Treating its authority as a Windows
+    // server would redirect it to a share, and rejecting the record would make cleanup delete it.
+    if !windows || uri.get("scheme").is_none_or(|scheme| scheme != "file") {
+        return Some(PathBuf::from(path));
+    }
+    let authority = uri.get("authority").and_then(Value::as_str).unwrap_or_default();
+    let converted = if !authority.is_empty() && path.len() > 1 {
+        format!("//{authority}{path}")
+    } else {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+            path[1..].to_owned()
+        } else {
+            path.to_owned()
+        }
+    };
+    Some(PathBuf::from(converted.replace('/', "\\")))
+}
+
+/// userDataProfile.ts uses the same file identity for cleanup and relative locations. Keep the
+/// original spelling of the suffix and compare whole components, including the drive or UNC root.
+fn profile_relative_path<'a>(path: &'a Path, prefix: &Path, windows: bool) -> Option<&'a Path> {
+    if !windows {
+        return path.strip_prefix(prefix).ok();
+    }
+    let mut parts = path.components();
+    for base in prefix.components() {
+        let next = parts.next()?;
+        if next == base || next.as_os_str().as_encoded_bytes().eq_ignore_ascii_case(base.as_os_str().as_encoded_bytes()) {
+            continue;
+        }
+        if next.as_os_str().to_str()?.to_lowercase() != base.as_os_str().to_str()?.to_lowercase() {
+            return None;
+        }
+    }
+    Some(parts.as_path())
 }
 
 /// hash.ts `hash(generateUuid()).toString(16)`.
@@ -465,3 +539,59 @@ pub fn hash_hex(value: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn uri_location_converts_windows_drive_and_unc_paths() {
+        let drive = json!({ "name": "Work", "location": { "scheme": "file", "path": "/c:/Users/dev/profiles/abc" } });
+        assert_eq!(valid_stored_profile(&drive, Path::new("/profiles")), Some(("Work".into(), PathBuf::from(if cfg!(windows) { r"c:\Users\dev\profiles\abc" } else { "/c:/Users/dev/profiles/abc" }))));
+        let unc = json!({ "scheme": "file", "authority": "server", "path": "/share/profiles/abc" });
+        assert_eq!(uri_location_path(unc.as_object().unwrap(), true), Some(PathBuf::from(r"\\server\share\profiles\abc")));
+        assert_eq!(uri_location_path(drive["location"].as_object().unwrap(), true), Some(PathBuf::from(r"c:\Users\dev\profiles\abc")));
+        let virtual_uri = json!({ "scheme": "remote", "authority": "server", "path": "/Share/profiles/Abc" });
+        assert_eq!(uri_location_path(virtual_uri.as_object().unwrap(), true), Some(PathBuf::from("/Share/profiles/Abc")));
+    }
+
+    #[test]
+    fn profile_locations_use_whole_components_and_preserve_the_relative_name() {
+        let location = Path::new("User/Àrea/Profiles/Kept");
+        let home = Path::new("user/àrea/profiles/");
+        assert_eq!(profile_relative_path(location, home, true), Some(Path::new("Kept")));
+        assert_eq!(profile_relative_path(location, home, false), None);
+        assert_eq!(profile_relative_path(location, Path::new("User/Àrea/Profile"), true), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FileStorage::open(&dir.path().join("storage.json"));
+        let paths = Paths { user_home: dir.path().join("User"), cache_home: dir.path().to_owned(), extensions_dir: None };
+        let mixed = dir.path().join("user/PROFILES/Kept");
+        state.set_item(PROFILES_KEY, Some(json!([{ "name": "Kept", "location": mixed }])));
+        Profiles::load(&state, &paths).update_stored_profiles(&mut state);
+        let expected = if cfg!(windows) { Path::new("Kept") } else { mixed.as_path() };
+        assert_eq!(state.get_item(PROFILES_KEY).unwrap()[0]["location"], json!(expected));
+    }
+
+    #[test]
+    fn clean_up_preserves_profile_locations_with_trailing_separators() {
+        let mut cases = vec!["kept", "kept/"];
+        if cfg!(windows) {
+            cases.extend([r"kept\", "KEPT/"]);
+        }
+        for location in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = FileStorage::open(&root.join("storage.json"));
+            state.set_item(PROFILES_KEY, Some(json!([{ "location": location, "name": "Kept" }])));
+            let paths = Paths { user_home: root.join("User"), cache_home: root.to_owned(), extensions_dir: None };
+            let mut profiles = Profiles::load(&state, &paths);
+            for folder in ["kept", "stale"] {
+                fs::create_dir_all(root.join("User/profiles").join(folder)).unwrap();
+            }
+            profiles.clean_up(&mut state);
+            assert!(root.join("User/profiles/kept").is_dir(), "location {location:?} must preserve kept directory");
+            assert!(!root.join("User/profiles/stale").exists(), "unused directory must be removed");
+        }
+    }
+}

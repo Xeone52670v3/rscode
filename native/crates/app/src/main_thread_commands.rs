@@ -36,6 +36,19 @@ fn arg(request: &ForwardedRequest, index: usize) -> Value {
     request.args.get(index).cloned().unwrap_or(Value::Null)
 }
 
+/// Only clipboard actions can use the private fourth argument from extHostCommands.ts.
+/// The empty key is deliberately present for an expired or mutated menu object.
+pub(crate) fn webview_menu_edit_key(request: &ForwardedRequest) -> Option<&str> {
+    if (request.proxy, request.method.as_str()) != ("MainThreadCommands", "$executeCommand") {
+        return None;
+    }
+    let key = request.args.get(3)?.as_str()?;
+    match request.args.first()?.as_str()? {
+        "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" | "editor.action.clipboardPasteAction" => Some(key),
+        _ => None,
+    }
+}
+
 /// rpcProtocol.ts `_doInvokeHandler`: a method the actor does not have.
 fn unknown_method(_: &mut Workbench, request: ForwardedRequest, _: &mut Window, _: &mut Context<Workbench>) -> Outcome {
     Outcome::Ready(Err(serialized_error(&format!("Unknown method {} on actor {}", request.method, request.proxy))))
@@ -102,10 +115,27 @@ fn route(proxy: &str, method: &str) -> Option<(Path, Handler)> {
         ("MainThreadCommands", "$registerCommand") => (Forwarded, |workbench, request, _, _| {
             let id = arg(&request, 0).as_str().unwrap_or_default().to_owned();
             let handler_id = id.clone();
-            let registration = workbench.commands.register(id.clone(), move |workbench, args, _, _| {
-                let mut call_args = vec![json!(handler_id)];
+            let registration = workbench.commands.register(id.clone(), move |workbench, args, window, cx| {
+                let menu = workbench.begin_webview_menu_callback(window);
+                let mut call_args = vec![match &menu {
+                    Some(key) => json!({ "id": handler_id, "webviewMenu": key }),
+                    None => json!(handler_id),
+                }];
                 call_args.extend(args);
-                Outcome::Pending(workbench.host.call("ExtHostCommands", "$executeContributedCommand", call_args))
+                let result = workbench.host.call("ExtHostCommands", "$executeContributedCommand", call_args);
+                let Some(key) = menu else { return Outcome::Pending(result) };
+                let (sender, receiver) = oneshot::channel();
+                cx.spawn(async move |workbench, cx| {
+                    // serve_host_requests expires the key in message order. A dropped
+                    // reply never makes it to that queue.
+                    let Ok(result) = result.await else {
+                        let _ = workbench.update(cx, |workbench, _| workbench.end_webview_menu_callback(&key));
+                        return;
+                    };
+                    let _ = sender.send(result);
+                })
+                .detach();
+                Outcome::Pending(receiver)
             });
             // DisposableMap.set disposes the registration it replaces.
             if let Some(replaced) = workbench.extension_commands.insert(id.clone(), registration) {
@@ -128,6 +158,9 @@ fn route(proxy: &str, method: &str) -> Option<(Path, Handler)> {
         ("MainThreadCommands", "$executeCommand") => (Forwarded, |workbench, request, window, cx| {
             let id = arg(&request, 0).as_str().unwrap_or_default().to_owned();
             let args = arg(&request, 1).as_array().cloned().unwrap_or_default();
+            if let Some(key) = webview_menu_edit_key(&request) {
+                return workbench.forward_webview_menu_edit(key, &id, args, window, cx);
+            }
             let retry = arg(&request, 2).as_bool().unwrap_or(false);
             if retry && !args.is_empty() && workbench.commands.get(&id).is_none() {
                 return retry_after_activation(workbench.host.activate_by_event(&format!("onCommand:{id}")), cx);
@@ -276,12 +309,9 @@ fn route(proxy: &str, method: &str) -> Option<(Path, Handler)> {
         ("MainThreadDocumentDiff", "$computeDocumentDiff") => (Blocking, |workbench, request, _, _| {
             Outcome::Ready(Ok(workbench.compute_document_diff(&arg(&request, 0), &arg(&request, 1), arg(&request, 2) == true, arg(&request, 3).as_u64().unwrap_or(0), arg(&request, 4) == true)))
         }),
-        ("MainThreadTextEditors", "$tryShowTextDocument") => (Blocking, |workbench, request, window, cx| Outcome::Ready(workbench.try_show_text_document(&arg(&request, 0), &arg(&request, 1), window, cx))),
+        ("MainThreadTextEditors", "$tryShowTextDocument") => (Blocking, |workbench, request, window, cx| Outcome::Ready(workbench.host_show_text_document(&arg(&request, 0), arg(&request, 1), window, cx))),
         ("MainThreadTextEditors", "$registerTextEditorDecorationType") => (Blocking, |workbench, request, _, cx| {
-            let order = workbench.editors.decoration_types.values().map(|decoration_type| decoration_type.order + 1).max().unwrap_or(0);
-            let decoration_type = crate::editor::decoration_types::DecorationType::new(&arg(&request, 2), order);
-            workbench.editors.decoration_types.insert(arg(&request, 1).as_str().unwrap_or_default().to_string(), decoration_type);
-            cx.notify();
+            workbench.register_decoration_type(arg(&request, 1).as_str().unwrap_or_default(), &arg(&request, 2), cx);
             Outcome::done()
         }),
         ("MainThreadTextEditors", "$removeTextEditorDecorationType") => (Blocking, |workbench, request, _, cx| {
@@ -410,6 +440,7 @@ impl Workbench {
                 document.read_language_configuration(&self.languages);
             }
         }
+        self.host.send_word_definitions(&self.languages, [language]);
         cx.notify();
     }
 }

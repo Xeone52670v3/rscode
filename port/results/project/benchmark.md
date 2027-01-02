@@ -1,5 +1,98 @@
 # Benchmark
 
+## RSCode 1.151.0.6
+
+Median of six measured runs per editor after one warm-up, on December 26, 2026, using an Apple M1 Max Mac Studio with 32 GiB of RAM and macOS 27.3. The arm64 build of the release workflow from `01d0bc7c371`, ad-hoc signed for the test, VS Code 1.151.1, Zed 1.33.0, Winc 0.3.1030 and Wu 1.8.1 opened the VS Code 1.151.0 checkout in a random order per round with separate profiles, AI features disabled and a warm file cache. `port/tools/perf/bench` measured each process tree for 90 seconds. One-minute load ranged from 5.5 to 219.3 under concurrent background activity on the host. Peak memory pressure level was 1.
+
+```tsv
+app	metric	median	samples
+rscode	extension_s	1.79	1.97 1.29 1.63 2.28 1.53 1.95
+rscode	window_s	0.86	1.95 0.66 1.34 0.88 0.84 0.84
+rscode	ready_s	2.19	3.71 1.43 3.06 1.97 2.41 1.89
+rscode	cpu_s	3.075	3.14 2.60 3.20 2.99 3.01 3.16
+rscode	idle_pct	0.2	0.2 0.3 1.2 0.2 0.1 0.2
+rscode	exthost_mib	76	74 78 75 77 74 79
+rscode	quit_s	0.14	0.14 0.15 0.14 0.14 0.14 0.14
+rscode	peak_footprint_mib	238	244 238 246 238 224 233
+rscode	peak_rss_mib	346.5	354 343 347 344 346 348
+rscode	process_peaks_footprint_mib	350.5	335 357 380 344 348 353
+rscode	process_peaks_rss_mib	575.5	568 575 563 584 582 576
+rscode	footprint_mib	214.5	201 222 228 205 212 217
+rscode	rss_mib	330.5	331 335 334 330 324 330
+rscode	pressure_level	1	1 1 1 1 1 1
+rscode	compressor_mib	7686	6052 5410 7168 8897 8766 8204
+rscode	swap_mib	2420	2420 2420 2420 2420 2420 2420
+rscode	load	13.3	114.8 7.9 190.9 15.7 10.9 6.4
+vscode	extension_s	2.16	1.80 2.31 2.15 2.17 5.57 1.87
+vscode	window_s	1.085	0.93 1.07 1.15 1.00 1.32 1.10
+vscode	ready_s	10.11	4.86 12.17 14.60 9.91 10.22 10.00
+vscode	cpu_s	12.125	8.99 11.55 12.17 12.08 12.43 12.22
+vscode	idle_pct	0.3	0.4 1.8 0.1 0.3 0.2 0.3
+vscode	exthost_mib	88	89 88 87 88 89 87
+vscode	quit_s	0.935	0.95 1.15 0.44 0.92 0.99 0.91
+vscode	peak_footprint_mib	1251.5	1187 1240 1265 1205 1287 1263
+vscode	peak_rss_mib	1990.5	1980 1994 1921 2009 1987 2020
+vscode	process_peaks_footprint_mib	1571.5	1537 1562 1594 1535 1622 1581
+vscode	process_peaks_rss_mib	2389	2374 2389 2383 2389 2394 2408
+vscode	footprint_mib	712	734 710 712 710 718 712
+vscode	rss_mib	1614.5	1618 1632 1558 1611 1135 1636
+vscode	pressure_level	1	1 1 1 1 1 1
+vscode	compressor_mib	8368	6910 5392 8539 8915 9313 8197
+vscode	swap_mib	2420	2428 2420 2420 2420 2420 2420
+vscode	load	10.8	13.5 9.9 11.7 7.9 16.7 5.8
+zed	extension_s
+zed	window_s	2.235	2.32 0.96 2.23 2.19 2.24 2.36
+zed	ready_s	3.775	3.80 3.40 5.06 4.40 3.44 3.75
+zed	cpu_s	4.025	4.85 2.95 3.91 4.14 4.51 3.03
+zed	idle_pct	0.45	0.3 0.4 0.2 0.5 0.5 0.5
+zed	exthost_mib	0	0 0 0 0 0 0
+zed	quit_s	0.29	0.27 0.44 0.29 0.29 0.29 0.29
+zed	peak_footprint_mib	187.5	186 209 186 211 188 187
+zed	peak_rss_mib	271	271 289 288 270 271 269
+zed	process_peaks_footprint_mib	355.5	429 281 420 384 327 253
+zed	process_peaks_rss_mib	596	728 468 720 625 567 382
+zed	footprint_mib	162.5	150 175 148 176 149 177
+zed	rss_mib	227.5	227 228 228 226 226 230
+zed	pressure_level	1	1 1 1 1 1 1
+zed	compressor_mib	8070.5	7010 5385 7941 8502 8273 8200
+zed	swap_mib	2420	2428 2420 2420 2420 2420 2420
+zed	load	15.15	12.8 17.5 51.3 6.3 59.4 5.5
+winc	extension_s
+winc	window_s	0.79	0.73 0.82 0.82 0.76 0.87 0.71
+winc	ready_s	1.08	1.56 1.04 1.05 1.26 1.11 0.94
+winc	cpu_s	0.755	0.85 0.69 0.73 0.87 0.77 0.74
+winc	idle_pct	0	0.0 0.0 0.0 0.0 0.0 0.0
+winc	exthost_mib	0	0 0 0 0 0 0
+winc	quit_s	0.11	0.14 0.14 0.06 0.08 0.14 0.06
+winc	peak_footprint_mib	86	89 86 86 83 87 86
+winc	peak_rss_mib	157	166 157 157 158 157 157
+winc	process_peaks_footprint_mib	88.5	91 88 87 85 89 89
+winc	process_peaks_rss_mib	158.5	167 158 158 159 159 158
+winc	footprint_mib	54.5	57 54 54 55 55 54
+winc	rss_mib	157	160 157 157 155 157 156
+winc	pressure_level	1	1 1 1 1 1 1
+winc	compressor_mib	8341.5	7220 5397 8537 8465 8690 8218
+winc	swap_mib	2420	2428 2420 2420 2420 2420 2420
+winc	load	8.45	13.9 8.5 8.4 7.1 10.7 7.6
+wu	extension_s
+wu	window_s	0.905	0.95 0.57 0.89 1.04 0.92 0.89
+wu	ready_s	2.81	2.72 2.37 2.90 9.14 4.31 2.69
+wu	cpu_s	4.975	4.81 5.11 4.50 12.82 5.65 4.84
+wu	idle_pct	0.2	0.2 0.1 0.1 0.2 0.2 0.3
+wu	exthost_mib	0	0 0 0 0 0 0
+wu	quit_s	0.12	0.16 0.12 0.12 0.15 0.12 0.12
+wu	peak_footprint_mib	225	226 228 224 220 230 222
+wu	peak_rss_mib	260.5	267 261 258 252 260 267
+wu	process_peaks_footprint_mib	350	349 358 342 1038 351 342
+wu	process_peaks_rss_mib	516	519 542 506 1575 513 502
+wu	footprint_mib	170.5	171 171 171 168 170 170
+wu	rss_mib	188	189 190 188 185 188 187
+wu	pressure_level	1	1 1 1 1 1 1
+wu	compressor_mib	8072	6879 6012 7907 8442 8636 8237
+wu	swap_mib	2420	2428 2420 2420 2420 2420 2420
+wu	load	10.6	11.3 9.9 96.9 7.8 219.3 9.7
+```
+
 ## RSCode 1.151.0.5
 
 Median of five measured runs per editor after one warm-up, on December 20, 2026, using an Apple M1 Max Mac Studio with 32 GiB of RAM and macOS 27.3. The locally packaged, ad-hoc-signed arm64 build from `fe776d60824`, VS Code 1.151.1, Zed 1.33.0, Winc 0.3.978 and Wu 1.8.0 opened the VS Code 1.151.0 checkout in rotation with separate profiles, AI features disabled and a warm file cache. `port/tools/perf/bench` measured each process tree for 90 seconds. One-minute load ranged from 13.3 to 84.1 under concurrent background activity on the host. Peak memory pressure level was 1.

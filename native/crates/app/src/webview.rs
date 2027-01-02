@@ -3,11 +3,13 @@
 //! WebView2 on Windows (`windows.rs`). Each `Native` creates, places and focuses its view and hands requests and
 //! messages to `Resources`; everything else is here.
 
-use std::cell::RefCell;
-use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use futures::channel::mpsc::UnboundedSender;
+use gpui::{AnyWindowHandle, Bounds, Pixels, Size, Window};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -32,6 +34,8 @@ pub use macos::{ClipView, Retained, View, place, supported};
 mod windows;
 #[cfg(target_os = "windows")]
 use windows::Native;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::MenuPaste;
 #[cfg(target_os = "windows")]
 pub use windows::{ClipView, Retained, View, place, supported};
 #[cfg(target_os = "linux")]
@@ -71,7 +75,7 @@ const HOST_SCHEME: &str = "vscode-webview";
 /// `window.origin` of the Electron workbench, which index.html hashes into the host name.
 const PARENT_ORIGIN: &str = "vscode-file://vscode-app";
 const MESSAGE_HANDLER: &str = "vscodeWebviewHost";
-/// WebKit blocks every http load in the https host page, loopback included, where Chromium lets loopback through (the
+/// WebKit blocks every http load in the secure host page, loopback included, where Chromium lets loopback through (the
 /// Simple Browser's dev servers). With `http` registered secure, these content rules block the rest: http stays loopback
 /// only. A rule ends at `(:port)?/` so `http://localhost:1@evil.com/` (a user name) does not match. WebView2 is Chromium.
 #[cfg(not(target_os = "windows"))]
@@ -87,13 +91,105 @@ const HTTP_LOOPBACK_ONLY_RULES: &str = r#"[
 /// `webview-ready` once the page handed over its port.
 #[derive(Debug)]
 pub struct WebviewEvent {
+    /// Identify the page that queued a report, even after its panel is recreated.
+    pub(crate) page_source: Option<WebviewInstance>,
     pub id: String,
-    /// Unique `Webview::instance_id` of the emitting webview, or `None` for synthetic headless-test events.
-    pub instance_id: Option<u64>,
     pub channel: String,
     pub data: Value,
     /// `load-resource` of a resource the disk does not hold: the workbench reads it through the file service.
     pub read: Option<ResourceRead>,
+}
+
+/// The script echoes the generation of its visible page. The native event carries a separate request id because
+/// another GPUI focus request can supersede the first one without changing the document or even the focused handle.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct PageFocus {
+    generation: Cell<u64>,
+    hidden: Cell<bool>,
+    read_focus: RefCell<Box<dyn Fn() -> u64>>,
+    queued: Cell<Option<PageFocusRequest>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+struct PageFocusRequest {
+    id: u64,
+    focus_generation: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PageFocus {
+    pub(crate) fn new(read_focus: impl Fn() -> u64 + 'static) -> Self {
+        Self { generation: Cell::new(0), hidden: Cell::new(false), read_focus: RefCell::new(Box::new(read_focus)), queued: Cell::new(None) }
+    }
+
+    fn set_focus_reader(&self, read_focus: impl Fn() -> u64 + 'static) {
+        *self.read_focus.borrow_mut() = Box::new(read_focus);
+    }
+
+    fn next_id() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // A newly created webview must not reuse the ids of a disposed one, even for the same panel.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn renew(&self) -> u64 {
+        let generation = Self::next_id();
+        self.generation.set(generation);
+        self.cancel();
+        generation
+    }
+
+    pub(crate) fn hide(&self) {
+        self.hidden.set(true);
+        self.cancel();
+    }
+
+    pub(crate) fn show(&self) -> Option<u64> {
+        self.hidden.replace(false).then(|| self.renew())
+    }
+
+    fn current(&self, generation: u64) -> bool {
+        generation != 0 && !self.hidden.get() && self.generation.get() == generation
+    }
+
+    /// Sample the owning window at the WebKit callback. Coalesce only until GPUI requests focus again.
+    fn queue(&self, generation: u64) -> Option<u64> {
+        if !self.current(generation) {
+            return None;
+        }
+        let focus_generation = (self.read_focus.borrow())();
+        if self.queued.get().is_some_and(|request| request.focus_generation == focus_generation) {
+            return None;
+        }
+        let id = Self::next_id();
+        self.queued.set(Some(PageFocusRequest { id, focus_generation }));
+        Some(id)
+    }
+
+    fn pending(&self, id: u64) -> bool {
+        self.queued.get().is_some_and(|request| request.id == id)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.queued.set(None);
+    }
+
+    pub(crate) fn take(&self, id: u64, focus_generation: u64) -> bool {
+        // A stale event (including a deferred one) cannot consume a newer request from the same document.
+        self.pending(id) && self.queued.take().is_some_and(|request| request.focus_generation == focus_generation)
+    }
+
+    /// The WKScriptMessageHandler's queue step in a GPUI test without WebKit.
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&self) -> u64 {
+        let generation = match self.generation.get() {
+            0 => self.renew(),
+            current => current,
+        };
+        self.queue(generation).expect("a new request from a visible page")
+    }
 }
 
 /// webviewElement.ts `loadResource` of an extension file system provider's resource: `respond` gets its bytes, or
@@ -101,6 +197,8 @@ pub struct WebviewEvent {
 pub struct ResourceRead {
     pub resource: files::Resource,
     pub respond: Box<dyn FnOnce(Option<Vec<u8>>)>,
+    #[cfg(windows)]
+    pub(crate) scope: Option<windows::ReadScope>,
 }
 
 impl std::fmt::Debug for ResourceRead {
@@ -110,14 +208,270 @@ impl std::fmt::Debug for ResourceRead {
 }
 
 pub struct Webview {
-    instance_id: u64,
     native: Native,
+    placement: OnceCell<Rc<Placement>>,
     resources: Rc<Resources>,
     /// Messages for the host page before it posted `webview-ready`, sent in order once it has.
     pending: Option<Vec<String>>,
 }
 
-static NEXT_WEBVIEW_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// One workbench overlay over native children. Either side can move while GPUI reuses the other's frame.
+/// Only live, placed children receive changes. GPUI draws its own views below the overlay itself.
+#[derive(Default)]
+pub(crate) struct Overlay {
+    bounds: Cell<Option<(AnyWindowHandle, Bounds<Pixels>)>>,
+    children: RefCell<Vec<Weak<Placement>>>,
+}
+
+/// Cache the coordinates the native child accepts. At fractional scale moving both rectangles
+/// together can change their physical offset even when their logical offset stays the same.
+#[derive(Clone, Copy, PartialEq)]
+struct OverlayHole {
+    #[cfg(target_os = "windows")]
+    physical: windows::PhysicalRect,
+    #[cfg(any(not(target_os = "windows"), test))]
+    logical: Bounds<Pixels>,
+}
+
+impl Overlay {
+    fn register(self: &Rc<Self>, target: PlacementTarget) -> Rc<Placement> {
+        let child = Rc::new(Placement {
+            target,
+            overlay: self.clone(),
+            frame: Cell::default(),
+            applied: Cell::default(),
+            #[cfg(any(target_os = "windows", test))]
+            retry: ClipRetry::default(),
+        });
+        if !DRAWN_BY_GPUI || cfg!(test) {
+            let mut children = self.children.borrow_mut();
+            children.retain(|child| child.strong_count() != 0);
+            children.push(Rc::downgrade(&child));
+        }
+        child
+    }
+
+    pub(crate) fn set(&self, window: &Window, bounds: Option<Bounds<Pixels>>, cx: &mut gpui::App) {
+        let next = bounds.map(|bounds| (window.window_handle(), bounds));
+        if self.bounds.replace(next) == next {
+            return;
+        }
+        self.children.borrow_mut().retain(|child| {
+            let Some(child) = child.upgrade() else { return false };
+            child.update_clip(window, cx);
+            true
+        });
+    }
+
+    /// The cutout in the native child's coordinates. For a scrolling page the child is its viewport.
+    fn hole(&self, window: &Window, frame: Bounds<Pixels>) -> Option<OverlayHole> {
+        let (owner, bounds) = self.bounds.get()?;
+        if owner != window.window_handle() {
+            return None;
+        }
+        #[cfg(any(not(target_os = "windows"), test))]
+        let logical = bounds.intersect(&frame);
+        #[cfg(not(target_os = "windows"))]
+        if logical.is_empty() {
+            return None;
+        }
+        Some(OverlayHole {
+            #[cfg(target_os = "windows")]
+            physical: windows::notification_cutout(window.scale_factor(), frame, bounds)?,
+            #[cfg(any(not(target_os = "windows"), test))]
+            logical: logical - frame.origin,
+        })
+    }
+}
+
+enum PlacementTarget {
+    Page(View),
+    Clip(View, Retained<ClipView>),
+    /// GPUI test windows have no native child. Record the mask at the platform boundary.
+    #[cfg(test)]
+    Recorded { reject: Cell<u8> },
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct ClipRetry {
+    failures: Cell<u8>,
+    queued: Cell<Option<AnyWindowHandle>>,
+}
+
+pub(crate) struct Placement {
+    target: PlacementTarget,
+    overlay: Rc<Overlay>,
+    frame: Cell<Option<(AnyWindowHandle, Bounds<Pixels>)>>,
+    applied: Cell<Option<(Size<Pixels>, OverlayHole, f32)>>,
+    #[cfg(any(target_os = "windows", test))]
+    retry: ClipRetry,
+}
+
+impl Placement {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn page(&self) -> Option<&View> {
+        if let PlacementTarget::Page(view) = &self.target { Some(view) } else { None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded(overlay: &Rc<Overlay>) -> Rc<Self> {
+        overlay.register(PlacementTarget::Recorded { reject: Cell::new(0) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn applied_hole(&self) -> Option<Bounds<Pixels>> {
+        self.applied.get().map(|(_, hole, _)| hole.logical)
+    }
+
+    pub(crate) fn hide_clip(&self) {
+        if let PlacementTarget::Clip(_, clip) = &self.target {
+            clip.hide();
+        }
+    }
+
+    pub(crate) fn place(self: &Rc<Self>, window: &mut Window, bounds: Bounds<Pixels>, cx: &mut gpui::App) {
+        if let PlacementTarget::Page(view) = &self.target {
+            place(view, window, bounds, cx);
+        }
+        self.placed(window, bounds, cx);
+    }
+
+    pub(crate) fn place_in_clip(self: &Rc<Self>, window: &mut Window, bounds: Bounds<Pixels>, frame: Bounds<Pixels>, hits: Vec<Bounds<Pixels>>, hole: Option<Bounds<Pixels>>, cx: &mut gpui::App) {
+        if let PlacementTarget::Clip(view, clip) = &self.target {
+            clip.place(view, window, bounds, frame, hits, hole, cx);
+            #[cfg(target_os = "macos")]
+            view.setHidden(false);
+        }
+        self.placed(window, bounds, cx);
+    }
+
+    fn placed(self: &Rc<Self>, window: &Window, frame: Bounds<Pixels>, cx: &mut gpui::App) {
+        if !DRAWN_BY_GPUI || cfg!(test) {
+            self.frame.set(Some((window.window_handle(), frame)));
+            self.update_clip(window, cx);
+        }
+    }
+
+    fn update_clip(self: &Rc<Self>, window: &Window, _cx: &mut gpui::App) {
+        let Some((owner, frame)) = self.frame.get() else { return };
+        if owner != window.window_handle() {
+            return;
+        }
+        let hole = self.overlay.hole(window, frame);
+        // A retained HWND can still belong to its old editor window. Clear its previous hole,
+        // without recording the other window's geometry as accepted.
+        #[cfg(target_os = "windows")]
+        let hole = hole.filter(|_| match &self.target {
+            PlacementTarget::Page(view) => view.belongs_to(window),
+            PlacementTarget::Clip(_, clip) => clip.belongs_to(window),
+            #[cfg(test)]
+            PlacementTarget::Recorded { .. } => true,
+        });
+        let next = hole.map(|hole| (frame.size, hole, window.scale_factor()));
+        #[cfg(target_os = "windows")]
+        let pending = matches!(&self.target, PlacementTarget::Clip(_, clip) if clip.pending_region());
+        #[cfg(not(target_os = "windows"))]
+        let pending = false;
+        if !pending && self.applied.get() == next {
+            #[cfg(any(target_os = "windows", test))]
+            self.retry.failures.set(0);
+            return;
+        }
+        #[cfg(any(target_os = "windows", test))]
+        if self.retry.failures.get() > 0 && self.retry.queued.get() == Some(owner) {
+            return;
+        }
+        if self.apply_clip(frame.size, hole) {
+            self.applied.set(next);
+            #[cfg(any(target_os = "windows", test))]
+            self.retry.failures.set(0);
+        } else {
+            #[cfg(any(target_os = "windows", test))]
+            self.retry_clip(window, _cx);
+        }
+    }
+
+    fn apply_clip(&self, _size: Size<Pixels>, _hole: Option<OverlayHole>) -> bool {
+        #[cfg(test)]
+        if let PlacementTarget::Recorded { reject } = &self.target {
+            let remaining = reject.get();
+            reject.set(remaining.saturating_sub(1));
+            return remaining == 0;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let (view, clip) = match &self.target {
+            PlacementTarget::Page(view) => (view, None),
+            PlacementTarget::Clip(view, clip) => (view, Some(&**clip)),
+            #[cfg(test)]
+            PlacementTarget::Recorded { .. } => unreachable!(),
+        };
+        #[cfg(target_os = "windows")]
+        return windows::clip_overlay(view, clip, _hole.map(|hole| hole.physical));
+        #[cfg(target_os = "macos")]
+        macos::clip_overlay(view, clip, _size, _hole.map(|hole| hole.logical));
+        #[cfg(not(target_os = "windows"))]
+        true
+    }
+
+    /// Retry the latest geometry directly, even when GPUI reuses the pane or the last toast has gone.
+    /// Three immediate attempts, then one timer at a time, as for a failed menu region.
+    #[cfg(any(target_os = "windows", test))]
+    fn retry_clip(self: &Rc<Self>, window: &Window, cx: &mut gpui::App) {
+        let failures = self.retry.failures.get().saturating_add(1);
+        self.retry.failures.set(failures);
+        let owner = window.window_handle();
+        if self.retry.queued.replace(Some(owner)) == Some(owner) {
+            return;
+        }
+        let child = Rc::downgrade(self);
+        let retry = move |window: &mut Window, cx: &mut gpui::App| {
+            let Some(child) = child.upgrade() else { return };
+            if child.retry.queued.get() == Some(owner) {
+                child.retry.queued.set(None);
+                if child.retry.failures.get() > 0 {
+                    child.update_clip(window, cx);
+                }
+            }
+        };
+        if failures <= 3 {
+            window.on_next_frame(retry);
+        } else {
+            let timer = cx.background_executor().timer(std::time::Duration::from_millis(150));
+            cx.spawn(async move |cx| {
+                timer.await;
+                let _ = owner.update(cx, |_, window, cx| retry(window, cx));
+            }).detach();
+        }
+    }
+}
+
+/// The opaque parts of an AppKit mask. The notebook find widget and a notification can overlap.
+#[cfg(any(target_os = "macos", test))]
+fn mask_parts(size: Size<Pixels>, holes: [Option<Bounds<Pixels>>; 2]) -> Vec<Bounds<Pixels>> {
+    use gpui::point;
+
+    let mut parts = vec![Bounds::new(Default::default(), size)];
+    for hole in holes.into_iter().flatten() {
+        let mut next = Vec::new();
+        for part in parts {
+            let cut = part.intersect(&hole);
+            if cut.is_empty() {
+                next.push(part);
+                continue;
+            }
+            let strips = [
+                Bounds::from_corners(part.origin, point(part.right(), cut.top())),
+                Bounds::from_corners(point(part.left(), cut.top()), cut.bottom_left()),
+                Bounds::from_corners(cut.top_right(), point(part.right(), cut.bottom())),
+                Bounds::from_corners(point(part.left(), cut.bottom()), part.bottom_right()),
+            ];
+            next.extend(strips.into_iter().filter(|strip| !strip.is_empty()));
+        }
+        parts = next;
+    }
+    parts
+}
 
 /// The host page and its sibling resources. A Windows checkout reads the copy patched by build-exthost.
 /// copyAppFiles puts that same copy in the Windows package at the usual path.
@@ -134,22 +488,68 @@ fn pre_dir_on(app_root: &Path, os: Os) -> PathBuf {
     root.join("src/vs/workbench/contrib/webview/browser/pre")
 }
 
+/// Panel handles survive recreation. A weak reference identifies one page without keeping it alive.
+#[derive(Clone, Debug)]
+pub(crate) struct WebviewInstance(std::rc::Weak<Resources>, #[cfg(windows)] windows::EventScope);
+
+impl WebviewInstance {
+    fn new(resources: &Rc<Resources>) -> Self {
+        Self(Rc::downgrade(resources), #[cfg(windows)] windows::EventScope::Child)
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+
+    #[cfg(windows)]
+    fn child(&self) -> Option<View> {
+        self.0.upgrade()?.child.get()?.upgrade()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn window(&self) -> Option<gpui::AnyWindowHandle> {
+        self.child()?.window()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn input_generation(&self) -> Option<u64> {
+        self.child().filter(|host| !host.is_closed()).map(|host| host.input_generation())
+    }
+
+    /// The controller can keep Resources alive after Native::drop. Check the actual child
+    /// and the event's document or focus at dispatch, including keys deferred by the keybinding service.
+    #[cfg(windows)]
+    pub(crate) fn current_for(&self, window: &gpui::Window) -> bool {
+        self.child().is_some_and(|host| host.belongs_to(window) && host.accepts_queued_event(&self.1))
+    }
+}
+
 impl Webview {
+    pub(crate) fn instance(&self) -> WebviewInstance {
+        WebviewInstance::new(&self.resources)
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn for_focus_test(id: &str, got_focus: Rc<std::cell::Cell<Option<u64>>>, keyboard: Rc<std::cell::Cell<bool>>) -> Self {
+        let native = Native::for_focus_test(got_focus, keyboard);
+        let resources = Rc::new(Resources::new(id, id, "", PathBuf::new(), Vec::new(), futures::channel::mpsc::unbounded().0));
+        let _ = resources.child.set(Rc::downgrade(&native.view()));
+        Self { native, placement: OnceCell::new(), resources, pending: None }
+    }
+
     /// A hidden webview over `window` loading the host page; `origin` is the webview's `this.origin`, the salt of its host name.
     pub fn new(window: &gpui::Window, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
-        let instance_id = NEXT_WEBVIEW_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let resources = Rc::new(Resources { id: id.to_string(), instance_id, pre_dir, roots: RefCell::new(roots), events });
-        let native = Native::new(window, resources.clone(), host_page_url(id, origin, extension_id));
-        Webview { instance_id, native, resources, pending: Some(Vec::new()) }
+        let resources = Rc::new(Resources::new(id, origin, extension_id, pre_dir, roots, events));
+        let native = Native::new(window, resources.clone(), resources.host_url.to_string());
+        Webview { native, placement: OnceCell::new(), resources, pending: Some(Vec::new()) }
     }
 
     /// `new`, drawn as an element of the window's content where GPUI composites native views (macOS): the body paints
     /// `element` in place of `place`, and the view has the keyboard while `focus_handle` is focused.
     #[allow(clippy::too_many_arguments, reason = "new's inputs and the App the element is made in")]
     pub fn new_element(window: &mut gpui::Window, cx: &mut gpui::App, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
-        let instance_id = NEXT_WEBVIEW_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let resources = Rc::new(Resources { id: id.to_string(), instance_id, pre_dir, roots: RefCell::new(roots), events });
-        let url = host_page_url(id, origin, extension_id);
+        let resources = Rc::new(Resources::new(id, origin, extension_id, pre_dir, roots, events));
+        let url = resources.host_url.to_string();
         #[cfg(target_os = "macos")]
         let native = Native::element(window, cx, resources.clone(), url);
         #[cfg(not(target_os = "macos"))]
@@ -157,12 +557,7 @@ impl Webview {
             let _ = cx;
             Native::new(window, resources.clone(), url)
         };
-        Webview { instance_id, native, resources, pending: Some(Vec::new()) }
-    }
-
-    /// Unique identity for this live `Webview` instance, distinguishing it from any replacement under the same handle.
-    pub fn instance_id(&self) -> u64 {
-        self.instance_id
+        Webview { native, placement: OnceCell::new(), resources, pending: Some(Vec::new()) }
     }
 
     /// The element that shows a webview made by `new_element` on macOS.
@@ -176,11 +571,22 @@ impl Webview {
     /// `webviewEditor.ts` `claimWebview`: the panel's editor moved to a group of another window (an auxiliary
     /// window's), and the element a webview made by `new_element` shows as only resolves in the window that made
     /// it. The element is rebuilt for `window` around the same native webview, so the panel's body draws in the
-    /// window it moved to instead of going blank. A no-op off macOS, where webviews are placed views.
+    /// window it moved to instead of going blank. Windows moves the child HWND and its observers together.
     pub fn reattach(&mut self, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
         #[cfg(target_os = "macos")]
-        return self.native.reattach(window, cx);
-        #[cfg(not(target_os = "macos"))]
+        {
+            let attached = self.native.reattach(window, cx);
+            if attached {
+                self.show_page();
+            }
+            attached
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = cx;
+            self.native.reattach(window)
+        }
+        #[cfg(target_os = "linux")]
         {
             let _ = (window, cx);
             true
@@ -200,15 +606,45 @@ impl Webview {
 
     /// `webviewElement.ts` `_send`: posts `{ channel, args }` on the host page's port.
     pub fn send(&mut self, channel: &str, data: Value) {
+        #[cfg(target_os = "windows")]
         if channel == "content" {
-            #[cfg(target_os = "linux")]
+            self.native.cancel_resource_reads();
+        }
+        // The message port replaces the iframe asynchronously. Retire a file input
+        // before any pending WebKit reply can reach the document being replaced.
+        #[cfg(target_os = "macos")]
+        if channel == "content" {
+            self.native.cancel_open_panel();
+        }
+        #[cfg(target_os = "linux")]
+        if channel == "content" {
             self.native.invalidate_pending_paste();
         }
-        let script = format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data);
+        #[cfg(target_os = "macos")]
+        if channel == "content"
+            && let Some(generation) = self.native.replace_page()
+        {
+            return self.post_script(format!("globalThis.__vscodeWebviewHost.post('content', globalThis.__vscodeSetPageFocus('{generation}', {data}))"));
+        }
+        self.post_script(format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data));
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn set_page_focus_generation(&mut self, generation: u64) {
+        self.post_script(format!("globalThis.__vscodeSetPageFocus('{generation}')"));
+    }
+
+    fn post_script(&mut self, script: String) {
         match &mut self.pending {
             Some(pending) => pending.push(script),
             None => self.native.evaluate(&script),
         }
+    }
+
+    /// Keep the test page's messages in the pre-ready queue so a test can observe real edits.
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn queued_scripts_for_test(&mut self) -> &[String] {
+        self.pending.get_or_insert_default()
     }
 
     /// The host page posted `webview-ready`: messages queued before go out now.
@@ -224,12 +660,35 @@ impl Webview {
     }
 
     pub fn set_local_resource_roots(&self, roots: Vec<files::Resource>) {
-        *self.resources.roots.borrow_mut() = roots;
+        #[cfg(target_os = "windows")]
+        {
+            if self.resources.roots.borrow().as_ref() == roots.as_slice() {
+                return;
+            }
+            self.native.cancel_resource_reads();
+        }
+        #[cfg(target_os = "linux")]
+        self.native.trust_resource_roots(&roots);
+        *self.resources.roots.borrow_mut() = roots.into();
     }
 
     /// The native view, for `place` from a paint callback.
     pub fn view(&self) -> View {
         self.native.view()
+    }
+
+    /// The native placement survives cached part frames but never keeps the webview alive through its overlay.
+    pub(crate) fn placement(&self, overlay: &Rc<Overlay>, clip: Option<&Retained<ClipView>>) -> Rc<Placement> {
+        self.placement.get_or_init(|| {
+            overlay.register(match clip {
+                Some(clip) => PlacementTarget::Clip(self.view(), clip.clone()),
+                None => PlacementTarget::Page(self.view()),
+            })
+        }).clone()
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.resources.id
     }
 
     pub fn hide(&self) {
@@ -242,10 +701,20 @@ impl Webview {
         self.send("focus", Value::Null);
     }
 
+    /// Dismissal may have failed to clear the native region twice. Leave focus recovery
+    /// to the next paint and consume this edit without posting it to the disabled child.
+    pub(crate) fn edit_from_menu(&mut self, command: &str) {
+        #[cfg(target_os = "windows")]
+        if self.native.menu_blocks_input() {
+            return;
+        }
+        self.edit_command(command);
+    }
+
     /// `webviewElement.ts` `cut`, `copy`, `paste`, `selectAll`, `undo`, `redo`. WebKit runs its own editing commands
     /// because enabling clipboard access for `execCommand` would grant it to every page in the view.
-    /// WebView2 handles paste shortcuts directly.
-    /// Paste from a menu still goes through `execCommand`, which WebView2 can reject.
+    /// WebView2 handles paste shortcuts directly. A Windows context menu has its own Paste action.
+    /// Dispatching an editing command alone must not synthesize a user gesture.
     pub fn edit_command(&mut self, command: &str) {
         self.native.take_keyboard();
         #[cfg(target_os = "windows")]
@@ -277,6 +746,14 @@ impl Webview {
 
     pub fn has_keyboard(&self) -> bool {
         self.native.has_keyboard()
+    }
+
+    /// Consume a WebView2 focus transition that a newer GPUI focus request has not superseded.
+    pub fn take_native_focus(&self, _window: &gpui::Window) -> bool {
+        #[cfg(target_os = "windows")]
+        return self.native.take_native_focus(_window);
+        #[cfg(not(target_os = "windows"))]
+        false
     }
 
     /// webviewFindWidget.ts `reveal`: the find widget over the host page's top right, its input focused. `styles` is
@@ -313,69 +790,150 @@ type Response = (u16, Vec<(&'static str, String)>, Vec<u8>);
 /// What one webview's request and message handlers answer with.
 struct Resources {
     id: String,
-    instance_id: u64,
+    /// The URL assigned to the native view, shared by its scheme and message handlers.
+    host_url: url::Url,
     /// src/vs/workbench/contrib/webview/browser/pre, the host page's files.
     pre_dir: PathBuf,
-    roots: RefCell<Vec<files::Resource>>,
+    roots: RefCell<Arc<[files::Resource]>>,
+    #[cfg(windows)]
+    child: std::cell::OnceCell<std::rc::Weak<windows::Host>>,
     /// Where host page messages go, and resources of extension file system providers are asked for.
     events: UnboundedSender<WebviewEvent>,
 }
 
 impl Resources {
+    fn new(id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
+        Self {
+            id: id.into(), host_url: host_page_url(id, origin, extension_id), pre_dir, roots: RefCell::new(roots.into()), events,
+            #[cfg(windows)]
+            child: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Custom schemes have opaque `url::Origin`s. Require the exact generated scheme and authority,
+    /// then a slash, before stripping the query and fragment. Keep the path literal on every platform.
+    fn host_path<'a>(&self, uri: &'a str) -> Option<&'a str> {
+        let path = uri.strip_prefix(&self.host_url[..url::Position::BeforePath])?;
+        path.strip_prefix('/')?.split(['?', '#']).next()
+    }
+
     /// A `{ channel, data }` text the bridge script posted to the native message handler.
-    fn receive(&self, text: &str) {
+    fn receive(self: &Rc<Self>, text: &str) {
         if let Some(mut event) = host_message(&self.id, text) {
-            event.instance_id = Some(self.instance_id);
+            #[cfg(windows)]
+            {
+                let mut source = WebviewInstance::new(self);
+                // Standalone Resources in protocol tests have no native child.
+                if let Some(child) = self.child.get() {
+                    let Some(scope) = child.upgrade().and_then(|host| host.event_scope(&event.channel)) else { return };
+                    source.1 = scope;
+                }
+                event.page_source = Some(source);
+            }
+            #[cfg(not(windows))]
+            if matches!(event.channel.as_str(), "did-context-menu" | "did-focus") {
+                event.page_source = Some(WebviewInstance::new(self));
+            }
             let _ = self.events.unbounded_send(event);
         }
     }
 
-    /// Serves a file from `pre/` for the `vscode-webview://` host page.
-    fn read_host_file(&self, path: &str) -> Response {
-        let name = path.trim_start_matches('/');
-        // `join` puts a drive (`C:/`) or UNC path in place of pre_dir: only plain names stay inside it.
-        let inside = Path::new(name).components().all(|component| matches!(component, Component::Normal(_)));
-        let file = self.pre_dir.join(name);
-        match inside.then(|| std::fs::read(&file)) {
-            Some(Ok(bytes)) => (200, vec![("Content-Type", mime_type(&file).to_string())], bytes),
-            _ => (404, Vec::new(), Vec::new()),
+    /// platform/webview/electron-main/webviewProtocolProvider.ts `validWebviewFilePaths`.
+    /// Never join a decoded path, a drive or a nested name to the host page directory.
+    fn host_file(&self, method: &str, uri: &str) -> Result<PathBuf, u16> {
+        if method != "GET" {
+            return Err(405);
+        }
+        let Some(name @ ("index.html" | "fake.html" | "service-worker.js")) = self.host_path(uri) else {
+            return Err(404);
+        };
+        Ok(self.pre_dir.join(name))
+    }
+
+    #[cfg(any(not(target_os = "windows"), test))]
+    fn serve_host(&self, method: &str, uri: &str) -> Response {
+        match self.host_file(method, uri) {
+            Ok(file) => read_host_file(&file),
+            Err(status) => (status, Vec::new(), Vec::new()),
         }
     }
 
-    /// What the service worker answers upstream: the `vscode-webview://` host page's files, and `https` resources as
+    /// What the service worker answers upstream: `https` resources as
     /// webviewElement.ts `loadResource` with resourceLoading.ts `loadLocalResource` read them, a `file` one here,
     /// another scheme's through the workbench's file service, where extension file system providers answer. `respond`
     /// gets the answer now or once the file service read it; `false` for another host, which goes to the network.
+    #[cfg(any(not(target_os = "windows"), test))]
     fn serve(&self, scheme: &str, host: &str, path: &str, query: &str, range: Option<String>, respond: impl FnOnce(Response) + 'static) -> bool {
-        if scheme == HOST_SCHEME {
-            respond(self.read_host_file(path));
-            return true;
+        match self.plan_serve(scheme, host, path, query, range, respond) {
+            ServePlan::Unhandled => false,
+            ServePlan::Handled => true,
+            ServePlan::File { file, respond } => {
+                respond(file.read(|| true));
+                true
+            }
         }
+    }
+
+    /// Do not canonicalize here. On Windows both realpath checks and the read run off the UI thread.
+    fn plan_serve<F: FnOnce(Response) + 'static>(&self, scheme: &str, host: &str, path: &str, query: &str, range: Option<String>, respond: F) -> ServePlan<F> {
         if scheme != "https" || !is_subdomain(host, RESOURCE_AUTHORITY) {
-            return false;
+            return ServePlan::Unhandled;
         }
         let Some(resource) = resource_uri(host, path, query) else {
             respond((404, Vec::new(), Vec::new()));
-            return true;
+            return ServePlan::Handled;
         };
+        if resource.scheme == "file" {
+            let file = ResourceFile { resource, roots: self.roots.borrow().clone(), range };
+            return ServePlan::File { file, respond };
+        }
         if !is_contained(&resource, &self.roots.borrow()) {
             respond((401, Vec::new(), Vec::new()));
-            return true;
-        }
-        if resource.scheme == "file" {
-            let bytes = std::fs::read(crate::uri::fs_path(&resource.scheme, &resource.authority, &resource.path)).ok();
-            respond(resource_response(&resource.path, bytes, range.as_deref()));
-            return true;
+            return ServePlan::Handled;
         }
         let path = resource.path.clone();
         let respond = Box::new(move |bytes: Option<Vec<u8>>| respond(resource_response(&path, bytes, range.as_deref())));
-        let read = ResourceRead { resource, respond };
-        let _ = self.events.unbounded_send(WebviewEvent { id: self.id.clone(), instance_id: Some(self.instance_id), channel: "load-resource".into(), data: Value::Null, read: Some(read) });
-        true
+        let read = ResourceRead {
+            resource, respond,
+            #[cfg(windows)]
+            scope: self.child.get().and_then(std::rc::Weak::upgrade).map(|child| child.read_scope(true)),
+        };
+        let _ = self.events.unbounded_send(WebviewEvent { page_source: None, id: self.id.clone(), channel: "load-resource".into(), data: Value::Null, read: Some(read) });
+        ServePlan::Handled
     }
 }
 
-/// The standard reason phrase of a status `Resources::serve` answers with; 405 is the Linux proxy's other answer.
+enum ServePlan<F> {
+    Unhandled,
+    Handled,
+    File { file: ResourceFile, respond: F },
+}
+
+struct ResourceFile {
+    resource: files::Resource,
+    roots: Arc<[files::Resource]>,
+    range: Option<String>,
+}
+
+impl ResourceFile {
+    fn read(self, current: impl Fn() -> bool) -> Response {
+        let resource = self.resource;
+        if !current() || !is_contained(&resource, &self.roots) || !current() {
+            return (401, Vec::new(), Vec::new());
+        }
+        let bytes = std::fs::read(crate::uri::fs_path(&resource.scheme, &resource.authority, &resource.path)).ok();
+        resource_response(&resource.path, bytes, self.range.as_deref())
+    }
+}
+
+fn read_host_file(file: &Path) -> Response {
+    match std::fs::read(file) {
+        Ok(bytes) => (200, vec![("Content-Type", mime_type(file).to_string())], bytes),
+        Err(_) => (404, Vec::new(), Vec::new()),
+    }
+}
+
+/// The standard reason phrase for responses from `Resources::serve_host` and `Resources::serve`.
 #[cfg(not(target_os = "macos"))]
 fn reason(status: u16) -> &'static str {
     match status {
@@ -391,12 +949,19 @@ fn is_subdomain(host: &str, site: &str) -> bool {
     host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.'))
 }
 
-/// Compare the sender with the `vscode-webview:` origin assigned to this webview by `host_page_url`.
-/// `url::Url::origin()` returns a fresh `Origin::Opaque` on every parse of a non-special scheme, so compare the
-/// scheme, host and port directly.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn is_host_page(expected: &url::Url, sender: &str) -> bool {
-    url::Url::parse(sender).is_ok_and(|url| url.scheme() == HOST_SCHEME && url.host_str().is_some() && url.host_str() == expected.host_str() && url.port() == expected.port())
+/// Panels of the same extension and view type share an origin. Match the serialized URL from
+/// `host_page_url` through the query (including id and mountId). A fragment stays in the same document.
+fn is_host_page(expected: &url::Url, actual: &str) -> bool {
+    actual.split_once('#').map_or(actual, |(page, _)| page) == &expected[..url::Position::AfterQuery]
+}
+
+/// WebView2 reports the requester's origin separately from the active top-level document.
+/// An origin shared with another panel is never enough to identify the latter.
+#[cfg(any(target_os = "windows", test))]
+fn allows_clipboard_read(page: &url::Url, document: &str, requester: &str, user_initiated: bool, focused: bool) -> bool {
+    let origin = &page[..url::Position::BeforePath];
+    user_initiated && focused && is_host_page(page, document)
+        && (requester == origin || requester.strip_prefix(origin) == Some("/") || is_host_page(page, requester))
 }
 
 /// base/browser/iframe.ts `parentOriginHash`: SHA-256 of `{"parentOrigin":…,"salt":…}` in base 32, 52 digits.
@@ -430,22 +995,16 @@ fn query_escape(value: &str) -> String {
     out
 }
 
-/// The scheme (`https` or `vscode-webview`), lowercase host, and percent-decoded path and query of a webview URL,
-/// as NSURL's `scheme`, `host`, `path` and `query` give them to macos.rs.
+/// The lowercase host and decoded path and query of an HTTPS resource, as NSURL gives them to macos.rs.
+/// A host file must go to `Resources::serve_host` with its original URL.
 #[cfg(any(target_os = "windows", test))]
-fn webview_url_parts(url: &str) -> Option<(&'static str, String, String, String)> {
-    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
-        ("https", rest)
-    } else if let Some(rest) = url.strip_prefix("vscode-webview://") {
-        (HOST_SCHEME, rest)
-    } else {
-        return None;
-    };
+fn webview_url_parts(url: &str) -> Option<(String, String, String)> {
+    let rest = url.strip_prefix("https://")?;
     let rest = rest.split_once('#').map_or(rest, |(rest, _)| rest);
     let (host, target) = rest.find(['/', '?']).map_or((rest, ""), |index| rest.split_at(index));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let path = if path.is_empty() { "/" } else { path };
-    Some((scheme, host.to_ascii_lowercase(), crate::uri::percent_decode(path), crate::uri::percent_decode(query)))
+    Some((host.to_ascii_lowercase(), crate::uri::percent_decode(path), crate::uri::percent_decode(query)))
 }
 
 /// The resource an `asWebviewUri` URL names, `https://{scheme}+{authority}.vscode-resource.vscode-cdn.net{path}`,
@@ -454,6 +1013,26 @@ pub fn resource_uri(host: &str, decoded_path: &str, decoded_query: &str) -> Opti
     let authority = host.strip_suffix(RESOURCE_AUTHORITY)?.strip_suffix('.')?;
     let (scheme, encoded_authority) = authority.split_once('+')?;
     Some(files::Resource { scheme: scheme.to_owned(), authority: decode_authority(encoded_authority), path: decoded_path.to_owned(), query: decoded_query.to_owned() })
+}
+
+/// The host `asWebviewUri` gives a resource of `root`, lowercase as WebKit sends it: `{scheme}+{authority}` with the
+/// authority as webview.ts `encodeAuthority` writes it, under RESOURCE_AUTHORITY.
+#[cfg(any(target_os = "linux", test))]
+pub fn resource_host(root: &files::Resource) -> String {
+    format!("{}+{}.{RESOURCE_AUTHORITY}", root.scheme, encode_authority(&root.authority)).to_ascii_lowercase()
+}
+
+/// webview.ts `encodeAuthority`: an ASCII letter or digit stays, any other UTF-16 code unit is `-` and four hex digits.
+#[cfg(any(target_os = "linux", test))]
+fn encode_authority(authority: &str) -> String {
+    let mut encoded = String::with_capacity(authority.len());
+    for unit in authority.encode_utf16() {
+        match char::from_u32(unit.into()).filter(char::is_ascii_alphanumeric) {
+            Some(character) => encoded.push(character),
+            None => encoded.push_str(&format!("-{unit:04x}")),
+        }
+    }
+    encoded
 }
 
 /// webview.ts `decodeAuthority`: each `-` and four hex digits is the character of that code.
@@ -517,9 +1096,30 @@ fn is_contained_on(resource: &files::Resource, roots: &[files::Resource], window
         return false;
     }
     match (std::fs::canonicalize(&path), std::fs::canonicalize(fs_path(root))) {
-        (Ok(real), Ok(real_root)) => real.starts_with(real_root),
+        (Ok(real), Ok(real_root)) => resolved_path_is_contained(&real, &real_root),
         _ => true,
     }
+}
+
+/// Windows may canonicalize one drive path with the extended prefix and one without.
+/// Compare the remaining components exactly, including on case-sensitive directories.
+fn resolved_path_is_contained(real: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        fn drive(path: &Path) -> Option<(u8, &Path)> {
+            let mut components = path.components();
+            let Component::Prefix(prefix) = components.next()? else { return None };
+            let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return None };
+            Some((letter, components.as_path()))
+        }
+
+        if let (Some((drive, path)), Some((root_drive, directory))) = (drive(real), drive(root)) {
+            return drive == root_drive && path.starts_with(directory);
+        }
+    }
+    real.starts_with(root)
 }
 
 /// platform/webview/common/mimeTypes.ts `getWebviewContentMimeType`.
@@ -574,7 +1174,7 @@ pub fn mime_type(path: &Path) -> &'static str {
 }
 
 /// The host page's URL, with the query webviewElement.ts `_initElement` gives the iframe.
-fn host_page_url(id: &str, origin: &str, extension_id: &str) -> String {
+fn host_page_url(id: &str, origin: &str, extension_id: &str) -> url::Url {
     let params = [
         ("id", id),
         ("parentId", "1"),
@@ -588,15 +1188,19 @@ fn host_page_url(id: &str, origin: &str, extension_id: &str) -> String {
         ("disableServiceWorker", "true"),
     ];
     let query: Vec<String> = params.iter().map(|(key, value)| format!("{key}={}", query_escape(value))).collect();
-    format!("{HOST_SCHEME}://{}/index.html?{}", parent_origin_hash(PARENT_ORIGIN, origin), query.join("&"))
+    url::Url::parse(&format!("{HOST_SCHEME}://{}/index.html?{}", parent_origin_hash(PARENT_ORIGIN, origin), query.join("&"))).expect("generated webview URL")
 }
 
 /// A `{ channel, data }` the bridge script posted to the native message handler, as the event of webview `id`.
 fn host_message(id: &str, text: &str) -> Option<WebviewEvent> {
     let Ok(Value::Object(mut message)) = serde_json::from_str(text) else { return None };
     let channel = message.remove("channel").and_then(|channel| channel.as_str().map(str::to_string)).unwrap_or_default();
+    // Only the macOS element's separate, main-frame-only focus handler can originate this event.
+    if channel == "request-focus" {
+        return None;
+    }
     let data = message.remove("data").unwrap_or(Value::Null);
-    Some(WebviewEvent { id: id.to_string(), instance_id: None, channel, data, read: None })
+    Some(WebviewEvent { page_source: None, id: id.to_string(), channel, data, read: None })
 }
 
 /// The answer to a resource load: 404 when the read failed, else the bytes or the byte range asked for.
@@ -635,10 +1239,11 @@ pub fn theme_data(theme: &Theme, theme_label: &str, editor: &Value, underline_li
     let font_size = editor["fontSize"].as_f64().filter(|size| *size != 0.).unwrap_or(12.);
     styles.insert("vscode-editor-font-size".into(), json!(format!("{font_size}px")));
     styles.insert("text-link-decoration".into(), json!(if underline_links { "underline" } else { "none" }));
-    for id in include_str!("webview/color_ids.txt").lines() {
+    // `getColorRegistry().getColors()`: the core colors and those that extensions contribute.
+    for id in include_str!("webview/color_ids.txt").lines().chain(theme.extension_color_ids()) {
         if let Some(color) = theme.color(id) {
-            // colorUtils.ts `asCssVariableName`: every dot.
-            styles.insert(format!("vscode-{}", id.replace('.', "-")), json!(css_color(color)));
+            // Only the first dot, unlike `asCssVariableName`: GitLens reads `--vscode-gitlens-decorations\.branchAheadForegroundColor`.
+            styles.insert(format!("vscode-{}", id.replacen('.', "-", 1)), json!(css_color(color)));
         }
     }
     for (id, value) in SIZES {
@@ -739,9 +1344,13 @@ const SIZES: [(&str, &str); 49] = [
 /// Extension messages travel as extHostWebviewMessaging.ts serializes them: JSON text with
 /// `$$vscode_array_buffer_reference$$` objects, the ArrayBuffers beside it as base64. `edit_context.js` adds the
 /// EditContext WebKit lacks to the extension frames, and Chromium's `isComposing` on an IME commit's keydown.
+/// `highlight_style.js` keeps CSS custom highlights from slowing WebKit's paints down.
 const BRIDGE_SCRIPT: &str = concat!(
     r#"(() => {
   const native = window.webkit.messageHandlers.vscodeWebviewHost;
+  const send = native.postMessage.bind(native);
+  // Only WebKitGTK wraps this script in a closure with a per-view token.
+  const post = typeof webviewBridgeToken === 'undefined' ? send : text => send(webviewBridgeToken + text);
   const viewTypes = [, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array];
   const toBase64 = buffer => {
     const bytes = new Uint8Array(buffer);
@@ -789,12 +1398,24 @@ const BRIDGE_SCRIPT: &str = concat!(
     }
     port = transfer[0];
     port.onmessage = e => {
+      // The page already received keyup. Only did-keydown feeds the workbench's keybindings.
+      if (e.data.channel === 'did-keyup') {
+        return;
+      }
       const { channel, data } = e.data;
-      native.postMessage(JSON.stringify({ channel, data: channel === 'onmessage' ? serialize(data.message) : data }));
+      // webviewElement.ts relays mouse activity to the outer DOM window. GPUI has no listener for it.
+      if (channel === 'did-mouse-move') {
+        return;
+      }
+      post(JSON.stringify({ channel, data: channel === 'onmessage' ? serialize(data.message) : data }));
     };
-    native.postMessage(JSON.stringify({ channel: 'webview-ready', data: message.data }));
+    post(JSON.stringify({ channel: 'webview-ready', data: message.data }));
   };
   globalThis.__vscodeWebviewHost = {
+    findHidden: () => post('{"channel":"find-hidden","data":null}'),
+    findFocus: focused => post(focused
+      ? '{"channel":"find-focus","data":{"focused":true}}'
+      : '{"channel":"find-focus","data":{"focused":false}}'),
     post: (channel, args) => {
       if (channel !== 'message') {
         port.postMessage({ channel, args });
@@ -806,7 +1427,8 @@ const BRIDGE_SCRIPT: &str = concat!(
   };
 })();
 "#,
-    include_str!("webview/edit_context.js")
+    include_str!("webview/edit_context.js"),
+    include_str!("webview/highlight_style.js")
 );
 
 /// `Webview::save_selection` in the host page: the content frame (index.html's `active-frame`, same origin) keeps a
@@ -843,8 +1465,7 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
     setTheme(globalThis.__vscodeFind.wrapper);
     return globalThis.__vscodeFind;
   }
-  const native = window.webkit.messageHandlers.vscodeWebviewHost;
-  const post = (channel, data) => native.postMessage(JSON.stringify({ channel, data }));
+  const { findHidden, findFocus } = globalThis.__vscodeWebviewHost;
   const style = document.createElement('style');
   style.textContent = `
     .simple-find-part-wrapper { overflow: hidden; z-index: 10; position: absolute; top: 0; right: 18px; max-width: calc(100% - 28px - 28px - 8px); pointer-events: none; padding: 0 10px 10px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
@@ -931,7 +1552,7 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
       part.classList.remove('visible-transition');
       setTimeout(() => part.classList.contains('visible-transition') || part.classList.remove('visible'), 200);
       started = false;
-      post('find-hidden', null);
+      findHidden();
     },
     find(previous) {
       search(previous);
@@ -953,8 +1574,8 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
       updateButtons(false);
     }
   });
-  part.addEventListener('focusin', () => post('find-focus', { focused: true }));
-  part.addEventListener('focusout', () => post('find-focus', { focused: false }));
+  part.addEventListener('focusin', () => findFocus(true));
+  part.addEventListener('focusout', () => findFocus(false));
   // Runs before index.html's keydown listener: the widget's own keys stay in the page; the others go on to the
   // workbench as the host page forwards them.
   window.addEventListener('keydown', e => {
@@ -982,16 +1603,176 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn notifications_retry_the_latest_region_on_a_cached_page_even_after_dismissal(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, size};
+        use std::time::Duration;
+
+        let cx = cx.add_empty_window();
+        let overlay = Rc::new(Overlay::default());
+        let page = Placement::recorded(&overlay);
+        let PlacementTarget::Recorded { reject } = &page.target else { unreachable!() };
+        let frame = Bounds::new(point(px(10.), px(20.)), size(px(500.), px(400.)));
+        let first = Bounds::new(point(px(150.), px(300.)), size(px(350.), px(100.)));
+        let latest = Bounds::new(point(px(150.), px(30.)), first.size);
+        cx.update(|window, cx| {
+            page.place(window, frame, cx);
+            reject.set(4);
+            overlay.set(window, Some(first), cx);
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        assert_eq!(page.applied_hole(), None, "a rejected write is never cached");
+        assert_eq!(page.retry.failures.get(), 4);
+        cx.update(|window, cx| overlay.set(window, Some(latest), cx));
+        assert_eq!(page.applied_hole(), None, "only one delayed retry is outstanding");
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(page.applied_hole(), Some(latest - frame.origin));
+
+        reject.set(1);
+        cx.update(|window, cx| overlay.set(window, None, cx));
+        assert_eq!(page.applied_hole(), Some(latest - frame.origin));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(page.applied_hole(), None);
+        assert_eq!(page.retry.failures.get(), 0);
+        assert!(page.retry.queued.get().is_none());
+    }
+
     #[test]
-    fn host_messages_use_the_origin_assigned_to_the_view() {
+    fn notifications_and_notebook_find_leave_the_rest_of_the_clip_visible() {
+        use gpui::{point, px, size};
+        let clip = size(px(120.), px(100.));
+        let find = Bounds::new(point(px(70.), px(0.)), size(px(50.), px(35.)));
+        let toast = Bounds::new(point(px(50.), px(20.)), size(px(60.), px(60.)));
+        for holes in [[Some(find), Some(toast)], [Some(find), None], [None, Some(toast)], [None, None]] {
+            let parts = mask_parts(clip, holes);
+            for x in 0..120 {
+                for y in 0..100 {
+                    let p = point(px(x as f32 + 0.5), px(y as f32 + 0.5));
+                    let visible = !holes.iter().flatten().any(|hole| hole.contains(&p));
+                    assert_eq!(parts.iter().filter(|part| part.contains(&p)).count(), usize::from(visible), "{p:?} with {holes:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recreated_page_with_same_panel_handle_does_not_own_the_menu() {
+        let page = || Rc::new(Resources::new("h1", "salt", "extension", PathBuf::new(), Vec::new(), futures::channel::mpsc::unbounded().0));
+        let (events, mut queue) = futures::channel::mpsc::unbounded();
+        let original = Rc::new(Resources::new("h1", "salt", "extension", PathBuf::new(), Vec::new(), events));
+        original.receive(r#"{"channel":"did-context-menu"}"#);
+        original.receive(r#"{"channel":"did-focus"}"#);
+        let owner = queue.try_recv().unwrap().page_source.unwrap();
+        let focus = queue.try_recv().unwrap().page_source.unwrap();
+        assert!(focus.matches(&owner));
+        assert!(owner.matches(&WebviewInstance::new(&original)));
+        drop(original);
+        let replacement = page();
+        assert!(!owner.matches(&WebviewInstance::new(&replacement)));
+    }
+
+    #[test]
+    fn the_host_message_channel_cannot_request_webview_focus() {
+        assert!(host_message("panel", r#"{"channel":"request-focus","data":1}"#).is_none());
+        let message = host_message("panel", r#"{"channel":"onmessage","data":{"channel":"request-focus"}}"#).unwrap();
+        assert_eq!(message.channel, "onmessage");
+    }
+
+    #[test]
+    fn a_webview_focus_request_belongs_to_one_visible_page() {
+        let page = PageFocus::new(|| 0);
+        assert!(page.queue(0).is_none());
+        let first = page.renew();
+        let original = page.queue(first).unwrap();
+        assert!(!page.take(first, 0), "a generation alone is not a request");
+        assert!(page.queue(first).is_none(), "coalesce repeated focus calls");
+        assert_eq!(page.show(), None, "another frame of the same page");
+        assert!(page.pending(original), "routing to another window leaves the request pending");
+        page.hide();
+        assert!(!page.pending(original));
+        assert!(page.queue(first).is_none());
+        let hidden = page.renew();
+        assert!(page.queue(hidden).is_none(), "receiving content leaves a hidden page hidden");
+        let shown = page.show().unwrap();
+        assert!(page.queue(hidden).is_none(), "a message sent before the reveal");
+        let current = page.queue(shown).unwrap();
+        assert!(!page.take(original, 0), "hiding even a retained page invalidates the request");
+        assert!(page.take(current, 0), "the stale request did not consume the new one");
+        assert!(!page.take(current, 0));
+        let before_replacement = page.queue(shown).unwrap();
+        let content = page.renew();
+        assert!(!page.take(before_replacement, 0), "replacement content");
+        assert!(page.queue(shown).is_none(), "a late message from the old script");
+        let deferred = page.queue(content).unwrap();
+        assert!(page.pending(deferred));
+        page.hide();
+        page.set_focus_reader(|| 42);
+        let attached = page.show().unwrap();
+        assert!(!page.take(deferred, 0), "reattached before deferred focus");
+        let moved = page.queue(attached).unwrap();
+        assert!(page.take(moved, 42), "the callback reads the new window's focus counter");
+        let disposed = page.queue(attached).unwrap();
+        let recreated = PageFocus::new(|| 42);
+        let fresh = recreated.renew();
+        let request = recreated.queue(fresh).unwrap();
+        assert!(!recreated.take(disposed, 42), "the panel id was reused");
+        assert!(recreated.take(request, 42));
+    }
+
+    #[test]
+    fn clipboard_read_requires_a_focused_gesture_in_the_assigned_webview() {
         let page = host_page_url("view", "salt", "extension");
-        let expected = url::Url::parse(&page).unwrap();
-        assert!(is_host_page(&expected, &page));
-        assert!(!is_host_page(&expected, &host_page_url("other", "other-salt", "extension")));
-        assert!(!is_host_page(&expected, &page.replace("vscode-webview:", "https:")));
-        assert!(!is_host_page(&expected, &page.replace("vscode-webview:", "http:")));
-        assert!(!is_host_page(&expected, &page.replace("/index.html", ":8443/index.html")));
-        assert!(!is_host_page(&expected, "about:blank"));
+        let document = page.as_str();
+        let origin = &page[..url::Position::BeforePath];
+        let sibling = host_page_url("other", "salt", "extension");
+        assert_eq!(&sibling[..url::Position::BeforePath], origin);
+        assert!(allows_clipboard_read(&page, document, origin, true, true));
+        assert!(allows_clipboard_read(&page, &format!("{document}#section"), &format!("{origin}/"), true, true));
+        assert!(allows_clipboard_read(&page, document, document, true, true));
+        assert!(!allows_clipboard_read(&page, document, origin, false, true));
+        assert!(!allows_clipboard_read(&page, document, origin, true, false));
+        for other in [
+            sibling.to_string(), host_page_url("view", "other-salt", "extension").to_string(),
+            document.replace("/index.html", "/other.html"), document.replace("/index.html", "/a/../index.html"),
+            format!("{origin}/index.html"), format!("{origin}:8443"), format!("{origin}.example.org"),
+            origin.replace("://", "://user@"), "about:blank".into(),
+        ] {
+            assert!(!allows_clipboard_read(&page, &other, origin, true, true), "document {other}");
+            assert!(!allows_clipboard_read(&page, document, &other, true, true), "requester {other}");
+        }
+    }
+
+    #[test]
+    fn host_messages_require_the_page_assigned_to_the_view() {
+        let expected = host_page_url("view", "salt", "extension");
+        let page = expected.as_str();
+        let accepts = |sender: &str| is_host_page(&expected, sender);
+        assert!(accepts(page));
+        assert!(accepts(&format!("{page}#top")));
+        assert!(!accepts(host_page_url("other", "salt", "extension").as_str()));
+        assert!(!accepts(host_page_url("view", "other-salt", "extension").as_str()));
+        assert!(!accepts(&expected[..url::Position::AfterPath]));
+        assert!(!accepts(&page.replace("id=view&", "")));
+        assert!(!accepts(&page.replace("mountId=view", "mountId=other")));
+        assert!(!accepts(&format!("{page}&id=other")));
+        assert!(!accepts(&page.replace("vscode-webview:", "https:")));
+        assert!(!accepts(&page.replace("vscode-webview:", "http:")));
+        assert!(!accepts(&page.replace("://", "://user@")));
+        for suffix in [":8443/index.html", ".example.org/index.html", "@example.org/index.html", "/fake.html", "/service-worker.js", "/%69ndex.html", "/./index.html", "//index.html"] {
+            assert!(!accepts(&page.replace("/index.html", suffix)), "{suffix}");
+        }
+        assert!(!accepts("about:blank"));
+    }
+
+    #[test]
+    fn host_messages_keep_escaped_query_delimiters_in_the_id() {
+        let expected = host_page_url("view #&/é", "salt", "extension");
+        assert!(expected.as_str().contains("?id=view%20%23%26%2F%C3%A9&"));
+        assert!(is_host_page(&expected, &format!("{expected}#anchor")));
+        assert!(!is_host_page(&expected, &expected.as_str().replace("%23", "#")));
     }
 
     #[test]
@@ -1009,6 +1790,21 @@ mod tests {
         assert_eq!(pre_dir_on(package, Os::Windows), package.join(pre));
         for os in [Os::Macintosh, Os::Linux] {
             assert_eq!(pre_dir_on(checkout, os), checkout.join(pre));
+        }
+    }
+
+    #[test]
+    fn a_root_s_resource_host_is_the_one_as_webview_uri_gives_its_resources() {
+        let resource = |scheme: &str, authority: &str, path: &str| files::Resource { scheme: scheme.into(), authority: authority.into(), path: path.into(), query: String::new() };
+        assert_eq!(resource_host(&resource("file", "", "/w")), "file+.vscode-resource.vscode-cdn.net");
+        assert_eq!(resource_host(&resource("memfs", "my-host", "/")), "memfs+my-002dhost.vscode-resource.vscode-cdn.net");
+        assert_eq!(resource_host(&resource("vscode-remote", "wsl+x", "/")), "vscode-remote+wsl-002bx.vscode-resource.vscode-cdn.net");
+        // A code unit past ASCII, and each half of a surrogate pair, as `charCodeAt` gives them.
+        assert_eq!(resource_host(&resource("memfs", "é😀", "/")), "memfs+-00e9-d83d-de00.vscode-resource.vscode-cdn.net");
+        // resource_uri reads the root back from its host.
+        for root in [resource("file", "", "/w"), resource("memfs", "my-host", "/a"), resource("vscode-remote", "wsl+x", "/a")] {
+            let back = resource_uri(&resource_host(&root), &root.path, "").expect("a resource host");
+            assert_eq!((back.scheme, back.authority), (root.scheme, root.authority));
         }
     }
 
@@ -1045,25 +1841,40 @@ mod tests {
             std::fs::create_dir_all(folder).unwrap();
         }
         std::fs::write(pre_dir.join("index.html"), "host").unwrap();
+        std::fs::write(pre_dir.join("fake.html"), "frame").unwrap();
+        std::fs::write(pre_dir.join("service-worker.js"), "worker").unwrap();
         std::fs::write(pre_dir.join("a..b.js"), "dots").unwrap();
         std::fs::write(root.join("a.png"), "inside").unwrap();
         std::fs::write(outside.join("secret"), "secret").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("secret"), root.join("link")).unwrap();
         let (events, _receiver) = futures::channel::mpsc::unbounded();
-        let resources = Resources { id: "1".into(), instance_id: 1, pre_dir, roots: RefCell::new(file_roots(std::slice::from_ref(&root))), events };
+        let resources = Resources::new("1", "salt", "extension", pre_dir, file_roots(std::slice::from_ref(&root)), events);
+        let page = resources.host_url.as_str();
+        assert_eq!(resources.serve_host("GET", page).2, b"host");
+        assert_eq!(resources.serve_host("GET", resources.host_url.join("fake.html?id=1").unwrap().as_str()).2, b"frame");
+        assert_eq!(resources.serve_host("GET", resources.host_url.join("service-worker.js?v=1").unwrap().as_str()).2, b"worker");
+        for method in ["POST", "HEAD", "get", ""] {
+            assert_eq!(resources.serve_host(method, page).0, 405, "{method}");
+        }
+        for path in ["a..b.js", "/index.html", "%69ndex.html", "nested/../index.html", "../outside/secret", "%2e%2e%2foutside/secret", "C:/outside/secret"] {
+            assert_eq!(resources.serve_host("GET", &page.replace("index.html", path)).0, 404, "{path}");
+        }
+        assert_eq!(resources.serve_host("GET", host_page_url("2", "other", "extension").as_str()).0, 404);
+        assert_eq!(resources.serve_host("GET", &page.replace("vscode-webview:", "https:")).0, 404);
+        assert_eq!(resources.serve_host("GET", &page.replace("/index.html", ":8443/index.html")).0, 404);
+        assert_eq!(resources.serve_host("GET", &page.replace("://", "://user@")).0, 404);
+
         let status = |scheme: &str, host: &str, path: &str| {
             let answer = Rc::new(RefCell::new(None));
             let sink = answer.clone();
             let served = resources.serve(scheme, host, path, "", None, move |(status, _, body): Response| *sink.borrow_mut() = Some((status, String::from_utf8(body).unwrap())));
             served.then(|| answer.take().expect("a synchronous answer"))
         };
-        assert_eq!(status(HOST_SCHEME, "x", "/index.html"), Some((200, "host".into())));
-        assert_eq!(status(HOST_SCHEME, "x", "/a..b.js"), Some((200, "dots".into())), "a name with dots is no parent component");
-        // NSURL, WebKitGTK and `webview_url_parts` percent-decode first, so `%2e%2e%2f` arrives as `../`.
-        assert_eq!(status(HOST_SCHEME, "x", "/../outside/secret").map(|(status, _)| status), Some(404));
-        assert_eq!(status(HOST_SCHEME, "x", &format!("/{}", outside.join("secret").display())).map(|(status, _)| status), Some(404));
+        assert_eq!(status(HOST_SCHEME, "x", "/index.html"), None, "decoded resource paths cannot select host files");
+        assert_eq!(status("https", "x.vscode-webview.vscode-cdn.net", "/index.html"), None);
         let resource_host = format!("file+.{RESOURCE_AUTHORITY}");
+        assert_eq!(status(HOST_SCHEME, &resource_host, "/a.png"), None);
         let root_path = root.to_string_lossy().replace('\\', "/");
         assert_eq!(status("https", &resource_host, &format!("/{}/a.png", root_path.trim_start_matches('/'))), Some((200, "inside".into())));
         assert_eq!(status("https", &resource_host, &format!("/{}/../outside/secret", root_path.trim_start_matches('/'))).map(|(status, _)| status), Some(401));
@@ -1075,21 +1886,59 @@ mod tests {
     }
 
     #[test]
+    fn resolved_path_containment_rejects_case_distinct_siblings() {
+        let under = |path: &str, root: &str| resolved_path_is_contained(Path::new(path), Path::new(root));
+        assert!(under("/w/media/a.png", "/w/media"));
+        assert!(!under("/w/MEDIA/secret", "/w/media"));
+        assert!(!under("/w/media-other/secret", "/w/media"));
+        #[cfg(windows)]
+        {
+            assert!(under(r"\\?\C:\w\media\a.png", r"C:\w\media"));
+            assert!(under(r"C:\w\media\a.png", r"\\?\C:\w\media"));
+            assert!(under(r"\\?\C:\w\media", r"C:\w\media"));
+            assert!(!under(r"\\?\C:\w\MEDIA\secret", r"C:\w\media"));
+            assert!(!under(r"\\?\C:\w\mediaX\secret", r"C:\w\media"));
+            assert!(!under(r"\\?\D:\w\media\secret", r"C:\w\media"));
+            assert!(!under(r"\\?\UNC\server\share\secret", r"\\server\share"));
+            assert!(!under(r"\\.\C:\w\media\secret", r"C:\w\media"));
+        }
+    }
+
+    #[test]
+    fn planned_file_reads_recheck_cancellation_and_keep_the_range() {
+        let dir = std::env::temp_dir().join(format!("rscode-webview-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"inside").unwrap();
+        let roots = file_roots(std::slice::from_ref(&dir));
+        let path = format!("{}/a.png", roots[0].path.trim_end_matches('/'));
+        let resources = Resources::new("view", "salt", "extension", PathBuf::new(), roots, futures::channel::mpsc::unbounded().0);
+        let plan = || {
+            let request = resources.plan_serve("https", &format!("file+.{RESOURCE_AUTHORITY}"), &path, "", Some("bytes=1-3".into()), |_| panic!("unexpected synchronous reply"));
+            let ServePlan::File { file, .. } = request else { panic!("expected a local file") };
+            file
+        };
+        let (status, _, bytes) = plan().read(|| true);
+        assert_eq!((status, bytes), (206, b"nsi".to_vec()));
+        assert_eq!(plan().read(|| false).0, 401);
+        let current = Cell::new(true);
+        assert_eq!(plan().read(|| current.replace(false)).0, 401);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn host_page_uses_desktop_vscode_webview_scheme() {
         let url = host_page_url("id1", "abc", "google.google-antigravity");
-        assert!(url.starts_with(&format!("{HOST_SCHEME}://{}/index.html?", parent_origin_hash(PARENT_ORIGIN, "abc"))), "{url}");
+        assert!(url.as_str().starts_with(&format!("{HOST_SCHEME}://{}/index.html?", parent_origin_hash(PARENT_ORIGIN, "abc"))), "{url}");
     }
 
     #[test]
     fn splits_webview_urls_as_nsurl_does() {
-        let parts = |url: &str| webview_url_parts(url).map(|(scheme, host, path, query)| [scheme.into(), host, path, query]);
-        assert_eq!(
-            parts("https://File+.VSCODE-resource.vscode-cdn.net/c%3A/a%20b.png?v=%31#top"),
-            Some(["https".into(), "file+.vscode-resource.vscode-cdn.net".into(), "/c:/a b.png".into(), "v=1".into()])
-        );
-        assert_eq!(parts("vscode-webview://Abc123?id=1"), Some([HOST_SCHEME.into(), "abc123".into(), "/".into(), "id=1".into()]));
+        let parts = |url: &str| webview_url_parts(url).map(|(host, path, query)| [host, path, query]);
+        assert_eq!(parts("https://File+.VSCODE-resource.vscode-cdn.net/c%3A/a%20b.png?v=%31#top"), Some(["file+.vscode-resource.vscode-cdn.net".into(), "/c:/a b.png".into(), "v=1".into()]));
+        assert_eq!(parts("https://Abc123?id=1"), Some(["abc123".into(), "/".into(), "id=1".into()]));
+        assert_eq!(parts("vscode-webview://abc123/%69ndex.html"), None);
         // A wildcard filter matches this URL; its host is example.com.
-        assert_eq!(parts("https://example.com/.vscode-resource.vscode-cdn.net/a").map(|[_, host, ..]| host), Some("example.com".into()));
+        assert_eq!(parts("https://example.com/.vscode-resource.vscode-cdn.net/a").map(|[host, ..]| host), Some("example.com".into()));
         assert_eq!(parts("http://x.vscode-webview.vscode-cdn.net/"), None);
     }
 
@@ -1135,6 +1984,29 @@ mod tests {
             let customized = styles(&theme);
             let values: Vec<_> = keys.iter().map(|key| customized[format!("vscode-editor-{key}")].as_str().unwrap().to_owned()).collect();
             assert_eq!(values, ["#123456", "#ffffff", "rgba(35, 69, 103, 0.5)", "#eeeeee"], "{id}");
+        }
+    }
+
+    /// themeing.ts `getWebviewThemeData` exports the whole color registry, the `contributes.colors` of extensions
+    /// included, with the first dot of an id replaced (rscode#1944).
+    #[test]
+    fn webviews_get_the_colors_that_extensions_contribute() {
+        let root = std::path::Path::new(env!("VSCODE_SRC")).join("extensions");
+        let scan = |name: &str| exthost::scan::scan_extension(&root.join(name), true).unwrap();
+        let (defaults, git) = (scan("theme-defaults"), scan("git"));
+        let mut gitlens = git.clone();
+        let color = json!({ "id": "gitlens.decorations.branchAheadForegroundColor", "description": "", "defaults": { "dark": "#010203", "light": "#040506" } });
+        gitlens.description = std::sync::Arc::new(json!({ "contributes": { "colors": [color] } }));
+        // git's values are the reference's, port/fixtures/theme-colors.
+        for (id, added, dotted) in [("Dark Modern", "#81b88b", "#010203"), ("Light Modern", "#587c0c", "#040506")] {
+            let mut theme = crate::theme::load_theme(&[defaults.clone(), git.clone(), gitlens.clone()], id).unwrap();
+            let styles = |theme: &Theme| theme_data(theme, id, &json!({}), false, false)["styles"].clone();
+            let exported = styles(&theme);
+            assert_eq!(exported["vscode-gitDecoration-addedResourceForeground"], added, "{id}");
+            assert_eq!(exported["vscode-gitlens-decorations.branchAheadForegroundColor"], dotted, "{id}");
+            assert!(exported["vscode-editorBracketHighlight-unexpectedBracket.foreground"].is_string(), "{id}: a core color with two dots");
+            theme.set_customizations(&json!({ "gitDecoration.addedResourceForeground": "#123456" }), &json!({}));
+            assert_eq!(styles(&theme)["vscode-gitDecoration-addedResourceForeground"], "#123456", "{id}");
         }
     }
 }

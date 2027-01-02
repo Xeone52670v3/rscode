@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::uri::Uri;
+
 #[derive(Clone, Copy)]
 pub enum Kind {
     Boolean,
@@ -190,8 +192,9 @@ pub const OPTIONS: &[Opt] = &[
     string("crash-reporter-directory"),
     string("crash-reporter-id"),
     boolean("skip-add-to-recently-opened"),
-    // The port's `--open-url <url>` hands an unbundled build the url (main.rs); upstream's is a boolean.
-    string("open-url"),
+    // The port takes one URL, leaving the other paths for the window. Upstream's flag is a boolean.
+    // Keep an empty value distinguishable from a plain launch, which would open an empty window.
+    string("open-url").allow_empty(),
     boolean("file-write"),
     boolean("file-chmod"),
     strings("install-builtin-extension"),
@@ -299,6 +302,31 @@ impl ParsedArgs {
     pub(crate) fn non_empty_string(&self, id: &str) -> Option<&str> {
         self.string(id).filter(|value| !value.is_empty())
     }
+
+    /// launchMainService.ts `parseOpenUrl`: an invalid URL alone must not open or focus a window.
+    /// The port's independent file and folder arguments still open.
+    pub(crate) fn protocol_url(&self) -> Result<Option<ProtocolUrl>, &'static str> {
+        let url = self.non_empty_string("open-url").and_then(|url| Uri::parse(url).ok()).and_then(ProtocolUrl::new);
+        if url.is_none() && self.string("open-url").is_some() && self.positional.is_empty() && !self.flag("folder-uri") {
+            return Err("Invalid --open-url argument");
+        }
+        Ok(url)
+    }
+}
+
+/// RelayURLService.open checks the product scheme before handing a URL to a window. Only a protocol
+/// launch needs space for a parsed URI in its window request.
+pub(crate) struct ProtocolUrl(Box<Uri>);
+
+impl ProtocolUrl {
+    pub(crate) fn new(uri: Uri) -> Option<Self> {
+        let protocol = crate::product::get("urlProtocol").as_str().unwrap_or(exthost::session::URL_PROTOCOL);
+        uri.scheme.eq_ignore_ascii_case(protocol).then(|| Self(Box::new(uri)))
+    }
+
+    pub(crate) fn into_uri(self) -> Uri {
+        *self.0
+    }
 }
 
 /// argvHelper.ts `unknownOption`. In the cli process these stay English, as upstream's cli bootstraps its NLS as
@@ -324,6 +352,8 @@ fn empty_value_warning(id: &str) -> String {
 
 /// argvHelper.ts `multipleValues`.
 fn multiple_values_warning(id: &str, last: &str) -> String {
+    // A browser sign-in callback can carry credentials in its query.
+    let last = if id == "open-url" { "[redacted]" } else { last };
     crate::nls::localize_args("vs/platform/environment/node/argvHelper#multipleValues", "Option '{0}' is defined more than once. Using value '{1}'.", &[id, last])
 }
 
@@ -740,6 +770,21 @@ fn ends_with_number(text: &str) -> bool {
 pub fn add_arg(argv: &mut Vec<String>, args: &[&str]) {
     let at = argv.iter().position(|arg| arg == "--").unwrap_or(argv.len());
     argv.splice(at..at, args.iter().map(|arg| arg.to_string()));
+}
+
+/// electronUrlListener.ts registers `--open-url -- "%1"` on Windows. Bind the first value to the flag before
+/// even the early startup scans, so neither a leading dash nor extra arguments after a quote can set options.
+pub(crate) fn protocol_url_args(mut args: Vec<String>) -> Vec<String> {
+    // After an earlier `--` the pair is just two file names.
+    if let Some(at) = args.iter().position(|arg| arg == "--")
+        && at > 0
+        && args[at - 1] == "--open-url"
+    {
+        let url = args.get(at + 1).map_or("", String::as_str);
+        args[at - 1] = format!("--open-url={url}");
+        args.truncate(at);
+    }
+    args
 }
 
 fn format_usage(option: &Opt) -> String {

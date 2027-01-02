@@ -322,26 +322,34 @@ impl Chord {
         }
     }
 
-    fn with_modifiers(&self, labels: [&str; 4], separator: &str, key: &str) -> String {
+    fn with_modifiers(&self, labels: [impl AsRef<str>; 4], separator: &str, key: &str) -> String {
         with_modifiers([self.ctrl, self.shift, self.alt, self.meta], labels, separator, key)
     }
 }
 
 /// `UILabelProvider`'s modifier labels (Ctrl, Shift, Alt, Meta) and separator on `os`.
-pub fn ui_modifier_labels(os: Os) -> ([&'static str; 4], &'static str) {
-    match os {
-        Os::Macintosh => (["\u{2303}", "⇧", "⌥", "⌘"], ""),
-        Os::Windows => (["Ctrl", "Shift", "Alt", "Windows"], "+"),
-        Os::Linux => (["Ctrl", "Shift", "Alt", "Super"], "+"),
-    }
+pub fn ui_modifier_labels(os: Os) -> ([std::borrow::Cow<'static, str>; 4], &'static str) {
+    let meta = match os {
+        Os::Macintosh => return (["\u{2303}", "⇧", "⌥", "⌘"].map(Into::into), ""),
+        Os::Windows => ("vs/base/common/keybindingLabels#windowsKey", "Windows"),
+        Os::Linux => ("vs/base/common/keybindingLabels#superKey", "Super"),
+    };
+    let ctrl = ("vs/base/common/keybindingLabels#ctrlKey", "Ctrl");
+    let shift = ("vs/base/common/keybindingLabels#shiftKey", "Shift");
+    let alt = ("vs/base/common/keybindingLabels#altKey", "Alt");
+    ([ctrl, shift, alt, meta].map(|(key, english)| crate::nls::localize_key(Some(key), english)), "+")
 }
 
-pub fn aria_modifier_labels(os: Os) -> [&'static str; 4] {
-    match os {
-        Os::Macintosh => ["Control", "Shift", "Option", "Command"],
-        Os::Windows => ["Control", "Shift", "Alt", "Windows"],
-        Os::Linux => ["Control", "Shift", "Alt", "Super"],
-    }
+/// keybindingLabels.ts `AriaLabelProvider`: the long names of Ctrl, Shift, Alt and Meta on `os`.
+pub fn aria_modifier_labels(os: Os) -> [std::borrow::Cow<'static, str>; 4] {
+    let (alt, meta) = match os {
+        Os::Macintosh => (("vs/base/common/keybindingLabels#optKey.long", "Option"), ("vs/base/common/keybindingLabels#cmdKey.long", "Command")),
+        Os::Windows => (("vs/base/common/keybindingLabels#altKey.long", "Alt"), ("vs/base/common/keybindingLabels#windowsKey.long", "Windows")),
+        Os::Linux => (("vs/base/common/keybindingLabels#altKey.long", "Alt"), ("vs/base/common/keybindingLabels#superKey.long", "Super")),
+    };
+    let control = ("vs/base/common/keybindingLabels#ctrlKey.long", "Control");
+    let shift = ("vs/base/common/keybindingLabels#shiftKey.long", "Shift");
+    [control, shift, alt, meta].map(|(key, english)| crate::nls::localize_key(Some(key), english))
 }
 
 /// `UserSettingsLabelProvider`: the Meta key is `cmd`, `win` or `meta`.
@@ -354,8 +362,8 @@ pub fn user_settings_modifier_labels(os: Os) -> [&'static str; 4] {
 }
 
 /// `_simpleAsString`: the pressed modifiers' labels in Ctrl, Shift, Alt, Meta order, then the key.
-pub fn with_modifiers(pressed: [bool; 4], labels: [&str; 4], separator: &str, key: &str) -> String {
-    let mut parts: Vec<&str> = labels.iter().zip(pressed).filter(|(_, pressed)| *pressed).map(|(label, _)| *label).collect();
+pub fn with_modifiers(pressed: [bool; 4], labels: [impl AsRef<str>; 4], separator: &str, key: &str) -> String {
+    let mut parts: Vec<&str> = labels.iter().zip(pressed).filter(|(_, pressed)| *pressed).map(|(label, _)| label.as_ref()).collect();
     if !key.is_empty() {
         parts.push(key);
     }
@@ -745,7 +753,7 @@ impl Resolver {
     /// abstractKeybindingService.ts `appendKeybinding`: `label (⌘K)` when the command has a keybinding.
     pub fn append_keybinding(&self, label: &str, command: &str, context: &dyn Context) -> String {
         match self.lookup_primary_keybinding(command, context) {
-            Some(item) if !command.is_empty() => format!("{label} ({})", self::label(&item.keybinding)),
+            Some(item) if !command.is_empty() => crate::nls::localize_args("vs/platform/keybinding/common/abstractKeybindingService#keybindingLabel", "{0} ({1})", &[label, &self::label(&item.keybinding)]),
             _ => label.to_string(),
         }
     }
@@ -991,6 +999,10 @@ fn parse_default_table(os: Os) -> (Vec<Item>, Vec<Weighted>) {
             Some(weight) => weighted.push(Weighted { weight, order: weighted.len(), item }),
         }
     }
+    // Port feature (Artur): the tables are upstream's export, so its key is not in them.
+    let key = if os == Os::Macintosh { "shift+alt+cmd+c" } else { "ctrl+shift+alt+c" };
+    let rule = serde_json::json!({ "command": crate::editor::BLOCK_COMMENT_LINES, "when": "editorTextFocus && !editorReadonly" });
+    items.push(rule_item(&rule, key, true).expect("a rule with a command"));
     (items, weighted)
 }
 

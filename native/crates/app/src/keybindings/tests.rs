@@ -510,6 +510,9 @@ fn windows_and_linux_us_labels() {
         }
     }
     assert_eq!(parse_keybinding("ctrl+shift+p")[0].key_caps_in(Os::Windows), ["Ctrl", "Shift", "P"]);
+    let _pack = crate::nls::test_pack::set(serde_json::json!({ "vs/base/common/keybindingLabels": { "ctrlKey": "STRG", "shiftKey": "UMSCHALTTASTE" } }));
+    assert_eq!(label_in(Os::Windows, "ctrl+shift+alt+p"), "STRG+UMSCHALTTASTE+Alt+P");
+    assert_eq!(label_in(Os::Macintosh, "ctrl+shift+p"), "\u{2303}⇧P");
 }
 
 /// keybindingLabels.test.ts 'Aria label', 'Electron Accelerator label' and 'User Settings label' on Windows and Linux.

@@ -7,7 +7,7 @@ use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
 use crate::workbench::model_events::Cursor;
-use crate::editor::Reveal;
+use crate::editor::{Reveal, Selection};
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -164,6 +164,36 @@ fn format_document_applies_the_only_formatters_edits_as_one_undo_step(cx: &mut T
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// formattingEdit.ts `_handleEolEdits` updates the find scope before the insertion moves it.
+#[gpui::test]
+fn find_in_selection_follows_formatting_that_changes_eol_and_inserts_a_line(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, receiver) = open("find-in-selection", "x\nxxx", "{}", cx);
+    workbench.update(cx, |workbench, _| {
+        workbench.editors.active_mut().unwrap().set_selections(vec![Selection { anchor: at(1, 1), head: at(1, 3) }]);
+    });
+    run(&workbench, "editor.actions.findWithArgs", vec![json!({ "searchString": "x", "replaceString": "y", "findInSelection": true })], cx);
+    workbench.update(cx, |workbench, cx| {
+        let key = workbench.active_model_key().unwrap();
+        let state = workbench.edit_state(&key).unwrap();
+        let edits = json!([{ "eol": 1 }, edit(1, 1, 1, "abcdefgh\n")]);
+        assert!(workbench.apply_formatting_edits(&key, state, vec![edits], Mode::Explicit, cx));
+    });
+    let changes: Vec<_> = receiver.try_iter().filter(|message| message.method == "$acceptModelChanged").collect();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].args[1]["isEolChange"], json!(true));
+    assert_eq!(changes[1].args[1]["changes"][0]["text"], "abcdefgh\r\n");
+    run(&workbench, "editor.action.replaceAll", vec![], cx);
+    assert_eq!(text(&workbench, cx), "abcdefgh\nx\nxyy");
+
+    run(&workbench, "closeFindWidget", vec![], cx);
+    run(&workbench, "undo", vec![], cx);
+    assert_eq!(text(&workbench, cx), "abcdefgh\nx\nxxx");
+    run(&workbench, "undo", vec![], cx);
+    assert_eq!(text(&workbench, cx), "x\nxxx");
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.active().unwrap().document().eol, "\n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn a_range_formatter_formats_the_document_and_the_selection(cx: &mut TestAppContext) {
     let (dir, workbench, cx, receiver) = open("range", "a=1\nb=2", "{}", cx);
@@ -268,5 +298,63 @@ fn on_type_cancels_pending_edits_when_format_on_type_is_disabled(cx: &mut TestAp
     std::fs::write(dir.join("User/settings.json"), r#"{ "editor.formatOnType": false }"#).unwrap();
     workbench.update(cx, |workbench, _| drop(workbench.settings.lock().unwrap().reload_changed_files()));
     assert_eq!(complete_on_type(&workbench, &receiver, cx), "const x=1;\nnext");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `TextModelCancellationTokenSource`: the edits of a formatter that answers once its file is closed go nowhere, not into
+/// the file opened again either.
+#[gpui::test]
+fn a_formatter_that_answers_for_a_closed_file_changes_nothing(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, receiver) = open("closed", "a=1", "{}", cx);
+    register(&workbench, DOCUMENT, vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")], cx);
+    let format_and_close = |cx: &mut VisualTestContext| {
+        run(&workbench, "editor.action.formatDocument", vec![], cx);
+        run(&workbench, "workbench.action.closeActiveEditor", vec![], cx);
+        workbench.update(cx, |workbench, _| {
+            workbench.editors.release_models(std::time::Instant::now());
+            assert!(workbench.editors.model("file", &dir.join("a.txt")).is_none(), "the file is closed");
+        });
+    };
+    let edits = json!([edit(1, 1, 4, "a = 1")]);
+    format_and_close(cx);
+    assert_eq!(answer(&receiver, "$provideDocumentFormattingEdits", edits.clone(), cx), [1]);
+
+    let open_file = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.txt"), true, window, cx));
+    open_file(cx);
+    format_and_close(cx);
+    std::fs::write(dir.join("a.txt"), "b=2").unwrap();
+    open_file(cx);
+    assert_eq!(answer(&receiver, "$provideDocumentFormattingEdits", edits, cx), [1]);
+    assert_eq!(text(&workbench, cx), "b=2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn format_on_save_in_diff_editor_syncs_active_selection_before_sending_to_host(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, receiver) = open("save-diff-sync", "line 1\nline 2\nline 3\nline 4", r#"{ "editor.formatOnSave": true }"#, cx);
+    let orig = dir.join("orig.txt");
+    std::fs::write(&orig, "line 1").unwrap();
+    register(&workbench, DOCUMENT, vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")], cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let original = crate::diff_editor::Side { scheme: "file".into(), path: orig.clone() };
+        let modified = crate::diff_editor::Side { scheme: "file".into(), path: dir.join("a.txt") };
+        workbench.show_diff_editor(original, modified, None, None, &Value::Null, window, cx);
+    });
+    cx.run_until_parked();
+    run(&workbench, "cursorBottom", vec![], cx);
+    run(&workbench, "type", vec![json!({ "text": " " })], cx);
+    let before = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection().head);
+    assert_eq!(before.line, 3);
+    run(&workbench, "workbench.action.files.save", vec![], cx);
+    let shrink = json!({
+        "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 4, "endColumn": 8 },
+        "text": "formatted",
+    });
+    let asked = answer(&receiver, "$provideDocumentFormattingEdits", json!([shrink]), cx);
+    assert_eq!(asked, [1]);
+    assert_eq!(text(&workbench, cx), "formatted");
+    let after = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection().head);
+    assert_eq!(after.line, 0);
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "formatted");
     std::fs::remove_dir_all(dir).unwrap();
 }

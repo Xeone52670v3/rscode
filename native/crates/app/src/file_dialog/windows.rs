@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use futures::channel::oneshot;
 use gpui::App;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -41,12 +41,37 @@ fn show<T: Default + 'static>(dialog: FileDialog, cx: &App, run: fn(&FileDialog,
     let open = crate::dialog::OpenDialog::new();
     cx.foreground_executor()
         .spawn(async move {
-            let picked = run(&dialog, owner).unwrap_or_default();
+            let picked = match run(&dialog, owner) {
+                Ok(picked) => picked,
+                Err(error) => {
+                    if error.code() != ERROR_CANCELLED.to_hresult() {
+                        eprintln!("[file_dialog] Windows file dialog failed: {error}");
+                    }
+                    T::default()
+                }
+            };
             drop((lock, open));
             let _ = sender.send(picked);
         })
         .detach();
     receiver
+}
+
+struct ComApartment(std::marker::PhantomData<*const ()>);
+
+impl ComApartment {
+    fn enter() -> windows::core::Result<Self> {
+        // SAFETY: the reserved argument is null. The thread-bound guard balances both S_OK and S_FALSE.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        // SAFETY: pairs with this thread's successful CoInitializeEx in `enter`, after the picker is dropped.
+        unsafe { CoUninitialize() };
+    }
 }
 
 fn open(dialog: &FileDialog, owner: Option<HWND>) -> windows::core::Result<Vec<PathBuf>> {
@@ -57,7 +82,8 @@ fn open(dialog: &FileDialog, owner: Option<HWND>) -> windows::core::Result<Vec<P
     if dialog.multiple {
         options |= FOS_ALLOWMULTISELECT;
     }
-    // SAFETY: COM calls on the main thread, which GPUI's platform initialized with OleInitialize.
+    let _com = ComApartment::enter()?;
+    // SAFETY: COM calls on an STA thread initialized above (or earlier by GPUI's OleInitialize).
     unsafe {
         let picker: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
         picker.SetOptions(options)?;
@@ -73,7 +99,8 @@ fn open(dialog: &FileDialog, owner: Option<HWND>) -> windows::core::Result<Vec<P
 }
 
 fn save(dialog: &FileDialog, owner: Option<HWND>) -> windows::core::Result<Option<PathBuf>> {
-    // SAFETY: as in `open`.
+    let _com = ComApartment::enter()?;
+    // SAFETY: STA initialized above. The picker and its shell items drop before the apartment guard.
     unsafe {
         let picker: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)?;
         picker.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT)?;
@@ -100,9 +127,11 @@ unsafe fn apply_settings(picker: &IFileDialog, dialog: &FileDialog) {
         }
         let _ = picker.SetFileTypes(&filter_specs);
         if let Some(index) = default_filter(&specs) {
-            // SetFileTypeIndex is one-based.
+            // SetFileTypeIndex is one-based; SetDefaultExtension takes a bare extension without `*.` or `;`.
             let _ = picker.SetFileTypeIndex(index as u32 + 1);
-            let _ = picker.SetDefaultExtension(&wide[index].1);
+            if let Some(ext) = default_extension(&specs[index].1) {
+                let _ = picker.SetDefaultExtension(&HSTRING::from(ext));
+            }
         }
         if let Some(folder) = folder
             && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_path()), None)
@@ -110,6 +139,13 @@ unsafe fn apply_settings(picker: &IFileDialog, dialog: &FileDialog) {
             let _ = picker.SetFolder(&item);
         }
     }
+}
+
+fn default_extension(spec: &str) -> Option<&str> {
+    spec.split(';')
+        .next()
+        .map(|part| part.trim().trim_start_matches('*').trim_start_matches('.'))
+        .filter(|ext| !ext.is_empty() && *ext != "*" && !ext.contains('*'))
 }
 
 unsafe fn item_path(item: &IShellItem) -> windows::core::Result<PathBuf> {
@@ -125,7 +161,7 @@ unsafe fn item_path(item: &IShellItem) -> windows::core::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::System::Com::COINIT_MULTITHREADED;
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItemTextW, IDOK, PostMessageW, WM_COMMAND};
 
     use super::*;
@@ -134,9 +170,13 @@ mod tests {
     fn accept<T: Send + 'static>(dialog: FileDialog, run: fn(&FileDialog, Option<HWND>) -> windows::core::Result<T>) -> (String, T) {
         let title = dialog.title.clone().unwrap();
         let shown = std::thread::spawn(move || {
-            // SAFETY: the thread's own apartment, as the main thread's OleInitialize.
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().unwrap();
-            run(&dialog, None)
+            // Start without COM. Opening the picker must enter the STA and release it before returning.
+            let result = run(&dialog, None);
+            // SAFETY: on this same fresh thread, a switch to an MTA succeeds only after the STA is gone.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().unwrap();
+            // SAFETY: balances the successful call above.
+            unsafe { CoUninitialize() };
+            result
         });
         let window = crate::dialog::wait_for_dialog(&title);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -173,8 +213,17 @@ mod tests {
         assert_eq!((label, picked.iter().map(|path| real(path)).collect::<Vec<_>>()), ("&Pick".to_owned(), vec![real(&folder.join("a.txt"))]));
         let (_, picked) = accept(FileDialog { folders: true, ..dialog("Open Folder Test", folder.clone()) }, open);
         assert_eq!(picked.iter().map(|path| real(path)).collect::<Vec<_>>(), [real(&folder)]);
-        let (label, saved) = accept(dialog("Save Test", folder.join("b.txt")), save);
+        let (label, saved) = accept(dialog("Save Test", folder.join("b")), save);
         assert_eq!((label, saved.map(|path| path.parent().map(real).unwrap().join(path.file_name().unwrap()))), ("&Pick".to_owned(), Some(real(&folder).join("b.txt"))));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn default_extension_strips_wildcards_and_extra_patterns() {
+        assert_eq!(default_extension("*.txt"), Some("txt"));
+        assert_eq!(default_extension("*.ts;*.tsx"), Some("ts"));
+        assert_eq!(default_extension("*.*"), None);
+        assert_eq!(default_extension(""), None);
+        assert_eq!(default_extension("*.tar.gz"), Some("tar.gz"));
     }
 }

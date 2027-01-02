@@ -7,7 +7,7 @@ use files::watcher::{Change, ChangeType};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
 
-use crate::editor::Position;
+use crate::editor::{OpenError, Position, TextDocument};
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -344,6 +344,147 @@ fn save_without_formatting_skips_the_save_participants(cx: &mut TestAppContext) 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// textFileService.ts `save`: a placeholder has no text model, so a save writes nothing. Its empty document is not
+/// written over the file, nor over another one by Save As.
+#[gpui::test]
+fn saving_a_placeholder_keeps_the_file(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-placeholder", r#"{ "workbench.editorLargeFileConfirmation": 0.001 }"#, cx);
+    let (binary, large) = (b"\0\0\0\x14ftypqt  ".to_vec(), vec![b'a'; 4096]);
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "target").unwrap();
+    for (name, bytes) in [("a.bin", &binary), ("large.txt", &large)] {
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).unwrap();
+        open(&workbench, &file, cx);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_some()), "{name}");
+        type_text(&workbench, "x", cx);
+        assert_eq!(active_text(&workbench, cx), (String::new(), false), "typing in {name}");
+        for command in ["workbench.action.files.save", "workbench.action.files.saveWithoutFormatting", "workbench.action.files.saveAs"] {
+            run(&workbench, command, Vec::new(), cx);
+            assert_eq!(std::fs::read(&file).unwrap().len(), bytes.len(), "{command} of {name}");
+        }
+        assert!(!workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &file, target.clone(), Default::default(), cx)), "{name}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "target", "Save As of {name}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A binary file open as a placeholder is not replaced by a Save As: nothing changes until its tab is closed.
+#[gpui::test]
+fn save_as_over_an_open_placeholder_changes_nothing(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-over-placeholder", "{}", cx);
+    let (source, target, bytes) = (dir.join("a.txt"), dir.join("b.bin"), b"\0\0\0\x14ftypqt  ");
+    std::fs::write(&source, "one").unwrap();
+    std::fs::write(&target, bytes).unwrap();
+    open(&workbench, &source, cx);
+    open(&workbench, &target, cx);
+    let save_as = |workbench: &mut Workbench, cx: &mut gpui::Context<Workbench>| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx);
+    assert!(!workbench.update(cx, save_as));
+    let shown = workbench.read_with(cx, |workbench, _| (workbench.editors.active().unwrap().document().open_error.clone(), workbench.notifications.model.items.first().map(|item| item.message.text())));
+    let message = "Failed to save 'b.bin': The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.";
+    assert_eq!(shown, (Some(crate::editor::OpenError::Binary(bytes.len() as u64)), Some(message.to_owned())));
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    run(&workbench, "workbench.action.closeActiveEditor", Vec::new(), cx);
+    assert!(workbench.update(cx, save_as));
+    assert_eq!((std::fs::read_to_string(&target).unwrap(), active_text(&workbench, cx)), ("one".to_owned(), ("one".to_owned(), false)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A Save As to a missing file whose placeholder is open. A read-only path keeps the placeholder. After a write that
+/// fails the tab has the text, which Retry writes. A file created since the placeholder opened is a conflict.
+#[gpui::test]
+fn save_as_to_a_missing_file_with_a_placeholder(cx: &mut TestAppContext) {
+    use crate::editor::OpenError;
+    let (dir, workbench, cx) = workbench_in("save-as-missing", r#"{ "files.readonlyInclude": { "**/locked.txt": true } }"#, cx);
+    let source = dir.join("a.txt");
+    std::fs::write(&source, "one").unwrap();
+    let save_as = |target: &Path, before: &dyn Fn(), cx: &mut VisualTestContext| {
+        open(&workbench, &source, cx);
+        workbench.update(cx, |workbench, cx| {
+            let document = workbench.read_file_editor_document("file", target, false, false);
+            assert_eq!(document.open_error, Some(OpenError::NotFound));
+            workbench.editors.open(document, false);
+            workbench.editors_changed(cx);
+            before();
+            let saved = workbench.do_save_as("file", &source, target.to_path_buf(), Default::default(), cx);
+            (saved, workbench.editors.model("file", target).unwrap().document().open_error.clone())
+        })
+    };
+    let (locked, new, late) = (dir.join("locked.txt"), dir.join("new.txt"), dir.join("late.txt"));
+    assert_eq!(save_as(&locked, &|| (), cx), (false, Some(OpenError::NotFound)));
+    assert!(!locked.exists());
+    assert_eq!(save_as(&new, &|| (), cx), (true, None));
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "one");
+    assert_eq!(save_as(&late, &|| std::fs::write(&late, "late").unwrap(), cx), (false, None));
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "late");
+    let epoch = dir.join("epoch.txt");
+    let created = || {
+        std::fs::write(&epoch, "another writer").unwrap();
+        std::fs::File::options().write(true).open(&epoch).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    };
+    assert_eq!(save_as(&epoch, &created, cx), (false, None));
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "another writer");
+    for (folder, created, left) in [("retry", None, "one"), ("conflict", Some("someone else's"), "someone else's"), ("empty", Some(""), "")] {
+        let target = dir.join(folder).join("b.txt");
+        assert_eq!(save_as(&target, &|| (), cx), (false, None), "{folder}");
+        std::fs::create_dir(dir.join(folder)).unwrap();
+        if let Some(created) = created {
+            std::fs::write(&target, created).unwrap();
+        }
+        let uri = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &target).unwrap().document().uri());
+        run(&workbench, "workbench.files.action.saveModel", vec![uri], cx);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), left, "{folder}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A workspace edit does not start from a placeholder's empty document, and rejects before it opens another file.
+#[gpui::test]
+fn a_workspace_edit_of_a_placeholder_is_rejected(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("edit-placeholder", "{}", cx);
+    let (text, binary) = (dir.join("a.txt"), dir.join("b.bin"));
+    std::fs::write(&text, "one").unwrap();
+    std::fs::write(&binary, b"a\0\0\0b").unwrap();
+    open(&workbench, &binary, cx);
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 });
+    let edit = |path: &Path| json!({ "resource": { "scheme": "file", "path": path.to_string_lossy() }, "textEdit": { "range": range, "text": "x" } });
+    let applied = workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&json!([edit(&text), edit(&binary)]), &json!([]), files::operations::new_undo_group(), None, cx));
+    assert!(applied.is_err());
+    assert_eq!(active_text(&workbench, cx), (String::new(), false));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &text).is_none()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One group shows the target's placeholder, the other its text after Open Anyway, edited since. That text is the
+/// file's model: another encoding does not read over it, and `doSaveAsTextFile` takes it, so its edits undo.
+#[gpui::test]
+fn save_as_over_a_placeholder_takes_the_text_model_of_another_group(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-over-two-groups", "{}", cx);
+    let (source, target) = (dir.join("a.txt"), dir.join("b.bin"));
+    std::fs::write(&source, "one").unwrap();
+    std::fs::write(&target, b"a\0\0\0b").unwrap();
+    open(&workbench, &target, cx);
+    run(&workbench, "workbench.action.splitEditor", Vec::new(), cx);
+    workbench.update(cx, |workbench, cx| workbench.reopen_file_editor("file", &target, false, true, cx));
+    type_text(&workbench, "unsaved ", cx);
+    run(&workbench, "workbench.action.focusFirstEditorGroup", Vec::new(), cx);
+    let encoded = workbench.update(cx, |workbench, cx| {
+        let editor = workbench.editors.active().unwrap();
+        assert!(editor.document().open_error.is_some());
+        let uri = editor.document().uri();
+        workbench.set_model_encoding(&uri, "file", &target, "utf16le", None, cx)
+    });
+    assert!(encoded.is_err(), "the file has unsaved text");
+    open(&workbench, &source, cx);
+    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+    let texts = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|tab| (tab.document().open_error.clone(), tab.document().lines.concat())).collect::<Vec<_>>());
+    assert_eq!(texts(cx), vec![(None, "one".to_owned()); 2]);
+    run(&workbench, "undo", Vec::new(), cx);
+    assert_eq!(texts(cx), vec![(None, "unsaved a\0\0\0b".to_owned()); 2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("on-disk", "{}", cx);
@@ -354,6 +495,7 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     std::fs::write(&file, "two\nlines").unwrap();
     let changed = |kind| vec![Change { path: file.clone(), kind }];
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Updated), cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("two\nlines".to_string(), false));
 
     // textFileEditorModelManager.ts: never reload dirty models.
@@ -361,6 +503,7 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     type_text(&workbench, "x", cx);
     std::fs::write(&file, "three").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Updated), cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("xtwo\nlines".to_string(), true));
 
     std::fs::remove_file(&file).unwrap();
@@ -370,7 +513,180 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     assert!(workbench.read_with(cx, |workbench, _| workbench.text_files.orphaned.contains(&file)));
     std::fs::write(&file, "back").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Added), cx));
+    cx.run_until_parked();
     assert!(workbench.read_with(cx, |workbench, _| !workbench.text_files.orphaned.contains(&file)));
+    assert_eq!(active_text(&workbench, cx), ("xtwo\nlines".to_string(), true));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An add or update can arrive before the copy completes. The watcher applies the file editor's size limit too.
+#[gpui::test]
+fn a_watcher_reload_checks_the_size_before_decoding(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-size", r#"{ "workbench.editorLargeFileConfirmation": 1 }"#, cx);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "old").unwrap();
+    open(&workbench, &file, cx);
+    // The source is still text when Save As starts. A replacement arrives while the dialog is open.
+    let target = dir.join("b.txt");
+    std::fs::write(&target, "keep").unwrap();
+    run(&workbench, "workbench.action.files.saveAs", Vec::new(), cx);
+    let size = 1024 * 1024 + 1;
+    std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx);
+        assert_eq!(workbench.editors.active().unwrap().document().lines, ["old"]);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.document().open_error, Some(OpenError::TooLarge(size)));
+        assert_eq!(editor.document().lines, [""]);
+    });
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    for command in ["workbench.action.files.save", "workbench.action.files.saveWithoutFormatting"] {
+        run(&workbench, command, Vec::new(), cx);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), size, "{command}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Undo leaves the text Open Anyway reads alone: the saved edit belongs to the text the binary file replaced.
+#[gpui::test]
+fn a_binary_replacement_drops_the_undo_of_the_text_it_replaced(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-binary-undo", "{}", cx);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one").unwrap();
+    open(&workbench, &file, cx);
+    type_text(&workbench, "typed ", cx);
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "typed one");
+    std::fs::write(&file, b"a\0\0\0b").unwrap();
+    workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        assert!(matches!(workbench.editors.active().unwrap().document().open_error, Some(OpenError::Binary(_))));
+        workbench.reopen_file_editor("file", &file, false, true, cx);
+    });
+    run(&workbench, "undo", Vec::new(), cx);
+    assert_eq!(active_text(&workbench, cx), ("a\0\0\0b".to_owned(), false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Open Anyway accepts the file's size while it stays open, also after the file was short in between.
+#[gpui::test]
+fn a_watcher_reload_keeps_the_size_open_anyway_accepted(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-open-anyway", r#"{ "workbench.editorLargeFileConfirmation": 1 }"#, cx);
+    let file = dir.join("a.txt");
+    let large = "a".repeat(1024 * 1024 + 1);
+    std::fs::write(&file, &large).unwrap();
+    open(&workbench, &file, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert!(matches!(workbench.editors.active().unwrap().document().open_error, Some(OpenError::TooLarge(_))));
+        workbench.run_placeholder_action("Open Anyway", window, cx);
+    });
+    for text in ["short".to_owned(), large + "b"] {
+        std::fs::write(&file, &text).unwrap();
+        workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_none()));
+        assert!(active_text(&workbench, cx) == (text, false));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A diff keeps an editor of its modified model even without a file tab. A binary replacement cannot detach
+/// that editor from its backing model or let a subsequent edit overwrite the new file.
+#[gpui::test]
+fn a_binary_copy_keeps_the_diff_side_attached_and_protects_the_file(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-diff-copy", "{}", cx);
+    let (left, target) = (dir.join("left.txt"), dir.join("target.txt"));
+    std::fs::write(&left, "left").unwrap();
+    std::fs::write(&target, "old").unwrap();
+    run(&workbench, "_workbench.diff", vec![crate::editor::uri_value("file", &left), crate::editor::uri_value("file", &target)], cx);
+    let bytes = b"a\0\0\0b";
+    std::fs::write(&target, bytes).unwrap();
+    // The watcher can arrive before the copy's completion callback.
+    for watcher in [true, false] {
+        workbench.update(cx, |workbench, cx| {
+            if watcher {
+                workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Updated }], cx);
+            } else {
+                workbench.file_copied_over(&target, cx);
+            }
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert!(!workbench.editors.all_tabs().any(|tab| tab.document().is("file", &target)));
+            let side = workbench.editors.active_diff().unwrap().modified_editor.as_ref().unwrap();
+            let model = workbench.editors.model("file", &target).unwrap();
+            assert!(std::rc::Rc::ptr_eq(&side.model, &model.model));
+            assert_eq!(model.document().lines, ["old"]);
+            assert_eq!(workbench.text_files.stats.get(&("file".into(), target.clone())), Some(&super::MISSING_TARGET));
+        });
+    }
+    type_text(&workbench, "x", cx);
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &target).unwrap().is_dirty()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A save in another window can land after the copy was read but before its text reaches the placeholder.
+#[gpui::test]
+fn a_change_during_a_placeholder_reload_reads_the_file_again(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-placeholder-late", "{}", cx);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, b"a\0\0\0b").unwrap();
+    open(&workbench, &file, cx);
+    cx.run_until_parked();
+    std::fs::write(&file, "copy").unwrap();
+    workbench.update(cx, |workbench, cx| workbench.file_copied_over(&file, cx));
+    assert!(cx.executor().tick(), "the reload starts");
+    assert!(cx.executor().tick(), "the file is read");
+    std::fs::write(&file, "saved later").unwrap();
+    workbench.update(cx, |workbench, cx| {
+        assert!(matches!(workbench.editors.active().unwrap().document().open_error, Some(OpenError::Binary(_))));
+        workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_none()));
+    assert_eq!(active_text(&workbench, cx), ("saved later".to_owned(), false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `resolveFromFile` must not apply a late read to a new version, an unsaved edit or a reopened model of the same URI.
+#[gpui::test]
+fn a_copy_reload_leaves_edited_and_reopened_models_alone(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-late", "{}", cx);
+    let (dirty, clean, reopened) = (dir.join("dirty.txt"), dir.join("clean.txt"), dir.join("reopened.txt"));
+    for path in [&dirty, &clean, &reopened] {
+        std::fs::write(path, "old").unwrap();
+        open(&workbench, path, cx);
+        std::fs::write(path, "copy").unwrap();
+    }
+    workbench.update(cx, |workbench, cx| {
+        for path in [&dirty, &clean, &reopened] {
+            workbench.file_copied_over(path, cx);
+            assert_eq!(workbench.editors.model("file", path).unwrap().document().lines, ["old"]);
+        }
+        workbench.update_model("file", &dirty, "unsaved", false, cx);
+        workbench.update_model("file", &clean, "newer", true, cx);
+        let index = workbench.editors.find("file", &reopened).unwrap();
+        workbench.editors.close(index);
+        let replacement = TextDocument::from_text("file", &reopened, "reopened", "utf8".into(), None, &workbench.languages, &workbench.settings.lock().unwrap());
+        workbench.editors.open(replacement, false);
+        workbench.editors_changed(cx);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        for (path, text, edited) in [(&dirty, "unsaved", true), (&clean, "newer", false), (&reopened, "reopened", false)] {
+            let model = workbench.editors.model("file", path).unwrap();
+            assert_eq!(model.document().lines, [text]);
+            assert_eq!(model.is_dirty(), edited);
+        }
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -459,6 +775,7 @@ fn user_data_models_save_and_follow_their_file(cx: &mut TestAppContext) {
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(&file, "{ \"a\": 1 }").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("{ \"a\": 1 }".to_string(), false));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -500,7 +817,10 @@ fn a_branch_switch_with_many_tabs_takes_less_than_a_frame(cx: &mut TestAppContex
             let changes = changes.clone();
             let start = std::time::Instant::now();
             workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx));
-            start.elapsed().as_secs_f64() * 1000.
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            // Measure the handler on the UI thread, then finish the reload before the next batch.
+            cx.run_until_parked();
+            elapsed
         })
         .collect();
     times.sort_by(f64::total_cmp);
@@ -508,5 +828,48 @@ fn a_branch_switch_with_many_tabs_takes_less_than_a_frame(cx: &mut TestAppContex
     let text = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &edited).unwrap().document().lines.join("\n"));
     assert_eq!(text, "two", "the open file still follows the disk");
     assert!(times[10] < 16., "median {:.2} ms, the gate is 16 ms", times[10]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A Save As over a file whose only editor is in another group shows it in the source's place too, one model in both.
+#[gpui::test]
+fn save_as_over_a_file_open_in_another_group(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-other-group", "{}", cx);
+    let (source, target) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&source, "one").unwrap();
+    std::fs::write(&target, "two").unwrap();
+    open(&workbench, &target, cx);
+    crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
+    open(&workbench, &source, cx);
+    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+    type_text(&workbench, "new ", cx);
+    let tabs = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|tab| tab.document().scheme == "file").map(|tab| (tab.document().path.clone(), tab.document().lines.concat(), tab.preview)).collect::<Vec<_>>());
+    assert_eq!(tabs, vec![(target.clone(), "new one".to_owned(), false); 2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An overflow of `ReadDirectoryChangesW` drops the events of a folder: its open files follow the disk again.
+#[gpui::test]
+fn a_rescan_reloads_reopens_and_orphans_the_open_files_below_it(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("rescan", "{}", cx);
+    let (changed, missing, deleted) = (dir.join("changed.txt"), dir.join("missing.txt"), dir.join("deleted.txt"));
+    std::fs::write(&changed, "before").unwrap();
+    std::fs::write(&deleted, "kept").unwrap();
+    for file in [&deleted, &changed, &missing] {
+        open(&workbench, file, cx);
+    }
+    std::fs::write(&changed, "after rescan").unwrap();
+    std::fs::write(&missing, "back").unwrap();
+    std::fs::remove_file(&deleted).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: dir.clone(), kind: ChangeType::Rescan }], cx));
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let text = |path: &Path| workbench.editors.model("file", path).unwrap().document().lines.join("\n");
+        assert_eq!(text(&changed), "after rescan");
+        assert_eq!(text(&missing), "back");
+        assert!(workbench.text_files.orphaned.contains(&deleted));
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }

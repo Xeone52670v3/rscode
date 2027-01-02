@@ -1,4 +1,4 @@
-# Path labels for .github/workflows/labeler.yml (actions/labeler v5).
+# Path rules of the layer and area labels (docs/agents/triage-labels.md), in the format of actions/labeler v5.
 # Only paths that belong to that label. area:ai and area:remote have no rule:
 # those parts are removed (port/notes.md, Copilot Chat) and the files that remain are editor code.
 
@@ -8,7 +8,9 @@
 
 "layer:port":
   - changed-files:
-      - any-glob-to-any-file: port/**
+      - any-glob-to-any-file:
+          - port/**
+          - extensions/**
 
 "layer:infra":
   - changed-files:

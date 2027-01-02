@@ -320,7 +320,7 @@ impl Workbench {
         // refreshed them) runs the query again, so Replace All leaves none.
         let rerun = change.is_none() || !editor.highlights.is_empty();
         if let Some(word) = highlighted_word.filter(|_| rerun) {
-            editor.highlights = word.map_or_else(Vec::new, |word| crate::editor::word_occurrences(&editor.document().lines, &word));
+            editor.set_highlights(word.map_or_else(Vec::new, |word| crate::editor::word_occurrences(&editor.document().lines, &word)));
         }
         let adjust_scroll = !self.find.controller.state.is_revealed || revealed || !self.selection_under_find_widget(selections[0]);
         self.sync_find_inputs();
@@ -1003,7 +1003,7 @@ impl Workbench {
                         }
                         window.blur(cx);
                         if let Some(editor) = workbench.editors.active_mut() {
-                            editor.highlights.clear();
+                            editor.clear_highlights();
                         }
                         cx.notify();
                     }),

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Gets a checkout ready to build, test and run RSCode: names every missing tool with its install command, puts the VS Code
+# source at the port's version in upstream/, compiles it and bundles the extension host. A step that is done is skipped, so
+# run it again after a failure or an uplift. The steps are those of .github/actions/setup in its full mode.
+# Usage: port/tools/setup [--source]
+#   --source  only fetch the source: enough to read upstream when builds run elsewhere, and it needs only git
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+# The release that version_for_quality (native/crates/app/src/main.rs) returns.
+version=1.151.0
+upstream=${VSCODE_SRC:-upstream}
+
+main() {
+  case ${1:-} in
+    --source) fetch_source ;;
+    '')
+      check_tools
+      fetch_source
+      compile_source
+      build_port_inputs
+      ;;
+    *) sed -n '2,6s/^# //p' "$0" >&2; exit 2 ;;
+  esac
+}
+
+missing=()
+
+check_tools() {
+  # rustup reads rust-toolchain.toml in native/ and installs the toolchain it pins.
+  cd native
+  local install='sudo apt-get install -y'
+  if [[ $(uname) == Darwin ]]; then
+    install='brew install'
+    check Xcode 26.0 'xcodebuild -version' 'install it from the App Store, then sudo xcode-select --switch /Applications/Xcode.app'
+    xcrun metal --version >/dev/null 2>&1 || missing+=('Metal toolchain: xcodebuild -downloadComponent metalToolchain')
+  else
+    check_linux_libraries
+  fi
+  check Rust 1.100 'rustc --version' 'https://rustup.rs'
+  check Bun 1.4.5 'bun --version' 'https://bun.sh'
+  check Node.js 24.0 'node --version' 'https://nodejs.org/en/download'
+  check CMake 3.5 'cmake --version' "$install cmake"
+  check jq 1.6 'jq --version' "$install jq"
+  # A newer Zig does not build libghostty-vt.
+  [[ $("${ZIG:-zig}" version 2>/dev/null) == 0.17.* ]] ||
+    missing+=('Zig 0.17.1, on PATH or named by ZIG: https://ziglang.org/download/#release-0.17.1')
+  if ((${#missing[@]})); then
+    echo 'Install these, then run port/tools/setup again:' >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    exit 1
+  fi
+  cd ..
+}
+
+# check <tool> <oldest version> <command that prints its version> <how to install it>
+check() {
+  local found=
+  # A tool that is there but fails shows its own error: rustup without write access, xcodebuild without the full Xcode.
+  if command -v "${3%% *}" >/dev/null; then
+    found=$($3 | grep -Eo '[0-9]+(\.[0-9]+)+' | head -n 1) || found=
+  fi
+  if [[ $(printf '%s\n' "$2" "$found" | sort -V | head -n 1) != "$2" ]]; then
+    missing+=("$1 $2 or newer${found:+, found $found}: $4")
+  fi
+}
+
+check_linux_libraries() {
+  local modules='alsa dbus-1 fontconfig freetype2 krb5 libsecret-1 libzstd openssl wayland-client webkit2gtk-4.1 x11-xcb xcb xkbcommon-x11 xkbfile'
+  # hash needs every name it gets; command -v is content with one.
+  # shellcheck disable=SC2086 # one argument per module
+  if ! { hash clang curl g++ make patch python3 unzip && pkg-config --exists $modules; } >/dev/null 2>&1; then
+    missing+=('Libraries and compilers, by their Debian and Ubuntu names: sudo apt-get install -y build-essential clang pkg-config curl patch python3 unzip libasound2-dev libdbus-1-dev libfontconfig-dev libfreetype-dev libkrb5-dev libsecret-1-dev libssl-dev libwayland-dev libwebkit2gtk-4.1-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev libxkbfile-dev libzstd-dev')
+  fi
+}
+
+fetch_source() {
+  if [[ ! -e $upstream ]]; then
+    git clone --branch "$version" --depth 1 https://github.com/microsoft/vscode "$upstream"
+  elif [[ $(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$upstream/package.json") != "$version" ]]; then
+    # Without a .git of its own, git -C would act on this repository.
+    if [[ ! -e $upstream/.git ]]; then
+      echo "$upstream is not at $version and is not a git clone: remove it, then run port/tools/setup again" >&2
+      exit 1
+    fi
+    git -C "$upstream" fetch --depth 1 origin tag "$version" --no-tags
+    git -C "$upstream" checkout --quiet "$version"
+  fi
+}
+
+compile_source() {
+  # In out/, which the compile empties first: a compile that was cut off leaves no stamp.
+  local stamp=$upstream/out/.rscode-setup
+  [[ $(cat "$stamp" 2>/dev/null) != "$version" ]] || return 0
+  # .nvmrc names one patch release of Node.js 24; CI compiles with any.
+  (cd "$upstream" && VSCODE_SKIP_NODE_VERSION_CHECK=1 npx -y pnpm@12.26.0 install && npx -y pnpm@12.26.0 run compile)
+  echo "$version" >"$stamp"
+}
+
+build_port_inputs() {
+  command -v cargo-gc >/dev/null || cargo install cargo-gc --version 0.2.0 --locked
+  port/tools/build/fetch-builtin-extensions
+  port/tools/build/fetch-ghostty-zig-packages
+  bun port/tools/build/build-exthost
+  echo 'Ready.'
+  echo '  Test: port/tools/checks/cargo-test -p diff'
+  echo '  Run:  (cd native && cargo gc build -p app) && native/target/debug/rscode'
+}
+
+main "$@"

@@ -233,7 +233,8 @@ impl Workbench {
             let (key, verb) = if container.location == Part::SideBar { ("vs/workbench/services/views/browser/viewsService#show view", "Show {0}") } else { ("vs/workbench/services/views/browser/viewsService#toggle view", "Toggle {0}") };
             let title = crate::nls::localize_key(Some(key), verb).replace("{0}", &container.title);
             let category = crate::nls::localize_key(Some("vs/platform/action/common/actionCommonCategories#view"), "View").into_owned();
-            self.quick_access.menu.push(MenuItem { id: id.into(), title, category: Some(category), description: None, when: enabled.clone(), precondition: enabled, source: None });
+            let original = verb.replace("{0}", &container.title);
+            self.quick_access.menu.push(MenuItem { id: id.into(), title, category: Some(category), alias: None, description: None, when: enabled.clone(), precondition: enabled, source: None }.with_original(&original, Some("View")));
         }
         for view in &self.tree_views.views {
             let id = view.id;
@@ -246,9 +247,12 @@ impl Workbench {
                 self.tree_views.command_registrations.insert(command.clone(), registration);
             }
             // viewsService.ts `registerFocusViewAction`: "Focus on {0} View", its default container's title as category.
-            let category = self.tree_view_default_container(&view.container).map(|(container, _)| crate::nls::localize_in(container, &self.container_title(container)).into_owned());
+            let original_category = self.tree_view_default_container(&view.container).map(|(container, _)| (container, self.container_title(container)));
+            let category = original_category.as_ref().map(|(container, title)| crate::nls::localize_in(container, title).into_owned());
             let title = crate::nls::localize_key(Some("vs/workbench/services/views/browser/viewsService#focus view"), "Focus on {0} View").replace("{0}", &view.name);
-            self.quick_access.menu.push(MenuItem { id: command, title, category, description: None, when: view.when.clone(), precondition: None, source: None });
+            let original = "Focus on {0} View".replace("{0}", &view.name);
+            let item = MenuItem { id: command, title, category, alias: None, description: None, when: view.when.clone(), precondition: None, source: None };
+            self.quick_access.menu.push(item.with_original(&original, original_category.as_ref().map(|(_, title)| &**title)));
         }
     }
 
@@ -350,7 +354,7 @@ impl Workbench {
                     return workbench.execute_command(container, Vec::new(), window, cx);
                 }
                 match view {
-                    "workbench.view.search" => workbench.focus_search_input(super::search_view::SearchField::Query, true, window, cx),
+                    "workbench.view.search" => workbench.focus_search_view(window, cx),
                     "workbench.scm" => window.focus(&workbench.scm.input_focus.clone(), cx),
                     _ => {}
                 }
@@ -513,9 +517,10 @@ impl Workbench {
                 (ContainerIcon::Codicon(name), true) => self.active_view_icon(name),
                 (ContainerIcon::Codicon(name), false) => self.inactive_view_icon(name, inactive),
                 (icon, _) => {
-                    let color = if active { self.color("modernActivityBarItem.activeForeground") } else { inactive };
+                    let color = if active { self.active_activity_color() } else { inactive };
                     let mask = icon.file_svg().expect("a file icon").mask();
-                    div().w(px(36.)).h(px(36.)).flex().items_center().justify_center().child(mask.size(px(24.)).text_color(color))
+                    let (_, _, size) = self.activity_item_dimensions();
+                    self.activity_icon_frame(active, mask.size(px(size)).text_color(color))
                 }
             };
             let title: &'static str = static_id(&container.title);
@@ -531,7 +536,7 @@ impl Workbench {
     /// A contributed container's side bar: its views as panes (`view_pane_container`).
     pub(super) fn contributed_side_bar(&self, id: &'static str, window: &Window, cx: &mut Context<Self>) -> Div {
         let title = self.tree_views.containers.iter().find(|container| container.id == id).expect("a contributed container").title.clone();
-        self.view_pane_container(PaneContainer::Contributed(id), &title, Vec::new(), window, cx).child(div().h(px(5.)).flex_none())
+        self.view_pane_container(PaneContainer::Contributed(id), &title, Vec::new(), window, cx).children(self.modern_ui().then(|| div().h(px(5.)).flex_none()))
     }
 
     /// The shown views of a `contributes.views` key, each with whether it starts collapsed (`"visibility": "collapsed"`).

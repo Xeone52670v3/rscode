@@ -168,7 +168,8 @@ impl Workbench {
         let viewport = self.editors.viewport;
         let mut elements = Vec::new();
         for inset in self.webview_panels.insets.iter().filter(|inset| inset.shown && inset.group == self.editors.id && inset.editor_id == snapshot_id(editor)) {
-            let (Some(top), Some(zone), Some(view), Some(clip)) = (editor.view_zone_top(inset.zone_id, viewport), editor.view_zone(inset.zone_id), inset.webview.as_ref().map(Webview::view), inset.clip.clone()) else { continue };
+            let (Some(top), Some(zone), Some(view), Some(clip)) = (editor.view_zone_top(inset.zone_id, viewport), editor.view_zone(inset.zone_id), inset.webview.as_ref(), inset.clip.as_ref()) else { continue };
+            let view = view.placement(&self.notifications.overlay, Some(clip));
             let top = top - editor.scroll.top;
             let Some(visible) = visible_part(top, zone.height, viewport.height) else { continue };
             let zone_height = zone.height;
@@ -176,9 +177,7 @@ impl Workbench {
                 move |bounds, window, cx| {
                     let frame = Bounds { origin: point(px(0.), px(top - visible.start)), size: size(bounds.size.width, px(zone_height)) };
                     let whole_clip = Bounds { origin: point(px(0.), px(0.)), size: bounds.size };
-                    clip.place(&view, window, bounds, frame, vec![whole_clip], None, cx);
-                    #[cfg(target_os = "macos")]
-                    view.setHidden(false);
+                    view.place_in_clip(window, bounds, frame, vec![whole_clip], None, cx);
                 },
                 |_, _, _, _| {},
             )
@@ -186,11 +185,6 @@ impl Workbench {
             elements.push(div().absolute().left(px(content_left)).right(px(14.)).top(px(visible.start)).h(px(visible.end - visible.start)).child(place).into_any_element());
         }
         elements
-    }
-
-    pub(super) fn inset_keyboard_state(&self, id: &str) -> Option<(u64, bool)> {
-        let handle = id.strip_prefix(INSET_ID_PREFIX).and_then(|handle| handle.parse::<i64>().ok())?;
-        self.webview_panels.insets.iter().find(|inset| inset.handle == handle)?.webview.as_ref().map(|webview| (webview.instance_id(), webview.has_keyboard()))
     }
 
     /// webviewElement.ts events of an inset's host page; its messages go to `ExtHostEditorInsets`.

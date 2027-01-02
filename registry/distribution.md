@@ -1,6 +1,6 @@
 # Extension distribution
 
-Maintainers choose distribution in `port/product.json` under `extensionDistribution`. The first key is the source ID and the second is the lowercase extension ID. A missing entry or omitted mode means `optional`. The shipping map is empty. This example adds no store.
+Maintainers choose distribution in `port/product.json` under `extensionDistribution`. The first key is the source ID and the second is the lowercase extension ID. A missing entry or omitted mode means `optional`. The shipping map holds one entry, RSCode Themes as a built-in. This example adds no store.
 
 ```json
 {

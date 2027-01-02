@@ -65,3 +65,33 @@ fn a_key_without_a_native_event_is_read_from_the_keystroke() {
     assert_eq!(sent("ctrl-shift-2", 1).as_deref(), Some("\x1b[50;6u"));
     assert_eq!(sent("shift", 1), None);
 }
+
+#[test]
+fn a_key_release_without_text_keeps_its_kitty_event() {
+    // ToUnicode supplies no text on Windows key up.
+    let key = Keystroke { modifiers: Modifiers::none(), key: "a".into(), key_char: None };
+    let release = KeyEvent::new(&key, false, true);
+    assert_eq!(release.evaluate(1, false), None);
+    assert_eq!(release.evaluate(3, false).as_deref(), Some("\x1b[97;1:3u"));
+    assert_eq!(release.evaluate(31, false).as_deref(), Some("\x1b[97;1:3u"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compose_prefix_sends_nothing_while_modified_and_composed_keys_still_send() {
+    // XKB clears key_char while composing, even for an ordinary punctuation key.
+    let prefix = Keystroke { modifiers: Modifiers::none(), key: "[".into(), key_char: None };
+    let shifted_prefix = Keystroke { modifiers: Modifiers::shift(), key: "{".into(), key_char: None };
+    for flags in [1, 3, 5, 8, 31] {
+        assert_eq!(KeyEvent::new(&prefix, false, false).evaluate(flags, false), None, "prefix press flags {flags}");
+        assert_eq!(KeyEvent::new(&shifted_prefix, true, false).evaluate(flags, false), None, "shifted_prefix press flags {flags}");
+    }
+    let ctrl_bracket = Keystroke { modifiers: Modifiers::control(), key: "[".into(), key_char: None };
+    let alt_bracket = Keystroke { modifiers: Modifiers::alt(), key: "[".into(), key_char: None };
+    assert_eq!(KeyEvent::new(&ctrl_bracket, false, false).evaluate(1, false).as_deref(), Some("\x1b[91;5u"));
+    assert_eq!(KeyEvent::new(&alt_bracket, false, false).evaluate(1, false).as_deref(), Some("\x1b[91;3u"));
+    let composed = Keystroke { modifiers: Modifiers::none(), key: "aacute".into(), key_char: Some("á".into()) };
+    assert_eq!(KeyEvent::new(&composed, false, false).evaluate(1, false).as_deref(), Some("á"));
+    assert_eq!(KeyEvent::new(&composed, false, false).evaluate(8, false).as_deref(), Some("\x1b[225u"));
+    assert_eq!(KeyEvent::new(&composed, false, false).evaluate(31, false).as_deref(), Some("\x1b[225;;225u"));
+}

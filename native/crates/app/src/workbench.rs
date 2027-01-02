@@ -65,8 +65,7 @@ mod backup_tracker;
 mod banner;
 mod dialogs;
 mod lifecycle;
-#[cfg(target_os = "macos")]
-pub(crate) use lifecycle::watch_macos_quit;
+pub(crate) use lifecycle::watch_app_quit;
 mod editor_commands;
 mod editor_menus;
 mod add_tab;
@@ -263,6 +262,7 @@ mod language_status;
 mod format;
 mod snippet_completions;
 mod snippet_controller;
+mod snippet_variables;
 mod suggest_controller;
 mod suggest_widget;
 use status_entries::{EDITOR_STATUS_PRIORITY, PROBLEMS_PRIORITY};
@@ -272,6 +272,7 @@ mod text_file_editor_tracker;
 mod text_files;
 mod trusted_publishers;
 pub(crate) mod manage_stores;
+pub(crate) mod add_gitignore;
 pub(crate) mod text_model_resolver;
 mod control_characters;
 mod editor_placeholder;
@@ -339,7 +340,7 @@ use crate::commands::Commands;
 use crate::contextkey;
 use crate::keybindings::{OS, Os};
 use crate::menus::MenuId;
-use crate::editor::EditorGroup;
+use crate::editor::{EditorGroup, OpenPositioning};
 use crate::explorer::FileTree;
 use explorer_actions::DraggedItems;
 use hover::{HoverContent, HoverOptions, HoverPosition};
@@ -358,6 +359,15 @@ const TITLE_BAR_TOOLBARS: [&str; 3] = [COMMAND_CENTER, update_title_bar::TOOLBAR
 
 pub struct Workbench {
     pub theme: Theme,
+    /// Whether the rendered theme is a color theme the picker previewed and the user has not accepted: a preview
+    /// paints the window but is not the theme the settings name, so it never touches KWin's blur request.
+    theme_preview: bool,
+    /// The accepted theme while a picker preview is shown: the KWin checks (`picked_theme_glass`) evaluate the
+    /// current customizations against this theme's loaded colors instead of reloading it from disk.
+    accepted_theme: Option<Theme>,
+    /// Whether the window was given the `Blurred` background on the last draw (`Theme::glass`): `render` compares it
+    /// with the theme at hand, since a customization or the theme picker can turn the glass on or off after opening.
+    window_glass: bool,
     /// The contributed color themes the theme picker offers.
     pub color_themes: Vec<ColorThemeEntry>,
     /// The extensions the host runs, whose contributions the workbench reads.
@@ -431,8 +441,8 @@ pub struct Workbench {
     relauncher: relauncher::Relauncher,
     /// Linux: a press on the title bar of a frameless window (title_bar_style.rs `drag_region`).
     title_bar_press: title_bar_style::TitleBarPress,
-    /// `window.titleBarStyle` is `native` when the app started: a change applies after a restart (relauncher.rs), so
-    /// the windows keep this one until then.
+    /// The title bar the main window opened with. Changes to `window.nativeTabs` on macOS and
+    /// `window.titleBarStyle` elsewhere apply after a restart (relauncher.rs).
     pub(crate) native_title_bar: bool,
     /// `window.controlsStyle` is `hidden` when the app started, which applies after a restart too.
     window_controls_hidden: bool,
@@ -569,7 +579,7 @@ pub struct Workbench {
     pub quick_access: quick_access::QuickAccess,
     pub explorer: explorer_actions::ExplorerState,
     pub side_bar_view: search_view::SideBarView,
-    compact_activity_bar: side_bar::CompactActivityBar,
+    activity_bar_layout: side_bar::ActivityBarLayout,
     pub search: search_view::SearchView,
     list_scrolls: list_scroll::ListScrolls,
     pub search_editors: search_editor_view::SearchEditors,
@@ -604,6 +614,8 @@ pub struct Workbench {
     pub(crate) context_menu: Option<context_menu::ContextMenu>,
     /// The activity bar's Manage button, the anchor of its menu.
     manage_bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+    /// Where the title bar's glass button was drawn: the anchor of the glass menu (`glass.showMenu`).
+    pub(crate) glass_button_bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Each view container title's `...`, the anchor of its menu.
     container_more_bounds: Rc<std::cell::RefCell<HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>>,
     /// The container whose `...` opened the menu, with that menu's `context_menus_shown`.
@@ -630,8 +642,13 @@ pub struct Workbench {
     menubar_focus: menubar::MenubarFocus,
     /// `BoundModelReferenceCollection`'s timeout: the next host reference to expire, and the task that releases it.
     host_model_release: Option<(std::time::Instant, Task<()>)>,
+    /// The scheme and path of each model a running `register_model_command` command holds.
+    command_models: Vec<(String, PathBuf)>,
     /// StorageScope.PROFILE of the current profile, shared with the extension host's MainThreadStorage.
     pub(crate) profile_storage: Arc<Mutex<Storage>>,
+    /// Whether `restore_profile_state` has installed the real profile and application storage: before that the
+    /// workbench holds in-memory placeholders and must not reconcile KWin's blur against them.
+    pub(super) kwin_blur_ready: bool,
     view_customizations_cache: view_locations::CustomizationsCache,
     /// `movable_views` as last built, cleared by `register_panel_view` and `set_tree_views`. `RefCell` as
     /// `moved_view_panes`: reads happen from `&self`.
@@ -713,6 +730,15 @@ pub struct Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_layout_settings();
+        self.theme.set_modern_ui(self.modern_ui());
+        // The window follows the theme's glass: a customization or the theme picker can turn it on or off after the
+        // window opened, and only render has the window at hand.
+        let glass = self.theme.glass();
+        if glass != self.window_glass {
+            self.window_glass = glass;
+            window.set_background_appearance(self.theme.window_background());
+        }
         // Cursors move and editors switch on many paths; every one of them renders.
         self.root_ping.read(cx);
         // Before anything reads a cursor: an edit through another editor of the model leaves it past the line end (rscode#909).
@@ -758,6 +784,7 @@ impl Render for Workbench {
         self.track_dirty_text_files(cx);
         self.delete_saved_wait_markers();
         self.send_notebook_visible_ranges();
+        self.send_notebook_editor_properties();
         self.render_notebook_cell_lists();
         self.follow_content_hover_editor(window, cx);
         self.follow_debug_hover_editor(window, cx);
@@ -782,7 +809,10 @@ impl Render for Workbench {
         let main_group = self.part_active_group(editor_groups::MAIN_PART).expect("the main part has a group");
         let status_bar = self.is_status_bar_visible().then(|| self.part_view(part_view::CachedPart::StatusBar, cx));
         let native_menu_bar = self.native_menu_bar(window, cx);
+        let native_menu_bar_height = if native_menu_bar.is_some() { menubar::NATIVE_MENU_BAR_HEIGHT } else { 0. };
         let title_bar = self.shows_custom_title_bar(window).then(|| self.part_view(part_view::CachedPart::TitleBar, cx));
+        let banner = self.banner_part(window, cx);
+        self.activity_bar_layout.top_exposed = title_bar.is_none() && banner.is_none();
         let grid = div()
             .absolute()
             .left(px(inset))
@@ -793,8 +823,8 @@ impl Render for Workbench {
             .flex_col()
             .children(native_menu_bar)
             .children(title_bar)
-            .children(self.banner_part(window, cx))
-            .child(self.middle_section(viewport, window, cx))
+            .children(banner)
+            .child(self.middle_section(viewport, native_menu_bar_height, window, cx))
             .children(status_bar);
         self.cancel_hidden_panel_selection();
         let modal_editor = self.modal_group_widget(window, cx);
@@ -821,6 +851,7 @@ impl Render for Workbench {
             .text_size(px(13.))
             .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, window, cx| workbench.key_up(event, window, cx)))
             .on_key_down(cx.listener(Self::tab_key_down))
+            .child(self.pointer_drag_listener(cx).absolute().inset_0())
             .child(grid)
             // Linux, a frameless window: its edges resize it, under the overlays.
             .children(title_bar_style::resize_edges(window))
@@ -843,25 +874,23 @@ impl Render for Workbench {
             .children(hover.map(|hover| gpui::deferred(hover).with_priority(2)))
             .child(self.cross_window_drag(cx))
             .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, window, cx| {
-                workbench.repeat_modifiers_changed(event.modifiers);
-                workbench.keybindings_editor_modifiers_changed(event.modifiers, window, cx);
+                workbench.keybinding_modifiers_changed(event.modifiers, cx);
+                workbench.keybindings_editor_modifiers_changed(event, window, cx);
                 workbench.hover_modifiers_changed(event.modifiers.alt, cx);
                 workbench.terminal_link_modifiers_changed(event.modifiers, cx);
-                workbench.menubar_modifiers_changed(event.modifiers, window, cx);
+                workbench.menubar_modifiers_changed(event, window, cx);
                 workbench.dialog_modifiers_changed(event.modifiers, cx);
                 // The debug toolbar's items swap to their alt commands while Alt is held.
                 if workbench.debug.state() != crate::debug::session::State::Inactive {
                     cx.notify();
                 }
-                if let Some(input) = workbench.quick_inputs.current_mut() {
-                    input.modifiers_changed(event.modifiers);
-                    workbench.flush_quick_input_events(window, cx);
-                }
+                workbench.quick_input_modifiers_changed(event, window, cx);
             }))
             .child(self.aria_live_region())
             .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, window, cx| {
                 workbench.cancel_keybinding_repeat();
                 workbench.cancel_terminal_selection_on_press(event.button);
+                workbench.extension_editor_gpui_press(window, cx);
                 workbench.user_activity(cx);
                 // menubar.ts: a press outside the focused bar is a focus out.
                 if workbench.menubar_focus.state == menubar::MenubarState::Focused {
@@ -876,8 +905,13 @@ impl Render for Workbench {
 impl Workbench {
     pub fn new(theme: Theme, app_root: PathBuf, workspace: Option<Workspace>, languages: Languages, settings: Arc<Mutex<Settings>>, host: HostSync, cx: &mut Context<Self>) -> Self {
         let accessibility = accessibility::AccessibilityState::new(&app_root, cx);
+        // `main.rs` opens the window with this theme's background appearance.
+        let window_glass = theme.glass();
         let mut workbench = Workbench {
             theme,
+            theme_preview: false,
+            accepted_theme: None,
+            window_glass,
             color_themes: Vec::new(),
             extensions: Vec::new(),
             app_root,
@@ -1029,7 +1063,7 @@ impl Workbench {
             quick_access: quick_access::QuickAccess::default(),
             explorer: explorer_actions::ExplorerState::new(cx),
             side_bar_view: search_view::SideBarView::Explorer,
-            compact_activity_bar: side_bar::CompactActivityBar::default(),
+            activity_bar_layout: side_bar::ActivityBarLayout::default(),
             search: search_view::SearchView::new(cx),
             list_scrolls: Default::default(),
             search_editors: HashMap::new(),
@@ -1056,6 +1090,7 @@ impl Workbench {
             menus: crate::menus::workbench_menus(),
             context_menu: None,
             manage_bounds: Rc::default(),
+            glass_button_bounds: Rc::default(),
             container_more_bounds: Rc::default(),
             container_more_menu: None,
             context_menus_shown: 0,
@@ -1071,7 +1106,9 @@ impl Workbench {
             menubar_update: None,
             menubar_focus: Default::default(),
             host_model_release: None,
+            command_models: Vec::new(),
             profile_storage: Arc::new(Mutex::new(Storage::in_memory())),
+            kwin_blur_ready: false,
             view_customizations_cache: Default::default(),
             movable_views_cache: Default::default(),
             application_storage: Arc::new(Mutex::new(Storage::in_memory())),
@@ -1236,6 +1273,7 @@ impl Workbench {
         workbench.register_definition_link_commands();
         workbench.register_document_highlight_commands();
         workbench.register_document_symbol_commands();
+        workbench.register_workspace_symbol_command();
         workbench.register_zed_extension_commands();
         workbench.register_references_peek_commands();
         workbench.register_hierarchy_commands();
@@ -1260,6 +1298,7 @@ impl Workbench {
         workbench.register_extension_management_commands();
         workbench.register_trusted_publisher_commands();
         workbench.register_manage_stores_commands();
+        workbench.register_add_gitignore_command();
         workbench.register_extension_host_commands();
         workbench.register_user_data_profile_commands();
         workbench.register_profiles_editor_commands();
@@ -1311,27 +1350,45 @@ impl Workbench {
             }
             let _ = entity.update(cx, |workbench, cx| {
                 workbench.user_activity(cx);
+                if OS == Os::Windows && workbench.leave_altgr_to_input(&event.keystroke, event.input_preference, cx) {
+                    return;
+                }
                 let can_repeat = !crate::webview::PAGE_KEY.get() && !event.context_stack.iter().any(|context| context.contains("Webview"));
                 workbench.dispatch_key(&event.keystroke, can_repeat, window, cx)
             });
         })
         .detach();
-        cx.on_app_quit(|workbench, _| {
+        let kwin_window = cx.entity().downgrade();
+        let quit_kwin_window = kwin_window.clone();
+        cx.on_app_quit(move |workbench, cx| {
             workbench.store_explorer_view_state();
             workbench.store_scm_repositories_view_state();
             workbench.store_scm_view_state();
             workbench.store_editor_view_states();
             workbench.save_editor_part_state();
             workbench.save_pending_comments();
+            workbench.store_scm_input_drafts();
             workbench.persist_terminal_state();
             workbench.flush_environment_collections();
             workbench.store_editor_resolver_cache();
             workbench.store_active_side_bar_container();
             workbench.save_named_layout_on_shutdown();
-            async {}
+            let restore = workbench.release_kwin_blur_on_quit(&quit_kwin_window, cx);
+            async move {
+                // GPUI polls this within its shutdown timeout: the desktop's own blur is back before the process
+                // leaves, when KWin answers in time.
+                if let Some(restore) = restore {
+                    let _ = restore.await;
+                }
+            }
         })
         .detach();
-        cx.on_release(|workbench, cx| {
+        cx.on_release(move |workbench, cx| {
+            workbench.release_kwin_blur(&kwin_window, cx);
+            // The image cache outlives a closed or reloaded window.
+            for decoration in std::mem::take(&mut workbench.editors.decoration_types).into_values() {
+                workbench.release_gutter_icons(decoration.gutter_icons, cx);
+            }
             workbench.extension_locks.dispose(cx);
             workbench.flush_environment_collections();
             workbench.store_explorer_view_state();
@@ -1343,13 +1400,28 @@ impl Workbench {
             workbench.save_named_layout_on_shutdown();
         })
         .detach();
-        workbench.native_title_bar = workbench.setting("window.titleBarStyle") == "native";
+        workbench.native_title_bar = match OS {
+            Os::Macintosh => workbench.setting("window.nativeTabs") == true,
+            _ => workbench.setting("window.titleBarStyle") == "native",
+        };
         workbench.window_controls_hidden = workbench.setting("window.controlsStyle") == "hidden";
         workbench.stores = workbench.configured_stores();
         workbench.register_store_searches(&exthost::stores::Stores::default());
-        workbench.customize_theme();
+        workbench.customize_theme(cx);
         workbench.editors.set_previews_disabled(workbench.setting("workbench.editor.enablePreview") == false);
+        workbench.read_editor_group_settings();
         workbench
+    }
+
+    /// editorGroupModel.ts `onConfigurationUpdated`.
+    fn read_editor_group_settings(&mut self) {
+        self.editors.open_positioning = match self.setting("workbench.editor.openPositioning").as_str() {
+            Some("first") => OpenPositioning::First,
+            Some("last") => OpenPositioning::Last,
+            Some("left") => OpenPositioning::Left,
+            _ => OpenPositioning::Right,
+        };
+        self.editors.close_shows_neighbor = self.setting("workbench.editor.focusRecentEditorAfterClose") == false;
     }
 
     /// Switches to the profile's and the application's storage and reads the command history, the quick input
@@ -1357,11 +1429,18 @@ impl Workbench {
     pub fn restore_profile_state(&mut self, profile: Arc<Mutex<Storage>>, application: Arc<Mutex<Storage>>) {
         self.profile_storage = profile;
         self.application_storage = application;
+        self.kwin_blur_ready = true;
         self.load_command_history();
         self.load_quick_input_view_state();
         self.load_notification_filters();
         self.load_hidden_commands();
         self.leave_moved_side_bar_container();
+    }
+
+    /// Reconciles KWin's blur now that the real profile and application storage are installed: the first snapshot
+    /// must not run against the placeholders of `Workbench::new` — a record saved by an earlier run can be restored.
+    pub(crate) fn start_kwin_blur(&mut self, cx: &mut Context<Self>) {
+        self.sync_kwin_blur(cx);
     }
 
     /// The opened folders, which quick pick items show their resource paths relative to.
@@ -1423,8 +1502,22 @@ impl Workbench {
             // A model without an editor, as a search replace leaves it, keeps its text.
             None => match self.editors.models.iter().position(|model| model.document().is_on_disk(scheme, &path)) {
                 Some(index) => self.editors.show_model(index, !pinned),
+                // A Save As can open a file another group shows while its replacement is still being read.
+                // Share that model directly, including any unsaved edits and its save conflict check.
+                None if pinned && self.editors.model(scheme, &path).is_some_and(|model| model.document().open_error.is_none()) => {
+                    self.editors.open_inactive(scheme, &path);
+                    let index = self.editors.find(scheme, &path).expect("just opened");
+                    self.editors.activate(index);
+                }
                 None => {
+                    // The text another group shows is not read again, so its next save still compares the file with the one
+                    // that text came from.
+                    let key = (scheme.to_owned(), path.clone());
+                    let seen = self.editors.model(scheme, &path).filter(|model| model.document().open_error.is_none()).and_then(|_| self.text_files.stats.get(&key).copied());
                     let document = self.read_file_editor_document(scheme, &path, false, false);
+                    if let Some(seen) = seen {
+                        self.text_files.stats.insert(key, seen);
+                    }
                     self.editors.open(document, !pinned);
                 }
             },
@@ -1445,13 +1538,16 @@ impl Workbench {
     /// A terminal reveal can keep input in a different visible pane. Use its owner throughout the update.
     fn editors_changed_with_terminal(&mut self, terminal: Option<u32>, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.editors.closed_last_editor) {
-            self.close_group_if_empty(self.editors.id);
+            self.close_group_if_empty(self.editors.id, cx);
         }
         self.editors.record_active_tab();
         if let Some(opened) = self.editors.opened_editor.take() {
-            self.ensure_editor_limit(Some(opened));
+            self.ensure_editor_limit(Some(opened), cx);
         }
         self.editors.columns = if self.editors.has_several_groups() { self.groups_in_grid_order() } else { Vec::new() };
+        // History, markers and the host can reveal a range before the first layout of the new editor.
+        // Sticky scroll keeps the height of the last layout until the widget is drawn.
+        self.refresh_surrounding_lines();
         for closed in std::mem::take(&mut self.editors.closed) {
             self.remember_closed_editor(closed);
         }
@@ -1466,6 +1562,7 @@ impl Workbench {
         self.init_notebook_variables_view(None, cx);
         self.notebook_variables_editor_changed(cx);
         self.drop_closed_search_editors();
+        self.drop_closed_extension_editors();
         self.drop_closed_playground();
         self.sync_terminal_editors(terminal, cx);
         self.sync_walkthrough_tabs();
@@ -1488,6 +1585,7 @@ impl Workbench {
         self.update_debug_inline_values(cx);
         self.color_detector_model_changed(cx);
         self.inline_completions_model_changed(cx);
+        self.suggest_model_changed(cx);
         self.language_detection_model_changed(cx);
         self.links_model_changed(cx);
         self.linked_editing_reinitialize(true, cx);
@@ -1513,8 +1611,8 @@ impl Workbench {
     /// colors stand in for `sideBar.background` and `sideBar.foreground`; colors derived from those keep the theme's.
     fn part_color(&self, key: &str) -> Option<Rgba> {
         match key {
-            "sideBar.background" => self.theme.modern_side_bar_background().or_else(|| self.theme.color(key)),
-            "sideBar.foreground" => self.theme.color("modernSideBar.foreground").or_else(|| self.theme.color(key)),
+            "sideBar.background" if self.modern_ui() => self.theme.modern_side_bar_background().or_else(|| self.theme.color(key)),
+            "sideBar.foreground" if self.modern_ui() => self.theme.color("modernSideBar.foreground").or_else(|| self.theme.color(key)),
             _ => self.theme.color(key),
         }
     }
@@ -1532,8 +1630,8 @@ impl Workbench {
 
     /// The command center's Go Back and Go Forward (`MenuId.CommandCenter` orders 1 and 2): enabled by their
     /// `canNavigateBack`/`canNavigateForward` precondition, pointer only then (actionbar.css `.disabled`).
-    fn navigation_button(&self, icon: &'static str, title: &'static str, command: &'static str, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        self.icon(icon, 22., 16., self.navigation_icon_color(enabled))
+    fn navigation_button(&self, icon: &'static str, title: &'static str, command: &'static str, enabled: bool, foreground: Rgba, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.icon(icon, 22., 16., self.navigation_icon_color(enabled, foreground))
             .id(command)
             .debug_selector(move || command.to_owned())
             .flex_shrink_0()
@@ -1549,8 +1647,12 @@ impl Workbench {
 
     /// The codicon is the label's `::before`: modernUI commandCenter.css colors the label in
     /// `commandCenter.foreground`, but actionbar.css's `.disabled .action-label:not(.icon)::before` wins on the glyph.
-    fn navigation_icon_color(&self, enabled: bool) -> Rgba {
-        self.color(if enabled { "commandCenter.foreground" } else { "disabledForeground" })
+    fn navigation_icon_color(&self, enabled: bool, title_foreground: Rgba) -> Rgba {
+        match (enabled, self.modern_ui()) {
+            (false, _) => self.color("disabledForeground"),
+            (true, true) => self.color("commandCenter.foreground"),
+            (true, false) => title_foreground,
+        }
     }
 
     /// The window's title bar; an editor window's has its compact mode and always on top toggles in place of the
@@ -1576,18 +1678,23 @@ impl Workbench {
             true => self.color("titleBar.activeForeground"),
             false => self.theme.color("titleBar.inactiveForeground").unwrap_or_else(|| self.color("foreground")),
         };
-        let background = self.theme.opaque_on_workbench(if active { "titleBar.activeBackground" } else { "titleBar.inactiveBackground" }).or_else(|| self.theme.opaque_on_workbench("titleBar.activeBackground"));
+        let background = self.theme.on_workbench(if active { "titleBar.activeBackground" } else { "titleBar.inactiveBackground" }).or_else(|| self.theme.on_workbench("titleBar.activeBackground"));
         let opacity = if active { 1. } else { 0.6 };
         let command_center_visible = !compact && self.setting("window.commandCenter") != Value::Bool(false);
-        // Linux (title_bar_style.rs): a window without the desktop's title bar draws the window controls and moves
-        // itself; one with it shows the window title there (titlebarPart.ts `createTitle`).
+        // titlebarPart.ts `createTitle`: leave the text title to the desktop when it draws the title bar.
+        // Only main windows opt into macOS native tabs.
         let draws_frame = title_bar_style::draws_window_frame(window);
-        let native_title = cfg!(target_os = "linux") && !draws_frame;
+        let native_title = match OS {
+            Os::Macintosh => !auxiliary && self.native_title_bar,
+            Os::Linux => !draws_frame,
+            Os::Windows => false,
+        };
         // titlebarPart.ts `window-controls-container`, none when window.ts `getWindowControlsStyle` is `hidden` (only
         // under the custom title bar) or in full screen (titlebarpart.css `.fullscreen`). Electron's window controls
         // overlay (`native`) and the custom controls (`custom`) both draw minimize, maximize and close; the port draws
         // its own for both.
-        let windows_controls = OS == Os::Windows && !crate::full_screen::is_full_screen(window);
+        let windows_frame = OS == Os::Windows && !crate::full_screen::is_full_screen(window);
+        let windows_controls = windows_frame && (self.native_title_bar || !self.window_controls_hidden);
         let linux_controls = draws_frame
             && !crate::full_screen::is_full_screen(window)
             && (self.native_title_bar || !self.window_controls_hidden);
@@ -1637,7 +1744,8 @@ impl Workbench {
             }));
         let toolbars = self.title_bar_toolbars(window);
         let [command_center_bar, update_bar, actions_bar] = toolbars;
-        for bar in toolbars {
+        // The glass button has no toolbar container: its bar is forgotten here, whether the button shows or not.
+        for bar in toolbars.into_iter().chain([menubar::GLASS_BUTTON_BAR]) {
             self.forget_action_bar_items(bar);
         }
         // commandCenterControl.ts: the center is a nested toolbar, a tab stop of its own after the navigation buttons'.
@@ -1648,8 +1756,8 @@ impl Workbench {
             true => {
                 let mut items = Vec::new();
                 if contextkey::truthy(Some(&self.setting("workbench.navigationControl.enabled"))) {
-                    let back = self.navigation_button("arrow-left", "Go Back", "workbench.action.navigateBack", self.can_navigate(true), cx);
-                    let forward = self.navigation_button("arrow-right", "Go Forward", "workbench.action.navigateForward", self.can_navigate(false), cx).ml(px(4.)).mr(px(10.));
+                    let back = self.navigation_button("arrow-left", "Go Back", "workbench.action.navigateBack", self.can_navigate(true), foreground, cx);
+                    let forward = self.navigation_button("arrow-right", "Go Forward", "workbench.action.navigateForward", self.can_navigate(false), foreground, cx).ml(px(4.)).mr(px(10.));
                     items.push(title_item(command_center_bar, "back", back, cx));
                     items.push(title_item(command_center_bar, "forward", forward, cx));
                 }
@@ -1677,13 +1785,14 @@ impl Workbench {
                 }
             }));
         let height = self.title_bar_height(compact);
-        // titlebarpart.css: the items center in the bar above its 1px border, 1.5px higher in a 32px bar than in a 35px one;
-        // the plain window title is a 22px line, 0.5px higher than the 24px command center's middle.
-        let lift = (35. - height) / 2.;
-        let (top, line) = match command_center_visible {
-            true => (6.5 - lift, 24.),
-            false => (6.5 - lift + 0.5, 22.),
-        };
+        // titlebarPart.ts `updateStyles`: an auxiliary title bar keeps `titleBar.border` under the modern UI.
+        let border = self.theme.color("titleBar.border").filter(|_| auxiliary || !self.modern_ui());
+        // titlebarpart.css centers both rows above the border. Modern titlebar.css adds 2px of top
+        // padding only to the macOS titlebar, moving the center down one pixel.
+        let content_height = height - if border.is_some() { 1. } else { 0. };
+        let center_y = content_height / 2. + if OS == Os::Macintosh && self.modern_ui() { 1. } else { 0. };
+        let line = if command_center_visible { 24. } else { 22. };
+        let top = center_y - line / 2.;
         // titlebarpart.css `.mac .titlebar-container`: line-height 22px.
         // titlebarpart.css `.has-center`: the left and right areas grow equally around the center, whose
         // `min-width: 0` and 10px margins keep it clear of the menu bar and the actions as the window narrows.
@@ -1802,7 +1911,7 @@ impl Workbench {
         let right = div()
             .flex_grow(1.)
             .flex_basis(px(0.))
-            .pt(px(7.5 - lift))
+            .pt(px(center_y - 11.))
             .opacity(opacity)
             .flex()
             .justify_end()
@@ -1821,8 +1930,6 @@ impl Workbench {
             // 0 flex basis a padding is the area's floor, so the right area would take that much more than the left and
             // push the center off the middle (titlebarpart.css gives both 20%).
             .child(div().flex_none().w(px(if windows_controls || linux_controls { 138. + 12. } else { 12. })));
-        // titlebarPart.ts `updateStyles`: an auxiliary title bar keeps `titleBar.border` under the modern UI.
-        let border = self.theme.color("titleBar.border").filter(|_| auxiliary);
         let left = if OS == Os::Windows && !auxiliary && command_center_visible {
             let workbench = cx.entity();
             let min_width = self.title_bar_left_min_width(window);
@@ -1855,14 +1962,14 @@ impl Workbench {
             .child(right)
             // titlebarPart.ts on Windows: the window controls at the right, and the rest of the bar Windows' caption,
             // which moves, snaps and maximizes the window.
-            .when(windows_controls, |bar| {
+            .when(windows_frame, |bar| {
                 bar.window_control_area(gpui::WindowControlArea::Drag)
-                    .child(div().absolute().right_0().top_0().h_full().child(self.window_controls(foreground, background, window, cx)))
+                    .when(windows_controls, |bar| bar.child(div().absolute().right_0().top_0().h_full().child(self.window_controls(foreground, background, window, cx))))
             })
             .when(linux_controls, |bar| bar.child(div().absolute().right_0().top_0().h_full().opacity(opacity).child(self.window_controls(foreground, background, window, cx))))
             // titlebarpart.css `.titlebar-drag-region`: the bar drags the window and a double click runs the system's
             // title bar action; the no-drag parts stop the press before it gets here.
-            .when(OS == Os::Macintosh || windows_controls, |bar| {
+            .when(OS == Os::Macintosh || windows_frame, |bar| {
                 bar.on_mouse_down(MouseButton::Left, |event, window, _| match event.click_count {
                     2 => window.titlebar_double_click(),
                     _ => window.start_window_move(),
@@ -1884,8 +1991,12 @@ impl Workbench {
 
     /// The modern UI shell around the floating parts (floatingPanels.css), opaque as titlebarPart.ts sets it.
     fn shell_background(&self, active: bool) -> Rgba {
+        if !self.modern_ui() {
+            return self.theme.on_workbench(if active { "titleBar.activeBackground" } else { "titleBar.inactiveBackground" })
+                .unwrap_or_else(|| self.color("titleBar.activeBackground"));
+        }
         let shell = if active { "modernUI.shellBackground" } else { "modernUI.inactiveShellBackground" };
-        self.theme.opaque_on_workbench(shell).or_else(|| self.theme.opaque_on_workbench("modernUI.shellBackground")).unwrap_or_else(|| self.color("titleBar.activeBackground"))
+        self.theme.on_workbench(shell).or_else(|| self.theme.on_workbench("modernUI.shellBackground")).unwrap_or_else(|| self.color("titleBar.activeBackground"))
     }
 
     /// The notebook input owns the title while its embedded cell editor has focus.
@@ -1938,65 +2049,135 @@ impl Workbench {
         // activitybarPart.ts: the hovers go away from the side bar's edge of the window.
         let left = self.arrangement().side_bar == layout::Position::Left;
         let hover = HoverOptions::composite_bar(if left { HoverPosition::Right } else { HoverPosition::Left });
-        let unpinned = self.unpinned_containers(layout::Part::SideBar);
-        let containers = side_bar::VIEW_CONTAINERS.into_iter().filter(|(_, _, _, command, _)| !self.container_hidden_if_empty(command) && !unpinned.iter().any(|id| id == command) && self.container_location(command) == layout::Part::SideBar);
-        let mut items: Vec<_> = containers.map(|(icon, _, title, command, view)| {
-            let title = activity_bar_menu::composite_label(command, title);
-            let active = view.is_some_and(|view| self.side_bar_view == view) && self.side_bar_visible();
-            let drag_icon = self.container_drag_icon(icon);
-            let icon = if active { self.active_view_icon(icon) } else { self.inactive_view_icon(icon, self.activity_item_foreground("activity", command, window, cx)) };
-            let item = self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, title, drag_icon, active, cx)
+        let compact = self.compact_density();
+        let modern = self.modern_ui();
+        let gap = if !modern || self.activity_bar_compact() { 0. } else if compact { 4. } else { 8. };
+        let (width, height, size) = self.activity_item_dimensions();
+        let menu = self.activity_bar_compact_menu(window, cx);
+        let padding = if compact { 1. } else { 3. };
+        // activitybarPart.ts `layout`: the rail spans the grid's height. Deduct its card margins, border
+        // and padding, the compact menu and Manage. The first composite has no leading gap.
+        let mut limit = self.part_grid.grid.as_ref().map_or(f32::INFINITY, |grid| grid.dimensions()[1]);
+        if modern {
+            limit -= 2. * (padding + 1.);
+            if !compact {
+                limit -= layout::CARD_MARGIN * if self.activity_bar_layout.top_exposed { 2. } else { 1. };
+            }
+        }
+        let step = height + gap;
+        limit += gap - height;
+        if menu.is_some() {
+            limit -= self.activity_bar_menu_height() + gap;
+        }
+        let active_id = self.active_bar_composite(layout::Part::SideBar);
+        let mut order = self.visible_activity_containers(active_id);
+        let mut overflowing = Vec::new();
+        if order.len() as f32 * step > limit {
+            let tabs: Vec<_> = order.iter().map(|(id, _)| (*id, step)).collect();
+            let shown = panel::fitting_tabs(&tabs, active_id, limit, step);
+            order.retain(|item| {
+                if shown.contains(&item.0) {
+                    return true;
+                }
+                overflowing.push(*item);
+                false
+            });
+        }
+        let mut other_items = None;
+        let mut items: Vec<_> = order.into_iter().map(|(command, title)| {
+            if command == "workbench.view.testing" {
+                return self.testing_activity_item(hover, window, cx);
+            }
+            let active = Some(command) == active_id;
+            let (icon, drag_icon) = if let Some((name, ..)) = side_bar::VIEW_CONTAINERS.into_iter().find(|item| item.3 == command) {
+                let icon = if active { self.active_view_icon(name) } else { self.inactive_view_icon(name, self.activity_item_foreground("activity", command, window, cx)) };
+                (icon, self.container_drag_icon(name))
+            } else {
+                let items = other_items.get_or_insert_with(|| {
+                    let mut items = self.contributed_activity_items(hover, window, cx);
+                    items.extend(self.generated_activity_items(hover, window, cx));
+                    items
+                });
+                if let Some(index) = items.iter().position(|(id, _)| *id == command) {
+                    return items.swap_remove(index).1;
+                }
+                // Contributed and generated bars build only pinned items. Show an unpinned active
+                // container with the same icon mask, without changing its stored pin state.
+                let icon = self.compact_activity_drag_icon(command);
+                (self.activity_icon_frame(true, icon.mask().size(px(size)).text_color(self.active_activity_color())), icon)
+            };
+            let generated = matches!(self.side_bar_view, SideBarView::Generated(id) if id == command);
+            self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, title, drag_icon, active, cx)
                 .debug_selector(move || command.to_owned())
                 .cursor_pointer()
                 .child(self.composite_hover(title, command, hover))
                 .relative()
                 .children(self.container_activity_badge(command, false))
-                .when(view.is_some(), |icon| icon.on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.activity_item_clicked(active, command, event, window, cx))));
-            (command, item)
+                .on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
+                    if generated {
+                        workbench.generated_activity_item_clicked(active, command, event, cx);
+                    } else {
+                        workbench.activity_item_clicked(active, command, event, window, cx);
+                    }
+                }))
         }).collect();
-        items.extend(self.testing_activity_item(hover, window, cx).map(|item| ("workbench.view.testing", item)));
-        items.extend(self.contributed_activity_items(hover, window, cx));
-        items.extend(self.generated_activity_items(hover, window, cx));
-        let order = self.activity_bar_containers();
-        items.sort_by_key(|(id, _)| order.iter().position(|(other, _)| other == id));
-        // floatingPanels.css and activitybarPart.ts: compact density narrows the lane to 4px and the item gap to 4px.
-        let compact = self.compact_density();
+        if !overflowing.is_empty() {
+            let id = panel::OVERFLOW_ITEM;
+            let more = self.inactive_view_icon("ellipsis", self.activity_item_foreground("activity", id, window, cx))
+                .id(id)
+                .debug_selector(|| "activity-overflow".into())
+                .group(ACTIVITY_ITEM_GROUP)
+                .role(gpui::Role::Button)
+                .aria_label(crate::nls::localize_key(Some("vs/workbench/browser/parts/compositeBarActions#additionalViews"), "Additional Views").into_owned())
+                .cursor_pointer()
+                .child(self.activity_item_focus_indicator(id, false, cx));
+            items.push(self.activity_overflow_action("activity", more, overflowing, hover, cx));
+        }
         div()
-            .w(px(if compact { 40. } else { 44. }))
+            .w(px(self.activity_bar_width()))
             .flex()
             .flex_col()
             .items_center()
             .justify_between()
-            .py(px(if compact { 1. } else { 3. }))
-            .border_1()
-            // activitybarPart.ts `updateStyles` with the modern UI: the inactive background while the window is not focused.
-            .bg(self.color(if window.is_window_active() { "modernActivityBar.background" } else { "modernActivityBar.inactiveBackground" }))
-            .map(|bar| match compact {
-                // A left rail and a right rail after the side bar draw the seam beside them.
-                true => bar.border_color(gpui::transparent_black()).child(self.compact_card_strokes("modernActivityBar.border", [true, true, true, left || self.side_bar_visible()], true)),
-                false => bar
-                    .border_color(self.color("modernActivityBar.border"))
-                    .when(self.side_bar_visible() && left, |bar| bar.rounded_l(px(8.)))
-                    .when(self.side_bar_visible() && !left, |bar| bar.rounded_r(px(8.)))
-                    .when(!self.side_bar_visible(), |bar| bar.rounded(px(8.))),
+            .relative()
+            .map(|bar| {
+                if !modern {
+                    // activitybarPart.ts draws its border on the side adjacent to the sidebar.
+                    let border = self.theme.color("activityBar.border").or_else(|| self.theme.color("contrastBorder"));
+                    return bar.bg(self.color("activityBar.background")).when_some(border, |bar, color| {
+                        bar.child(div().absolute().top_0().bottom_0().w(px(1.)).bg(color)
+                            .when(left, |line| line.right_0()).when(!left, |line| line.left_0()))
+                    });
+                }
+                let bar = bar.py(px(padding)).border_1()
+                    .bg(self.color(if window.is_window_active() { "modernActivityBar.background" } else { "modernActivityBar.inactiveBackground" }));
+                if compact {
+                    bar.border_color(gpui::transparent_black()).child(self.compact_card_strokes("modernActivityBar.border", [true, true, true, left || self.side_bar_visible()], true))
+                } else {
+                    bar.border_color(self.color("modernActivityBar.border"))
+                        .when(self.side_bar_visible() && left, |bar| bar.rounded_l(px(8.)))
+                        .when(self.side_bar_visible() && !left, |bar| bar.rounded_r(px(8.)))
+                        .when(!self.side_bar_visible(), |bar| bar.rounded(px(8.)))
+                }
             })
             .child(
-                div().w_full().flex().flex_col().gap(px(if compact { 4. } else { 8. })).children(self.activity_bar_compact_menu(window, cx)).child(self.action_bar(
+                div().w_full().min_h_0().flex().flex_col().gap(px(gap)).when(limit < step, |bar| bar.overflow_hidden()).children(menu).child(self.action_bar(
                     "activity",
                     true,
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(if compact { 4. } else { 8. }))
-                        .children(items.into_iter().map(|(_, item)| item)),
+                        .gap(px(gap))
+                        .children(items),
                     cx,
                 )),
             )
             .map(|bar| self.with_bar_end_drop("activity", bar, layout::Part::SideBar, cx))
             .on_mouse_down(MouseButton::Right, cx.listener(|workbench, event: &MouseDownEvent, window, cx| workbench.show_activity_bar_context_menu(event.position, window, cx)))
-            .child(self.action_bar("global-activity", true, div().child(self.action_bar_item("global-activity", "manage",
-                self.icon(self.manage_activity_icon(), 36., 24., self.activity_item_foreground("global-activity", "manage", window, cx))
+            .child(self.action_bar("global-activity", true, div().flex_none().child(self.action_bar_item("global-activity", "manage",
+                self.icon(self.manage_activity_icon(), height, size, self.activity_item_foreground("global-activity", "manage", window, cx))
+                    .w(px(width))
                     .id("manage")
                     .role(gpui::Role::Button)
                     .aria_label(self.manage_activity_title())
@@ -2027,27 +2208,70 @@ impl Workbench {
         self.show_context_menu_beside(actions, &context, self.manage_bounds.get(), window, cx);
     }
 
-    /// The Testing container shows while it has a view (`hideIfEmpty`).
-    fn testing_activity_item(&self, hover: HoverOptions, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        if !self.testing_container_shown() || self.container_location(view_locations::TESTING_CONTAINER) != layout::Part::SideBar || self.unpinned_containers(layout::Part::SideBar).iter().any(|id| id == "workbench.view.testing") {
-            return None;
-        }
+    /// The Testing container after `activity_bar_containers` has applied `hideIfEmpty`.
+    fn testing_activity_item(&self, hover: HoverOptions, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let active = self.side_bar_view == SideBarView::Testing && self.side_bar_visible();
         let icon = if active { self.active_view_icon("beaker") } else { self.inactive_view_icon("beaker", self.activity_item_foreground("activity", "workbench.view.testing", window, cx)) };
         let command = "workbench.view.testing";
-        Some(self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, self.testing_view.activity_title, self.container_drag_icon("beaker"), active, cx).debug_selector(move || command.to_owned()).cursor_pointer().child(self.composite_hover(self.testing_view.activity_title, command, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.activity_item_clicked(active, command, event, window, cx))))
+        self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, self.testing_view.activity_title, self.container_drag_icon("beaker"), active, cx).debug_selector(move || command.to_owned()).cursor_pointer().child(self.composite_hover(self.testing_view.activity_title, command, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.activity_item_clicked(active, command, event, window, cx)))
     }
 
-    /// The checked view: a 32px rounded indicator behind the icon (activityaction.css); High Contrast
-    /// hides it and outlines the item in contrastActiveBorder instead (menuActivityBar.css `.hc-black, .hc-light`).
-    fn active_view_icon(&self, name: &str) -> Div {
-        let indicator = div().absolute().top(px(2.)).left(px(2.)).size(px(32.)).rounded(px(4.));
-        let indicator = if self.theme.kind.is_high_contrast() {
-            indicator.when_some(self.theme.color("contrastActiveBorder"), |indicator, outline| indicator.border_1().border_color(outline))
+    /// activitybarPart.ts: action width, height and icon size. The compact activity bar
+    /// preference is independent of the spacing between floating cards.
+    fn activity_item_dimensions(&self) -> (f32, f32, f32) {
+        match (self.modern_ui(), self.activity_bar_compact()) {
+            (false, false) => (48., 48., 24.),
+            (false, true) => (36., 28., 16.),
+            (true, false) => (36., 36., 24.),
+            (true, true) => (28., 28., 16.),
+        }
+    }
+
+    /// activitybarpart.css `.menubar.compact` is 35px even with compact activities. Only
+    /// modernUI/activityBar.css sizes the menu to match the adjacent activity items.
+    fn activity_bar_menu_height(&self) -> f32 {
+        if self.modern_ui() { self.activity_item_dimensions().1 } else { 35. }
+    }
+
+    fn active_activity_color(&self) -> Rgba {
+        self.color(if self.modern_ui() { "modernActivityBarItem.activeForeground" } else { "activityBar.foreground" })
+    }
+
+    /// activityaction.css positions the classic active and focus strips against the window edge.
+    fn activity_indicator_on_right(&self) -> bool {
+        !self.modern_ui() && self.arrangement().side_bar == layout::Position::Right
+    }
+
+    /// activityaction.css uses a 2px outer edge in the classic rail. The modern
+    /// activityBar.css indicator sits 2px inside the label on each side.
+    fn activity_icon_frame(&self, active: bool, icon: impl IntoElement) -> Div {
+        let (width, height, _) = self.activity_item_dimensions();
+        let item = div().relative().flex_none().w(px(width)).h(px(height)).flex().items_center().justify_center();
+        let item = if self.modern_ui() {
+            let indicator = div().absolute().top(px(2.)).left(px(2.)).size(px(height - 4.)).rounded(px(4.));
+            if !active {
+                let background = self.color("modernActivityBarItem.hoverBackground");
+                item.child(indicator.group_hover(ACTIVITY_ITEM_GROUP, |indicator| indicator.bg(background)))
+            } else if self.theme.kind.is_high_contrast() {
+                item.child(indicator.when_some(self.theme.color("contrastActiveBorder"), |indicator, outline| indicator.border_1().border_color(outline)))
+            } else {
+                item.child(indicator.when_some(self.theme.color("modernActivityBarItem.activeBackground"), |indicator, background| indicator.bg(background)))
+            }
+        } else if active && !self.theme.kind.is_high_contrast() {
+            item.when_some(self.theme.color("activityBar.activeBackground"), |item, color| item.bg(color))
+                .when_some(self.theme.color("activityBar.activeBorder"), |item, color| {
+                    let line = div().absolute().top_0().bottom_0().w(px(2.)).bg(color);
+                    item.child(if self.activity_indicator_on_right() { line.right_0() } else { line.left_0() })
+                })
         } else {
-            indicator.when_some(self.theme.color("modernActivityBarItem.activeBackground"), |indicator, background| indicator.bg(background))
+            item
         };
-        div().relative().child(indicator).child(self.icon(name, 36., 24., self.color("modernActivityBarItem.activeForeground")))
+        item.child(icon)
+    }
+
+    fn active_view_icon(&self, name: &str) -> Div {
+        let (_, height, size) = self.activity_item_dimensions();
+        self.activity_icon_frame(true, self.icon(name, height, size, self.active_activity_color()))
     }
 
     /// activityaction.css `.action-item:focus .action-label`: an unchecked item draws in activityBar.foreground while
@@ -2057,14 +2281,12 @@ impl Workbench {
         self.color(if focused { "activityBar.foreground" } else { "activityBar.inactiveForeground" })
     }
 
-    /// modernUI activityBar.css `.action-item:not(.checked):hover`: the same 32px indicator in
-    /// modernActivityBarItem.hoverBackground, and the icon in hoverForeground.
     fn inactive_view_icon(&self, name: &str, foreground: Rgba) -> Div {
-        let hover_background = self.color("modernActivityBarItem.hoverBackground");
-        let hover_foreground = self.foreground_or("modernActivityBarItem.hoverForeground");
-        let indicator = div().absolute().top(px(2.)).left(px(2.)).size(px(32.)).rounded(px(4.)).group_hover(ACTIVITY_ITEM_GROUP, |indicator| indicator.bg(hover_background));
-        let icon = self.styled_icon(name, 36., 24., |icon| icon.text_color(foreground).group_hover(ACTIVITY_ITEM_GROUP, |icon| icon.text_color(hover_foreground)));
-        div().relative().child(indicator).child(icon)
+        let (_, height, size) = self.activity_item_dimensions();
+        let hover = self.foreground_or(if self.modern_ui() { "modernActivityBarItem.hoverForeground" } else { "activityBar.foreground" });
+        self.activity_icon_frame(false, self.styled_icon(name, height, size, |icon| {
+            icon.text_color(foreground).group_hover(ACTIVITY_ITEM_GROUP, |icon| icon.text_color(hover))
+        }))
     }
 
     /// style.css `.hc-black .monaco-list:not(.element-focused):focus:before`: in high contrast a focused list
@@ -2088,7 +2310,7 @@ impl Workbench {
             return self.contributed_side_bar(id, window, cx);
         }
         if let SideBarView::Generated(id) = self.side_bar_view {
-            return self.view_pane_container(view_panes::PaneContainer::Generated(id), &self.container_title(id), Vec::new(), window, cx).child(div().h(px(5.)).flex_none());
+            return self.view_pane_container(view_panes::PaneContainer::Generated(id), &self.container_title(id), Vec::new(), window, cx).children(self.modern_ui().then(|| div().h(px(5.)).flex_none()));
         }
         if self.side_bar_view == SideBarView::Scm {
             return self.scm_side_bar(window, cx);
@@ -2100,18 +2322,18 @@ impl Workbench {
         if self.side_bar_view == SideBarView::Search {
             let container = self.view_pane_container(view_panes::PaneContainer::Search, "Search", vec![self.search_view_pane(window, cx)], window, cx);
             let merged = self.panes(view_panes::PaneContainer::Search).view.as_ref().is_some_and(|view| view.ids().len() == 1);
-            return container.when(!merged, |container| container.child(div().h(px(5.)).flex_none()));
+            return container.when(!merged, |container| container.children(self.modern_ui().then(|| div().h(px(5.)).flex_none())));
         }
         if self.side_bar_view == SideBarView::Debug {
             return self.debug_side_bar(window, cx);
         }
         if self.side_bar_view == SideBarView::Testing {
             let testing = vec![self.testing_view_pane(window, cx), self.test_coverage_view_pane(cx)];
-            return self.view_pane_container(view_panes::PaneContainer::Contributed(view_locations::TESTING_CONTAINER), "Testing", testing, window, cx).child(div().h(px(5.)).flex_none());
+            return self.view_pane_container(view_panes::PaneContainer::Contributed(view_locations::TESTING_CONTAINER), "Testing", testing, window, cx).children(self.modern_ui().then(|| div().h(px(5.)).flex_none()));
         }
         self.explorer_view_container(window, cx)
             // The pane view is laid out 5px shorter than the side bar content.
-            .child(div().h(px(5.)).flex_none())
+            .children(self.modern_ui().then(|| div().h(px(5.)).flex_none()))
     }
 
     /// explorerModel.ts `fetchChildren` of the folders under a root of another scheme the rows wanted: read by
@@ -2447,28 +2669,33 @@ impl Workbench {
     /// modernUI padding.css `.title-label`: beside the launch picker (`has-start-debug-action-item`) the label takes
     /// `flex: 1` of the title against the actions' `flex: 2`.
     fn side_bar_title_shared(&self, name: String, has_start_debug: bool) -> Div {
+        let modern = self.modern_ui();
+        let height = self.composite_title_height();
         // part.css: the side bar's composite progress bar runs along the title's bottom 2px.
         let container = if self.side_bar_view == SideBarView::Extensions { Some(extensions_view::VIEWLET_ID) } else { self.side_bar_container() };
         div()
             .relative()
             .children(container.and_then(|container| self.scoped_progress_bar(container)).map(|bar| bar.bottom_0()))
-            .h(px(32.))
+            .h(px(height))
             .flex_none()
             .flex()
             .items_center()
             .justify_between()
-            .px(px(4.))
+            .px(px(if modern { 4. } else { 8. }))
+            .when(!modern, |title| title.bg(self.color("sideBarTitle.background")))
             // compositePart.ts `updateStyles` adds the border-bottom inside the border-box title, under a fixed-height
             // label and actions (part.css), so nothing in the title moves when a theme defines it.
             .when_some(self.theme.color("sideBarTitle.border"), |title, border| title.child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(border)))
             // part.css `.title-label h2`: ellipsis where `.title-actions` (8px padding-left) takes the room.
-            .child(div().debug_selector(|| "side-bar-title-label".into()).self_start().min_w_0().when(has_start_debug, |label| label.flex_grow(1.).flex_basis(px(0.))).truncate().pl(px(8.)).line_height(px(32.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(self.foreground_or("sideBarTitle.foreground")).child(name))
+            .child(div().debug_selector(|| "side-bar-title-label".into()).self_start().min_w_0().when(has_start_debug, |label| label.flex_grow(1.).flex_basis(px(0.))).truncate().pl(px(if modern { 8. } else { 12. }))
+                .line_height(px(height)).text_size(px(if modern { 12. } else { 11. })).when(modern, |label| label.font_weight(FontWeight::SEMIBOLD))
+                .text_color(self.foreground_or("sideBarTitle.foreground")).child(name))
     }
 
     /// modernUI fontRamp.css: view, part and panel tab headers capitalize their words, all caps with
     /// `workbench.experimental.modernUIUppercaseViewHeaders`; a workspace name the user chose keeps its case.
     fn view_header_text(&self, text: &str, preserve_case: bool) -> String {
-        header_case(text, self.setting("workbench.experimental.modernUIUppercaseViewHeaders") == true, preserve_case)
+        header_case(text, self.uppercase_view_headers(), preserve_case)
     }
 
     /// The letterpress of an empty group, `size` wide (256px, 200px in a part of several groups): the RSCode logo
@@ -2480,7 +2707,7 @@ impl Workbench {
             ThemeKind::HighContrastDark => rgb(0x3c3c3c).into(),
             ThemeKind::HighContrastLight => rgb(0xd9d9d9).into(),
         };
-        div().child(svg().external_path(letterpress_path()).size(px(size)).text_color(color))
+        div().child(svg().data(letterpress_svg()).size(px(size)).text_color(color))
     }
 
     fn status_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -2515,6 +2742,10 @@ impl Workbench {
         right.extend(self.extension_status_items(false, |priority| priority <= EDITOR_STATUS_PRIORITY, foreground, cx));
         right.extend(self.notifications_status_item(false, foreground, cx).and_then(|item| self.status_bar_entry("status.notifications", &crate::nls::localize_key(Some("vs/workbench/browser/parts/notifications/notificationsStatus#status.notifications"), "Notifications"), None, false, item, cx)));
         let height = self.status_bar_height();
+        let modern = self.modern_ui();
+        let item_height = if modern { height - 4. } else { height };
+        let border = (!modern).then(|| self.theme.color(if self.folder.is_some() { "statusBar.border" } else { "statusBar.noFolderBorder" })
+            .or_else(|| self.theme.color("contrastBorder"))).flatten();
         div()
             .relative()
             .h(px(height))
@@ -2524,7 +2755,7 @@ impl Workbench {
             .flex()
             .justify_between()
             .items_center()
-            .px(px(self.status_bar_inline_inset()))
+            .px(px(if modern { self.status_bar_inline_inset() } else { 2. }))
             // floatingPanels.css `.matches-shell-background`: the items center in the bar and the gap above it.
             .when(matches_shell, |bar| bar.pb(px(4.)))
             .bg(background)
@@ -2537,8 +2768,9 @@ impl Workbench {
                 let radius = px(if is_tahoe_or_newer() { 16. } else { 10. });
                 bar.child(div().absolute().inset_0().border_1().rounded_bl(radius).rounded_br(radius).border_color(border))
             })
-            .child(self.status_bar_side(left).h(px(height - 4.)))
-            .child(self.status_bar_side(right).h(px(height - 4.)))
+            .child(self.status_bar_side(left).h(px(item_height)))
+            .child(self.status_bar_side(right).h(px(item_height)))
+            .when_some(border, |bar, color| bar.child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(color)))
             .children(self.status_bar_edge_corners(matches_shell, window).map(|corners| status_bar_edge_corner_masks(corners, background)))
             .when(moving, |bar| bar.child(transition::next_frame()))
     }
@@ -2547,7 +2779,7 @@ impl Workbench {
     /// window-facing bottom corners are concentric with the window's: the window radius less its border and the bar's
     /// insets, `cornerRadius.small` at least.
     fn status_bar_edge_corners(&self, matches_shell: bool, window: &Window) -> Option<EdgeCorners> {
-        if !cfg!(target_os = "macos") || crate::full_screen::is_full_screen(window) || self.compact_activity_bar_location().is_none() {
+        if !self.modern_ui() || !cfg!(target_os = "macos") || crate::full_screen::is_full_screen(window) || self.compact_activity_bar_location().is_none() {
             return None;
         }
         let border = if self.theme.color("window.activeBorder").is_some() { 1. } else { 0. };
@@ -2560,6 +2792,7 @@ impl Workbench {
 
     /// Use the active shell for statusbarPart.ts `isPaintedWithShellBackground` so focus never changes the inset.
     fn status_bar_matches_shell(&self, background: Rgba) -> bool {
+        if !self.modern_ui() { return false }
         let shell = self.shell_background(true);
         let bytes = |color: Rgba| [color.r, color.g, color.b].map(|channel| (channel * 255.).round() as u8);
         !self.compact_density() && bytes(crate::theme::make_opaque(background, shell)) == bytes(shell)
@@ -2687,15 +2920,9 @@ fn is_tahoe_or_newer() -> bool {
     false
 }
 
-/// gpui draws svgs from paths: the letterpress (port/AppIcon.icon's cursor in one fill, its eyes cut out, cropped to the logo) is
-/// written once to the temporary folder.
-fn letterpress_path() -> String {
-    static PATH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let path = std::env::temp_dir().join(format!("rscode-letterpress-{}.svg", std::process::id()));
-        std::fs::write(&path, include_str!("workbench/letterpress.svg")).expect("the temporary folder is writable");
-        path.to_string_lossy().into_owned()
-    });
-    PATH.clone()
+/// The letterpress logo SVG kept in memory so drawing it touches neither disk nor `%TEMP%`.
+fn letterpress_svg() -> &'static [u8] {
+    include_bytes!("workbench/letterpress.svg")
 }
 
 /// CSS `text-transform: capitalize`, which modernUI fontRamp.css puts in place of the part titles' and the call stack
@@ -3232,6 +3459,11 @@ mod tests {
         assert_eq!(lines(cx), ["/* let a = 1;", "    let b = 2; */"], "editor.action.blockComment");
         cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-z"));
         assert_eq!(lines(cx), ["let a = 1;", "    let b = 2;"], "undo");
+        let block_lines = if crate::keybindings::OS == crate::keybindings::Os::Macintosh { "shift-alt-cmd-c" } else { "ctrl-shift-alt-c" };
+        cx.simulate_keystrokes(block_lines);
+        assert_eq!(lines(cx), ["/*", "let a = 1;", "    let b = 2;", "*/"], "editor.action.blockCommentLines");
+        cx.simulate_keystrokes(block_lines);
+        assert_eq!(lines(cx), ["let a = 1;", "    let b = 2;"], "editor.action.blockCommentLines removes");
 
         let second = dir.join("b.ts");
         std::fs::write(&second, "export function main() {\n\treturn 42;\n}\n").unwrap();

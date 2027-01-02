@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use config::configuration::Overrides;
-use config::workspace::{WorkspaceFolder, folder_key};
+use config::workspace::{WorkspaceFolder, folder_key, path_is_equal_or_parent, paths_equal};
 use files::Resource;
 use files::operations::{FileEdit, FileEditOptions, FileUndo};
 use gpui::{AsyncWindowContext, Context, Div, DragMoveEvent, ExternalPaths, FocusHandle, FontWeight, HighlightStyle, MouseButton, MouseDownEvent, PromptLevel, Rgba, ScrollHandle, StyledText, Subscription, Task, WeakEntity, Window, deferred, div, prelude::*, px};
@@ -211,10 +211,9 @@ impl Workbench {
         });
     }
 
-    /// The folder section's title actions (explorerView.ts `MenuId.ViewTitle`), shown while the pane is hovered or
-    /// holds the focus, or always with `workbench.view.alwaysShowHeaderActions` (paneview.css).
-    pub(super) fn explorer_title_actions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let shown = self.explorer_title_actions_shown(window);
+    /// The folder section's title actions (explorerView.ts `MenuId.ViewTitle`). A pane header hides them until it is hovered or
+    /// `explorer_title_actions_shown` (paneview.css); a container title always shows its lone view's (part.css).
+    pub(super) fn explorer_title_actions(&self, shown: bool, cx: &mut Context<Self>) -> Div {
         let refresh_enabled = !self.folder.as_ref().is_some_and(|tree| tree.is_filtering());
         let actions = [
             ("new-file", "New File...", "workbench.files.action.createFileFromExplorer", true),
@@ -224,10 +223,10 @@ impl Workbench {
         ];
         let hover = self.color("toolbar.hoverBackground");
         // 4px from the header's end, measured against the reference with ui-pair (m12/workspace-folders.json).
-        let mut bar = div().ml_auto().mr(px(4.)).flex().gap(px(4.)).when(!shown && !self.pane_hovered(super::view_panes::PaneContainer::Explorer, super::view_panes::FILE_VIEW, window), |bar| bar.invisible());
+        let mut bar = div().ml_auto().mr(px(4.)).flex().gap(px(4.)).when(!shown, |bar| bar.invisible());
         for (icon, title, command, enabled) in actions {
             let foreground = if enabled { self.foreground_or("icon.foreground") } else { self.color("disabledForeground") };
-            let action = self.icon(icon, 20., 16., foreground).id(command).rounded(px(4.)).when(enabled, |action| {
+            let action = self.icon(icon, 20., 16., foreground).id(command).debug_selector(move || format!("title-action-{icon}")).rounded(px(4.)).when(enabled, |action| {
                 action.cursor_pointer().hover(|action| action.bg(hover)).on_click(cx.listener(move |workbench, _: &gpui::ClickEvent, window, cx| {
                     cx.stop_propagation();
                     workbench.execute_command(command, Vec::new(), window, cx);
@@ -474,9 +473,12 @@ impl Workbench {
     /// `configurationService.updateValue(key, value)`: written where the key is set, else in user settings.
     pub(super) fn update_setting(&mut self, key: &str, value: Value) {
         let mut settings = self.settings.lock().unwrap();
-        match settings.update_value_derived(key, Some(&value)) {
+        match settings.update_value_derived_reporting(key, Some(&value)) {
             Ok(change) if !change.is_empty() => {
+                self.part_grid.layout_settings_changed(&change);
                 self.host.send_configuration_change(&settings, &change);
+                drop(settings);
+                self.surrounding_lines_changed(&change);
                 if let Some(tree) = &self.folder {
                     tree.invalidate_rows();
                 }
@@ -485,10 +487,56 @@ impl Workbench {
             Err(error) if settings.is_active_layout_setting(key) => {
                 let id = settings.layout_settings().expect("active layout").id.clone();
                 drop(settings);
-                self.layout_write_error(&id, error);
+                self.layout_write_error(&id, error.message);
             }
-            Err(error) => eprintln!("writing {key}: {error}"),
+            Err(error) => {
+                drop(settings);
+                self.settings_write_error(key, error);
+            }
         }
+    }
+
+    /// configurationEditing.ts `onError`: a settings write the user asked for that fails is shown in the display
+    /// language. Only an invalid-configuration failure (`onInvalidConfigurationError`) carries a way to open the
+    /// file that rejected it (`openSettings` by target, a standalone file itself); the rest are plain errors.
+    pub(super) fn settings_write_error(&mut self, key: &str, error: config::service::WriteError) {
+        use crate::notifications::{Action, Notification, Run, Severity};
+        use config::service::Target;
+        let message = match &error.nls {
+            Some((nls_key, template, arguments)) => {
+                crate::nls::localize_args(nls_key, template, &arguments.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            None => crate::nls::localize_key(None, &error.message).into_owned(),
+        };
+        let reveal = vec![json!({ "revealSetting": { "key": key } })];
+        let (id, label, run) = match (error.standalone, &error.resource) {
+            (Some(standalone), Some(resource)) => {
+                let (nls_key, english) = match standalone {
+                    "tasks" => ("vs/workbench/services/configuration/common/configurationEditing#openTasksConfiguration", "Open Tasks Configuration"),
+                    "launch" => ("vs/workbench/services/configuration/common/configurationEditing#openLaunchConfiguration", "Open Launch Configuration"),
+                    _ => ("vs/workbench/services/configuration/common/configurationEditing#openMcpConfiguration", "Open MCP Configuration"),
+                };
+                ("vscode.open", crate::nls::localize_key(Some(nls_key), english).into_owned(), Run::Command("vscode.open".into(), vec![crate::editor::uri_value("file", resource)]))
+            }
+            _ => {
+                let command = match error.target {
+                    Target::Workspace => "workbench.action.openWorkspaceSettingsFile",
+                    Target::Application => "workbench.action.openApplicationSettingsJson",
+                    Target::WorkspaceFolder => "vscode.open",
+                    _ => "workbench.action.openSettingsJson",
+                };
+                let args = match (error.target, &error.resource) {
+                    (Target::WorkspaceFolder, Some(resource)) => vec![crate::editor::uri_value("file", resource)],
+                    _ => reveal,
+                };
+                (command, crate::nls::localize_key(Some("vs/workbench/services/configuration/common/configurationEditing#open"), "Open Settings").into_owned(), Run::Command(command.into(), args))
+            }
+        };
+        let mut notification = Notification::new(Severity::Error, message);
+        if error.invalid_configuration {
+            notification.primary.push(Action { id: id.into(), label, run });
+        }
+        self.notify(notification);
     }
 
     pub(super) fn setting(&self, key: &str) -> Value {
@@ -583,7 +631,7 @@ impl Workbench {
     fn new_explorer_item(&mut self, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let Some(tree) = self.folder.as_ref() else {
             if is_dir {
-                return Outcome::error("Open a folder or workspace first.");
+                return Outcome::error(crate::nls::localize_args("rscode/workbench/errors#openFolderFirst", "Open a folder or workspace first.", &[]));
             }
             return self.execute_command("workbench.action.files.newUntitledFile", Vec::new(), window, cx);
         };
@@ -848,7 +896,7 @@ impl Workbench {
             return Outcome::done();
         }
         // `resources.distinctParents`: an item inside another deleted one goes with it.
-        let distinct: Vec<PathBuf> = stats.iter().filter(|stat| !stats.iter().any(|other| other != *stat && stat.starts_with(other))).cloned().collect();
+        let distinct = distinct_parent_paths(&stats, |path| tree.resource(path));
         // `useTrash` needs the provider's Trash capability, which no extension provider has.
         let use_trash = use_trash && self.setting("files.enableTrash") == json!(true) && distinct.iter().all(|stat| tree.provider_resource(stat).is_none());
         let items: Vec<(PathBuf, files::Resource, bool)> = distinct.into_iter().map(|stat| (tree.resource(&stat), tree.is_folder(&stat), stat)).map(|(resource, is_dir, stat)| (stat, resource, is_dir)).collect();
@@ -895,18 +943,21 @@ impl Workbench {
         let sources = if explorer_items { resources } else { native };
         let cut = tree.cut;
         let naming = self.incremental_naming();
+        let element_resource = tree.resource(&element);
         let mut pairs = Vec::new();
         for source in sources {
-            if element != source && element.starts_with(&source) {
-                return Outcome::error(crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/fileActions#fileIsAncestor"), "File to paste is an ancestor of the destination folder").into_owned());
-            }
-            let folder = match element == source {
-                true => source.parent().expect("a pasted item has a parent").to_path_buf(),
-                false => tree.folder_for(&element),
-            };
             let (source_resource, is_dir) = match explorer_items {
                 true => (tree.resource(&source), tree.is_folder(&source)),
                 false => (resource(&source), source.is_dir()),
+            };
+            if !resources_equal(&element, &element_resource, &source, &source_resource)
+                && resource_is_equal_or_parent(&element, &element_resource, &source, &source_resource)
+            {
+                return Outcome::error(crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/fileActions#fileIsAncestor"), "File to paste is an ancestor of the destination folder").into_owned());
+            }
+            let folder = match resources_equal(&element, &element_resource, &source, &source_resource) {
+                true => source.parent().expect("a pasted item has a parent").to_path_buf(),
+                false => tree.folder_for(&element),
             };
             let folder_resource = tree.resource(&folder);
             pairs.push((source, source_resource, is_dir, folder, folder_resource));
@@ -1073,7 +1124,7 @@ impl Workbench {
                 None => return self.set_explorer_drop_target(None, over, window, cx),
             },
         };
-        let rejected = items.paths.iter().filter(|source| !tree.is_root(source)).any(|source| *source == target || (!copy && source.parent() == Some(&target)) || target.starts_with(source));
+        let rejected = items.paths.iter().filter(|source| !tree.is_root(source)).any(|source| explorer_drop_rejected(source, &target, copy, |path| tree.resource(path)));
         self.set_explorer_root_drop((!rejected).then_some(root_drop), cx);
         self.set_explorer_drop_target((!rejected).then_some(target), over, window, cx);
     }
@@ -1189,7 +1240,7 @@ impl Workbench {
         let Some(tree) = self.folder.as_ref() else { return };
         cx.notify();
         let copy = window.modifiers().alt;
-        let distinct: Vec<PathBuf> = items.paths.iter().filter(|stat| !items.paths.iter().any(|other| other != *stat && stat.starts_with(other))).cloned().collect();
+        let distinct = distinct_parent_paths(&items.paths, |path| tree.resource(path));
         let (roots, sources): (Vec<PathBuf>, Vec<PathBuf>) = distinct.iter().cloned().partition(|stat| tree.is_root(stat));
         let source_items: Vec<(Resource, bool)> = sources.iter().map(|source| (tree.resource(source), tree.is_folder(source))).collect();
         let target_resource = target.as_deref().map(|target| tree.resource(target));
@@ -1517,7 +1568,14 @@ async fn delete_files(workbench: WeakEntity<Workbench>, cx: &mut AsyncWindowCont
     loop {
         let primary = if use_trash { crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/fileActions#deleteButtonLabelTrash"), "&&Move to Trash") } else { crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/fileActions#deleteButtonLabel"), "&&Delete") };
         let Ok((dirty, confirm_delete)) = workbench.update(cx, |workbench, _| {
-            let dirty = workbench.editors.all_editors().filter(|editor| editor.is_dirty() && items.iter().any(|(item, _, _)| editor.document().path.starts_with(item))).count();
+            let dirty = workbench
+                .editors
+                .all_editors()
+                .filter(|editor| {
+                    editor.is_dirty()
+                        && items.iter().any(|(item, item_res, _)| dirty_editor_matches_deleted(&editor.document().scheme, &editor.document().path, item, item_res))
+                })
+                .count();
             (dirty, workbench.setting("explorer.confirmDelete") != json!(false))
         }) else {
             return;
@@ -1788,4 +1846,118 @@ pub(super) struct ListClickMode {
 /// `workbench.tree.indent` per level: clamped to 0..40 as abstractTree.ts `updateOptions` does, 8 when not a number.
 fn tree_indent(value: &Value) -> f32 {
     value.as_f64().map_or(8., |indent| indent.clamp(0., 40.)) as f32
+}
+
+fn uri_path_is_equal_or_parent(path: &str, parent: &str) -> bool {
+    let parent = parent.trim_end_matches('/');
+    if parent.is_empty() {
+        return path.starts_with('/');
+    }
+    path.strip_prefix(parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn resources_equal(a: &Path, a_res: &Resource, b: &Path, b_res: &Resource) -> bool {
+    if a_res.scheme != b_res.scheme {
+        return false;
+    }
+    if a_res.scheme == "file" {
+        paths_equal(a, b)
+    } else {
+        a_res.authority == b_res.authority && a_res.path == b_res.path && a_res.query == b_res.query
+    }
+}
+
+fn resource_is_equal_or_parent(path: &Path, path_res: &Resource, parent: &Path, parent_res: &Resource) -> bool {
+    if path_res.scheme != parent_res.scheme {
+        return false;
+    }
+    if path_res.scheme == "file" {
+        path_is_equal_or_parent(path, parent)
+    } else {
+        path_res.authority == parent_res.authority
+            && path_res.query == parent_res.query
+            && uri_path_is_equal_or_parent(&path_res.path, &parent_res.path)
+    }
+}
+
+fn dirty_editor_matches_deleted(doc_scheme: &str, doc_path: &Path, item: &Path, item_res: &Resource) -> bool {
+    if item_res.scheme == "file" {
+        matches!(doc_scheme, "file" | files::user_data::SCHEME) && path_is_equal_or_parent(doc_path, item)
+    } else {
+        doc_scheme == item_res.scheme && (doc_path.starts_with(Path::new(&item_res.path)) || doc_path.starts_with(item))
+    }
+}
+
+/// Filters `paths` down to the outermost ancestors using each resource's provider casing rules
+/// (case-insensitive for local `file:` paths on Windows, case-sensitive for virtual providers).
+fn distinct_parent_paths(paths: &[PathBuf], resource_of: impl Fn(&Path) -> Resource) -> Vec<PathBuf> {
+    let items: Vec<(&PathBuf, Resource)> = paths.iter().map(|path| (path, resource_of(path))).collect();
+    items
+        .iter()
+        .filter(|(stat, stat_res)| {
+            !items.iter().any(|(other, other_res)| {
+                !resources_equal(other, other_res, stat, stat_res) && resource_is_equal_or_parent(stat, stat_res, other, other_res)
+            })
+        })
+        .map(|(stat, _)| (*stat).clone())
+        .collect()
+}
+
+/// Whether dropping `source` into `target` is a no-op or cyclic move/copy (explorerViewer.ts `handleDragOver`).
+fn explorer_drop_rejected(source: &Path, target: &Path, copy: bool, resource_of: impl Fn(&Path) -> Resource) -> bool {
+    let (source_res, target_res) = (resource_of(source), resource_of(target));
+    resources_equal(source, &source_res, target, &target_res)
+        || (!copy && source.parent().is_some_and(|parent| resources_equal(parent, &resource_of(parent), target, &target_res)))
+        || resource_is_equal_or_parent(target, &target_res, source, &source_res)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn file_resource(path: &Path) -> Resource {
+        Resource::file(path.to_string_lossy())
+    }
+
+    fn memfs_resource(path: &Path) -> Resource {
+        Resource { scheme: "memfs".into(), authority: String::new(), path: path.to_string_lossy().replace('\\', "/"), query: String::new() }
+    }
+
+    #[test]
+    fn distinct_parent_paths_and_drop_rejection_work_cross_platform() {
+        let dir = PathBuf::from("/workspace/src");
+        let child = PathBuf::from("/workspace/src/main.rs");
+        let sibling = PathBuf::from("/workspace/other.rs");
+        assert_eq!(distinct_parent_paths(&[child.clone(), dir.clone(), sibling.clone()], file_resource), vec![dir.clone(), sibling]);
+        assert!(explorer_drop_rejected(&dir, &dir, false, file_resource));
+        assert!(explorer_drop_rejected(&child, &dir, false, file_resource));
+        assert!(!explorer_drop_rejected(&child, &dir, true, file_resource));
+        assert!(explorer_drop_rejected(&dir, &child, true, file_resource));
+    }
+
+    #[test]
+    fn case_sensitive_virtual_provider_keeps_distinct_case_resources() {
+        let upper_dir = PathBuf::from("/repo/Foo");
+        let lower_child = PathBuf::from("/repo/foo/a.txt");
+        let upper_child = PathBuf::from("/repo/Foo/b.txt");
+        assert_eq!(distinct_parent_paths(&[upper_dir.clone(), lower_child.clone()], memfs_resource), vec![upper_dir.clone(), lower_child.clone()]);
+        assert_eq!(distinct_parent_paths(&[upper_dir.clone(), upper_child.clone()], memfs_resource), vec![upper_dir.clone()]);
+        assert!(!explorer_drop_rejected(&lower_child, &upper_dir, false, memfs_resource));
+        assert!(!explorer_drop_rejected(&upper_dir, &lower_child, true, memfs_resource));
+        assert!(explorer_drop_rejected(&upper_child, &upper_dir, false, memfs_resource));
+        assert!(!resource_is_equal_or_parent(&lower_child, &memfs_resource(&lower_child), &upper_dir, &memfs_resource(&upper_dir)));
+        assert!(!dirty_editor_matches_deleted("memfs", &lower_child, &upper_dir, &memfs_resource(&upper_dir)));
+        assert!(dirty_editor_matches_deleted("memfs", &upper_child, &upper_dir, &memfs_resource(&upper_dir)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn distinct_parent_paths_and_drop_rejection_ignore_case_on_windows() {
+        let upper_dir = PathBuf::from(r"C:\Workspace\Src");
+        let lower_child = PathBuf::from(r"c:\workspace\src\main.rs");
+        assert_eq!(distinct_parent_paths(&[lower_child.clone(), upper_dir.clone()], file_resource), vec![upper_dir.clone()]);
+        assert!(explorer_drop_rejected(&lower_child, &upper_dir, false, file_resource));
+        assert!(explorer_drop_rejected(&upper_dir, &lower_child, true, file_resource));
+        assert!(dirty_editor_matches_deleted("file", &lower_child, &upper_dir, &file_resource(&upper_dir)));
+    }
 }

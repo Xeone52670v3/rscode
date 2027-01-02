@@ -141,6 +141,25 @@ fn the_selection_menu_names_the_multi_cursor_modifier_it_switches_to(cx: &mut Te
     assert_eq!(title(cx), "Switch to Alt+Click for Multi-Cursor");
 }
 
+/// layoutService.ts `shouldShowCustomTitleBar`: the macOS tab bar owns the title, but the workbench
+/// still draws its command center and layout controls unless the user hides them.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn native_tabs_keep_the_command_center_but_allow_hiding_the_custom_title_bar(cx: &mut TestAppContext) {
+    let (workbench, cx) = workbench_with_settings(None, r#"{ "window.nativeTabs": true }"#, cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("command-center-label").is_some());
+    workbench.update_in(cx, |workbench, window, _| {
+        workbench.update_setting("window.customTitleBarVisibility", json!("never"));
+        assert!(!workbench.shows_custom_title_bar(window));
+        workbench.update_setting("window.customTitleBarVisibility", json!("auto"));
+        workbench.update_setting("window.commandCenter", json!(false));
+        assert!(workbench.shows_custom_title_bar(window), "layout controls still visible");
+        workbench.update_setting("workbench.layoutControl.enabled", json!(false));
+        assert!(!workbench.shows_custom_title_bar(window), "nothing left to draw");
+    });
+}
+
 // The macOS app menu holds Preferences and the Cmd key equivalents.
 #[cfg(target_os = "macos")]
 #[gpui::test]
@@ -304,7 +323,7 @@ fn assert_menubar_matches_the_reference(reference: &str, folder: Option<&Path>, 
     let workspace = folder.map(|folder| config::workspace::Workspace::folder(folder.to_path_buf()));
     let (workbench, cx) = cx.add_window_view(|window, cx| {
         let mut profiles = crate::user_data_profile::UserDataProfilesService::load(&user.join("data"), &user.join("extensions"));
-        let profile = profiles.resolve(workspace.as_ref(), None, false, false);
+        let profile = profiles.resolve(workspace.as_ref(), None, false, false).unwrap();
         cx.set_global(profiles);
         let mut workbench = Workbench::new(theme, app_root.clone(), workspace, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
         workbench.set_user_data_profiles(profile, cx);
@@ -471,6 +490,13 @@ fn press_alt(cx: &mut gpui::VisualTestContext) {
 fn alt_arrows_and_mnemonics_drive_the_custom_menu_bar(cx: &mut TestAppContext) {
     let (workbench, cx) = workbench(None, cx);
     cx.run_until_parked();
+    // dom.ts ModifierKeyEmitter: a click cancels a lone Alt press.
+    cx.simulate_modifiers_change(gpui::Modifiers::alt());
+    cx.simulate_click(gpui::point(gpui::px(400.), gpui::px(300.)), gpui::Modifiers::alt());
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(menubar_state(&workbench, cx), (MenubarState::Visible, None, false));
+
     press_alt(cx);
     assert_eq!(menubar_state(&workbench, cx), (MenubarState::Focused, Some(0), true));
     cx.simulate_keystrokes("right");
@@ -499,6 +525,51 @@ fn alt_arrows_and_mnemonics_drive_the_custom_menu_bar(cx: &mut TestAppContext) {
     cx.simulate_modifiers_change(gpui::Modifiers::none());
     cx.update(|window, cx| workbench.update(cx, |workbench, cx| workbench.hide_context_menu(window, cx)));
     assert_eq!(menubar_state(&workbench, cx).0, MenubarState::Visible, "a hidden menu leaves the bar");
+}
+
+/// Returning from Alt+Tab or the taskbar keeps the editor focused (rscode#1466).
+/// A fresh Alt tap still focuses the menu bar.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn alt_tab_keeps_the_editor_focused_and_alt_still_focuses_the_menu_bar(cx: &mut TestAppContext) {
+    let (workbench, cx) = workbench(None, cx);
+    cx.update(|window, _| window.activate_window());
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_untitled(None, window, cx));
+    cx.run_until_parked();
+    let editor_focused = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| workbench.read(cx).editor_focus.is_focused(window));
+    assert!(editor_focused(cx));
+
+    // Alt+Tab away with Alt held, then return through the taskbar after Alt was released.
+    cx.simulate_modifiers_change(gpui::Modifiers::alt());
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_modifiers_snapshot(gpui::Modifiers::none());
+    assert_eq!(menubar_state(&workbench, cx), (MenubarState::Visible, None, false));
+    assert!(editor_focused(cx));
+
+    // Leave with nothing held. Press Alt in the other application and release it after returning.
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_modifiers_snapshot(gpui::Modifiers::alt());
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(menubar_state(&workbench, cx), (MenubarState::Visible, None, false));
+    assert!(editor_focused(cx));
+
+    // A standalone Alt still focuses the bar and its first title.
+    press_alt(cx);
+    assert_eq!(menubar_state(&workbench, cx), (MenubarState::Focused, Some(0), true));
+
+    // A snapshot must not act like Alt down on a focused title either.
+    cx.simulate_modifiers_snapshot(gpui::Modifiers::alt());
+    cx.simulate_modifiers_change(gpui::Modifiers::alt());
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(menubar_state(&workbench, cx), (MenubarState::Focused, Some(0), true));
+    cx.simulate_modifiers_snapshot(gpui::Modifiers { alt: true, shift: true, ..Default::default() });
+    cx.simulate_modifiers_change(gpui::Modifiers::alt());
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(menubar_state(&workbench, cx), (MenubarState::Focused, Some(0), true));
 }
 
 /// menubar.ts `MOUSE_ENTER`: with a menu open the pointer over another title opens that one, nothing focused.

@@ -8,7 +8,8 @@ use regex::Regex;
 
 use crate::editor::Position;
 
-pub(super) static LOG_ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s(\[(info|trace|debug|error|warning)\])\s(\[(.*?)\])?").unwrap());
+/// `LOG_ENTRY_REGEX`, with `[0-9]` since JavaScript's `\d` is ASCII only.
+pub(super) static LOG_ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3})\s(\[(info|trace|debug|error|warning)\])\s(\[(.*?)\])?").unwrap());
 
 /// `LogLevel` of an entry, by its `[level]` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +25,9 @@ pub enum Level {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogEntry {
     pub lines: Range<usize>,
-    /// `new Date(header).getTime()`: the header's local time in milliseconds since the epoch.
-    pub timestamp: i64,
+    /// `new Date(header).getTime()`: the header's local time in milliseconds since the epoch, `None`
+    /// (upstream's `NaN`) for a date or time that does not exist.
+    pub timestamp: Option<i64>,
     pub level: Level,
     pub category: Option<String>,
 }
@@ -149,6 +151,26 @@ impl Filters {
         }
         (hidden, matches)
     }
+
+    /// `FilterController.filterIncremental`: `compute` of the lines from `from` on, and the `from` of the next append,
+    /// which can go on in the last line and in its entry.
+    // shortcut: an append to one huge entry filters all of it again; keep its matches when a real log has one.
+    pub fn compute_from(&self, lines: &[String], from: usize, channel: &str) -> (Vec<Range<usize>>, Vec<Range<Position>>, usize) {
+        let entries = match LOG_ENTRY.is_match(&lines[0]) {
+            true => parse_log_entries(&lines[from..]),
+            false => Vec::new(),
+        };
+        let next = entries.last().map_or(lines.len() - 1, |entry| from + entry.lines.start);
+        let (mut hidden, mut matches) = self.compute(&lines[from..], &entries, channel);
+        for range in &mut hidden {
+            *range = from + range.start..from + range.end;
+        }
+        for found in &mut matches {
+            found.start.line += from;
+            found.end.line += from;
+        }
+        (hidden, matches, next)
+    }
 }
 
 /// `shouldShowLine` patterns match as plain text, ignoring case (`findMatches(pattern, range, false, false)`).
@@ -180,14 +202,14 @@ fn split_by_comma_respecting_quotes(text: &str) -> Vec<String> {
     patterns
 }
 
-/// `parseLogEntries` over a whole text: an entry runs from its header line to the line before the next header; the
-/// text's last empty line belongs to none. A text whose first line is no header has no entries.
 /// `new Date('2023-10-15 14:30:45.123').getTime()`: a date and time without a zone is local time.
-fn local_timestamp(text: &str) -> i64 {
-    let naive = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.3f").expect("LOG_ENTRY matched a date and time");
-    naive.and_local_timezone(chrono::Local).earliest().map_or_else(|| naive.and_utc().timestamp_millis(), |local| local.timestamp_millis())
+fn local_timestamp(text: &str) -> Option<i64> {
+    let naive = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.3f").ok()?;
+    Some(naive.and_local_timezone(chrono::Local).earliest().map_or_else(|| naive.and_utc().timestamp_millis(), |local| local.timestamp_millis()))
 }
 
+/// `parseLogEntries` over a whole text: an entry runs from its header line to the line before the next header; the
+/// text's last empty line belongs to none. A text whose first line is no header has no entries.
 pub fn parse_log_entries(lines: &[String]) -> Vec<LogEntry> {
     let header = |line: usize| LOG_ENTRY.captures(&lines[line]);
     let mut entries = Vec::new();

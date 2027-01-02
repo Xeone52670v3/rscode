@@ -14,9 +14,6 @@ use super::input_box_view::{InputId, InputLook, InputView};
 use crate::input_box::InputBox;
 use crate::notifications::{Node, parse_linked_text};
 
-/// notificationsDialogs.css (modern UI, on in 1.147.0): `min-width: 440px` on the content box, plus 4px padding and
-/// the 1px border each side.
-const MIN_WIDTH: f32 = 450.;
 /// `.dialog-buttons`' margin-left: long button rows align with the message text.
 const BUTTONS_MARGIN_LEFT: f32 = 67.;
 
@@ -301,11 +298,15 @@ impl Workbench {
             buttons_width += label_width.max(detail_width) + 8.;
             buttons = buttons.child(self.dialog_button(index, button, shown, shown.inputs.len() + index == focused, cx));
         }
-        let width = (buttons_width + 10.).max(MIN_WIDTH).min(f32::from(window.viewport_size().width) * 0.9);
+        // dialog.css sizes the content box. notificationsDialogs.css reduces both
+        // the minimum and the padding, and takes the toolbar out of normal flow.
+        let modern = self.modern_ui();
+        let (minimum, padding, radius) = if modern { (440., 4., 8.) } else { (480., 8., 12.) };
+        let width = (buttons_width.max(minimum) + 2. * (padding + 1.)).min(f32::from(window.viewport_size().width) * 0.9);
         // The details are markdown paragraphs, whose 13px margins also sit below the last one.
         let mut body = div().flex().flex_col().when(!dialog.details.is_empty(), |body| body.mb(px(13.)));
         if let Some(detail) = &dialog.detail {
-            body = body.child(div().line_height(px(20.)).text_color(self.color("descriptionForeground")).child(detail.clone()));
+            body = body.child(div().line_height(px(20.)).when(modern, |detail| detail.text_color(self.color("descriptionForeground"))).child(detail.clone()));
         }
         for (index, detail) in dialog.details.iter().filter(|detail| !detail.is_empty()).enumerate() {
             body = body.child(div().mt(px(13.)).child(self.dialog_markdown(index, detail, cx)));
@@ -335,8 +336,9 @@ impl Workbench {
         });
         let message_row = div()
             .flex()
-            .pt(px(16.))
-            .px(px(8.))
+            .pt(px(if modern { 16. } else { 0. }))
+            .pl(px(if modern { 8. } else { 12. }))
+            .pr(px(8.))
             .child(self.icon(dialog.icon, 24., 24., self.color(icon_color(dialog.icon))))
             .child(
                 div()
@@ -344,22 +346,24 @@ impl Workbench {
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .pl(px(8.))
-                    .pr(px(20.))
-                    .child(div().mt(px(2.)).mb(px(12.)).min_h(px(22.)).flex().items_center().font_weight(FontWeight::SEMIBOLD).child(dialog.message.clone()))
+                    .pl(px(if modern { 8. } else { 12. }))
+                    .pr(px(if modern { 20. } else { 0. }))
+                    .child(div()
+                        .mt(px(if modern { 2. } else { 0. }))
+                        .mb(px(if modern { 12. } else { 4. }))
+                        .text_size(px(if modern { 13. } else { 14. }))
+                        .min_h(px(22.)).flex().items_center().font_weight(FontWeight::SEMIBOLD).child(dialog.message.clone()))
                     .child(body)
                     .children(inputs)
                     .children(checkbox),
             );
         // dialog.ts: the close action resolves with the cancel button; notificationsDialogs.css puts it 8px from the corner.
-        let close = dialog.cancel.map(|cancel| {
+        let mut close = dialog.cancel.map(|cancel| {
             self.icon("close", 22., 16., foreground)
                 .id("dialog.close")
                 .role(gpui::Role::Button)
                 .aria_label(crate::nls::localize_key(Some("vs/base/browser/ui/dialog/dialog#dialogClose"), "Close Dialog").into_owned())
-                .absolute()
-                .top(px(8.))
-                .right(px(8.))
+                .when(modern, |button| button.absolute().top(px(8.)).right(px(8.)))
                 .rounded(px(4.))
                 .cursor_pointer()
                 .hover(|button| button.bg(self.color("toolbar.hoverBackground")))
@@ -372,27 +376,29 @@ impl Workbench {
         });
         let dialog_box = div()
             .id("custom-dialog")
+            .debug_selector(|| "custom-dialog".into())
             .relative()
             .w(px(width))
-            .p(px(4.))
+            .p(px(padding))
             .flex()
             .flex_col()
-            .rounded(px(8.))
+            .rounded(px(radius))
             .border_1()
             .border_color(self.color("widget.border"))
             .text_color(foreground)
             .text_size(px(13.))
             .line_height(px(18.2))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!modern, |dialog| dialog.child(div().flex().justify_end().h(px(24.)).pb(px(4.)).children(close.take())))
             .child(message_row)
-            .child(div().pt(px(16.)).flex().child(buttons.w_full()))
+            .child(div().pt(px(if modern { 16. } else { 20. })).flex().child(buttons.w_full()))
             .children(close);
         // frostedGlass.css (1.148): the glass sits on `.dialog-shadow`, behind the dialog box's border.
         let dialog_shadow = div()
             .relative()
-            .rounded(px(8.))
+            .rounded(px(radius))
             .shadow(vec![BoxShadow { color: rgba(0x00000026).into(), offset: point(px(0.), px(0.)), blur_radius: px(20.), spread_radius: px(0.), inset: false }])
-            .child(self.frosted_glass_fill("editorWidget.background", 8.))
+            .child(self.frosted_glass_fill("editorWidget.background", radius))
             .child(dialog_box);
         Some(
             div()

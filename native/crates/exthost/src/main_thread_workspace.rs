@@ -47,7 +47,7 @@ impl MainThreadWorkspace {
     }
 
     pub(crate) fn contains_file(&self, path: &Path) -> bool {
-        self.folders.iter().filter_map(WorkspaceFolder::local_path).any(|folder| path.starts_with(folder))
+        folders_containing(&self.folders, path).next().is_some()
     }
 
     /// The folders on disk, the ones ripgrep and `workspaceContains` look in: as `search_folders`, other schemes are
@@ -71,8 +71,7 @@ impl MainThreadWorkspace {
 
     /// The methods this module answers; other MainThreadWorkspace calls keep their default reply.
     pub fn serves(method: &str) -> bool {
-        matches!(method, "$startFileSearch" | "$startTextSearch" | "$checkExists")
-            || is_trust_request(method)
+        matches!(method, "$startFileSearch" | "$startTextSearch" | "$checkExists" | "$requestResourceTrust")
     }
 
     /// Starts request `req`; its reply comes later from `take_outgoing`.
@@ -81,7 +80,8 @@ impl MainThreadWorkspace {
             Some(Arg::Json(value)) => value.clone(),
             _ => Value::Null,
         };
-        if is_trust_request(method) {
+        // The port has no dialog for a resource's trust: git's openRepository registers no repository without a yes.
+        if method == "$requestResourceTrust" {
             let _ = self.sender.send((req, Outgoing::Reply(Message::ReplyOk { req, value: Reply::Json(json!(true)) })));
             return;
         }
@@ -114,7 +114,7 @@ impl MainThreadWorkspace {
         let query = search::query::text_query(&json(0), &self.search_folders(&json(1)), &json(2), &|folder, key| self.setting(folder, key));
         let request_id = json(3);
         std::thread::spawn(move || {
-            let result = search::text_search::search(&query, &rg, &cancellation, &mut |path, results| {
+            let result = search::text_search::search(&query, &rg, &cancellation, None, &mut |path, results| {
                 let file_match = json!({ "resource": file_uri(path), "results": results });
                 let _ = sender.send((req, Outgoing::TextSearchResult(vec![file_match, request_id.clone()])));
             });
@@ -158,6 +158,27 @@ impl MainThreadWorkspace {
     }
 }
 
+/// Only local workspaces share a disk watch. Keep the folder's spelling for folder-scoped settings.
+pub(crate) fn folders_containing<'a>(folders: &'a [WorkspaceFolder], path: &'a Path) -> impl Iterator<Item = &'a Path> {
+    let key = if cfg!(windows) { path.to_str().map(windows_folder_key) } else { None };
+    folders.iter().filter_map(WorkspaceFolder::local_path).filter(move |folder| {
+        if let Some(key) = &key && let Some(folder) = folder.to_str() {
+            return key.starts_with(&windows_folder_key(folder));
+        }
+        // Keep native component equality for paths that would lose information when converted to UTF-8.
+        path.starts_with(folder)
+    })
+}
+
+/// Compare an extended drive path as its ordinary spelling, without rewriting UNC or device namespaces.
+/// local_folder_key includes a trailing separator so that a sibling with the same prefix stays outside.
+fn windows_folder_key(path: &str) -> String {
+    let drive = path.strip_prefix(r"\\?\").filter(|rest| {
+        matches!(rest.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
+    });
+    config::workspace::local_folder_key(Path::new(drive.unwrap_or(path)))
+}
+
 /// A cancelled search answers `null`, as upstream maps a cancellation error.
 fn reply(req: u32, cancellation: &Cancellation, result: Result<Value, String>) -> Message {
     match result {
@@ -167,17 +188,17 @@ fn reply(req: u32, cancellation: &Cancellation, result: Result<Value, String>) -
     }
 }
 
-/// The port has no workspace trust: workspaceTrust.ts with `security.workspace.trust.enabled` off answers every
-/// trust request with true (git's openRepository registers no repository without it).
-fn is_trust_request(method: &str) -> bool {
-    matches!(method, "$requestResourceTrust" | "$requestWorkspaceTrust" | "$isResourceTrusted")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use config::registry::Registry;
     use config::uri::Uri;
+
+    #[test]
+    fn the_window_answers_what_it_trusts() {
+        assert!(!MainThreadWorkspace::serves("$isResourceTrusted"));
+        assert!(!MainThreadWorkspace::serves("$requestWorkspaceTrust"));
+    }
 
     #[test]
     fn only_file_folders_are_searched() {
@@ -288,5 +309,32 @@ mod tests {
         workspace.start(2, "$checkExists", &[Arg::Json(folders), Arg::Json(json!(["**/marker.json"]))]);
         assert_eq!(reply_of(&mut workspace, 2), json!(false));
         std::fs::remove_dir_all(log.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn contains_file_ignores_case_only_for_local_windows_folders() {
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None)));
+        let local = WorkspaceFolder::file(PathBuf::from("C:/Work/Repo"), "Repo".into());
+        let virtual_folder = WorkspaceFolder::new(Uri::new("memfs", "", "/c:/Virtual", "", "").unwrap(), "Virtual".into());
+        let workspace = MainThreadWorkspace::new(vec![local, virtual_folder], settings, Path::new("/app"), crate::Inbox::default().waker());
+        assert!(workspace.contains_file(Path::new("C:/Work/Repo")));
+        assert_eq!(workspace.contains_file(Path::new("c:/work/repo/src/lib.rs")), cfg!(windows));
+        assert!(!workspace.contains_file(Path::new("C:/Work/Repo2/file")));
+        assert!(!workspace.contains_file(Path::new("c:/Virtual/file")));
+        #[cfg(windows)]
+        {
+            assert!(workspace.contains_file(Path::new(r"\\?\C:\work\repo\src\lib.rs")));
+            assert!(!workspace.contains_file(Path::new(r"\\?\UNC\server\share\Work\Repo\file")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_non_unicode_folder_does_not_match_a_literal_replacement_character() {
+        use std::os::windows::ffi::OsStringExt;
+        let path = PathBuf::from("C:/Repo").join(std::ffi::OsString::from_wide(&[0xD800]));
+        let folders = [WorkspaceFolder::file(path.clone(), "local".into())];
+        assert!(folders_containing(&folders, &path.join("file")).next().is_some());
+        assert!(folders_containing(&folders, Path::new("C:/Repo/\u{fffd}/file")).next().is_none());
     }
 }

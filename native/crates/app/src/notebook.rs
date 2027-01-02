@@ -10,6 +10,7 @@ pub mod renderers;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -35,6 +36,8 @@ pub struct Notebooks {
     pub sent_editors: Vec<String>,
     pub sent_active: Option<String>,
     pub sent_visible: Vec<String>,
+    /// mainThreadNotebookEditors.ts `_currentViewColumnInfo`: the view column of each shown editor the host has.
+    pub sent_view_columns: serde_json::Map<String, Value>,
     /// The interactive windows (InteractiveEditorInput) and REPL editors (ReplEditorInput): notebook URI string,
     /// input URI and history.
     pub interactives: Vec<Interactive>,
@@ -146,6 +149,8 @@ pub struct NotebookEditor {
     pub input_focused: bool,
     /// The visible cell ranges the host last heard of, None before the first frame.
     pub visible_ranges: Option<Vec<(usize, usize)>>,
+    /// The selections the host last heard of, in `addedEditors` or since.
+    pub sent_selections: Vec<(usize, usize)>,
     pub cell_list: CellList,
 }
 
@@ -317,6 +322,8 @@ pub struct Applied {
     /// The `$acceptModelChanged` event, `None` when nothing changed.
     pub event: Option<Value>,
     pub document_metadata_changed: bool,
+    /// Some metadata is retained by the serializer even though changing it alone does not dirty the model.
+    snapshot_metadata_changed: bool,
     pub added: Vec<NewCellText>,
     pub removed: Vec<Cell>,
     /// `computeUndoRedo`: the edits that undo these, the last applied first. A replace's inverse names the cells it
@@ -325,11 +332,15 @@ pub struct Applied {
 }
 
 pub struct NotebookModel {
+    /// A reopened notebook starts at version zero again, even at the same URI.
+    pub(crate) instance_id: u64,
     pub uri: Value,
     pub view_type: String,
     pub metadata: Value,
     pub cells: Vec<Cell>,
     pub version_id: u64,
+    /// The last model version that changed the serializer's input. Host events also count transient edits.
+    pub(crate) snapshot_version_id: u64,
     next_handle: u64,
     pub dirty: bool,
     /// notebookEditorModelResolverServiceImpl.ts `isScratchpad`: changes never make it dirty (an interactive window
@@ -346,7 +357,9 @@ pub struct NotebookModel {
 impl NotebookModel {
     /// `NotebookTextModel` from `NotebookData` (a `NotebookDataDto`); the new cells' texts are returned with it.
     pub fn new(uri: Value, view_type: &str, data: &Value, transient: Value) -> (Self, Vec<NewCellText>) {
-        let mut model = NotebookModel { uri, view_type: view_type.to_owned(), metadata: object_or_empty(&data["metadata"]), cells: Vec::new(), version_id: 0, next_handle: 0, dirty: false, scratchpad: false, repl_working_copy: false, modified: false, transient };
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let mut model = NotebookModel { instance_id, uri, view_type: view_type.to_owned(), metadata: object_or_empty(&data["metadata"]), cells: Vec::new(), version_id: 0, snapshot_version_id: 0, next_handle: 0, dirty: false, scratchpad: false, repl_working_copy: false, modified: false, transient };
         let cells = data["cells"].as_array().cloned().unwrap_or_default();
         let (cells, texts) = model.create_cells(&cells);
         model.cells = cells;
@@ -355,6 +368,11 @@ impl NotebookModel {
 
     pub fn uri_string(&self) -> String {
         uri_string(&self.uri)
+    }
+
+    /// workingCopyBackupTracker.ts also backs up modified scratchpads, which never become dirty.
+    pub(crate) fn needs_backup(&self) -> bool {
+        self.dirty || (self.scratchpad && self.modified)
     }
 
     pub fn index_of_cell(&self, cell_uri: &Value) -> Option<usize> {
@@ -396,7 +414,7 @@ impl NotebookModel {
             .collect();
         let mut metadata = without_keys(&self.metadata, &self.transient["transientDocumentMetadata"]);
         // notebookServiceImpl.ts keeps it for the ipynb serializer to write the file's indentation back.
-        if let Some(indent) = self.metadata["indentAmount"].as_str().filter(|indent| !indent.is_empty()) {
+        if let Some(indent) = snapshot_indent(&self.metadata) {
             metadata["indentAmount"] = json!(indent);
         }
         json!({ "metadata": metadata, "cells": cells })
@@ -463,6 +481,9 @@ impl NotebookModel {
             return Ok(applied);
         }
         self.version_id += 1;
+        if dirtying || applied.snapshot_metadata_changed {
+            self.snapshot_version_id = self.version_id;
+        }
         self.dirty |= dirtying && !self.scratchpad;
         self.modified |= dirtying;
         applied.event = Some(json!({ "rawEvents": events, "versionId": self.version_id }));
@@ -533,25 +554,26 @@ impl NotebookModel {
             }
             edit::METADATA | edit::PARTIAL_METADATA => {
                 let index = cell_index(self)?;
-                let old = self.cells[index].metadata.clone();
+                let old = &self.cells[index].metadata;
                 let metadata = match kind {
                     edit::METADATA => object_or_empty(&edit["metadata"]),
-                    _ => merged(&old, &edit["metadata"]),
+                    _ => merged(old, &edit["metadata"]),
                 };
-                if metadata == old {
+                if &metadata == old {
                     return Ok(false);
                 }
-                self.cells[index].metadata = metadata.clone();
+                let dirtying = metadata_changed(old, &metadata, &self.transient["transientCellMetadata"]);
+                let old = std::mem::replace(&mut self.cells[index].metadata, metadata);
                 applied.undo.insert(0, json!({ "editType": edit::METADATA, "index": index, "metadata": old }));
-                events.push(json!({ "kind": change::CELL_METADATA, "index": index, "metadata": metadata }));
-                let transient = &self.transient["transientCellMetadata"];
-                Ok(without_keys(&old, transient) != without_keys(&metadata, transient))
+                events.push(json!({ "kind": change::CELL_METADATA, "index": index, "metadata": self.cells[index].metadata }));
+                Ok(dirtying)
             }
             edit::PARTIAL_INTERNAL_METADATA => {
                 let index = cell_index(self)?;
                 let internal_metadata = merged(&self.cells[index].internal_metadata, &edit["internalMetadata"]);
-                self.cells[index].internal_metadata = internal_metadata.clone();
-                events.push(json!({ "kind": change::CELL_INTERNAL_METADATA, "index": index, "internalMetadata": internal_metadata }));
+                applied.snapshot_metadata_changed |= execution_summary_changed(&self.cells[index].internal_metadata, &internal_metadata);
+                self.cells[index].internal_metadata = internal_metadata;
+                events.push(json!({ "kind": change::CELL_INTERNAL_METADATA, "index": index, "internalMetadata": self.cells[index].internal_metadata }));
                 Ok(false)
             }
             edit::CELL_LANGUAGE => {
@@ -570,8 +592,8 @@ impl NotebookModel {
                 if metadata == self.metadata {
                     return Ok(false);
                 }
-                let transient = &self.transient["transientDocumentMetadata"];
-                let dirtying = without_keys(&self.metadata, transient) != without_keys(&metadata, transient);
+                let dirtying = metadata_changed(&self.metadata, &metadata, &self.transient["transientDocumentMetadata"]);
+                applied.snapshot_metadata_changed |= snapshot_indent(&self.metadata) != snapshot_indent(&metadata);
                 let old = std::mem::replace(&mut self.metadata, metadata);
                 applied.undo.insert(0, json!({ "editType": edit::DOCUMENT_METADATA, "metadata": old }));
                 applied.document_metadata_changed = true;
@@ -584,6 +606,7 @@ impl NotebookModel {
     /// `_bindCellContentHandler` for a text change of the cell at `index`: the next version, dirty.
     pub fn cell_content_changed(&mut self, index: usize) -> Value {
         self.version_id += 1;
+        self.snapshot_version_id = self.version_id;
         self.dirty |= !self.scratchpad;
         self.modified = true;
         json!({ "rawEvents": [{ "kind": change::CELL_CONTENT, "index": index }], "versionId": self.version_id })
@@ -931,6 +954,26 @@ fn merged(old: &Value, partial: &Value) -> Value {
         }
     }
     Value::Object(map)
+}
+
+fn snapshot_indent(metadata: &Value) -> Option<&str> {
+    metadata["indentAmount"].as_str().filter(|indent| !indent.is_empty())
+}
+
+/// extHostTypeConverters.ts `NotebookCellExecutionSummary.to` exposes only these fields of
+/// `internalMetadata` to the serializer. Timing is available only with both endpoints.
+fn execution_summary_changed(before: &Value, after: &Value) -> bool {
+    fn timing(metadata: &Value) -> Option<(&Value, &Value)> {
+        let (start, end) = (&metadata["runStartTime"], &metadata["runEndTime"]);
+        (start.is_number() && end.is_number()).then_some((start, end))
+    }
+    before.get("executionOrder") != after.get("executionOrder") || before.get("lastRunSuccess") != after.get("lastRunSuccess") || timing(before) != timing(after)
+}
+
+/// Compare the keys kept by `without_keys` without building two filtered copies on every edit.
+fn metadata_changed(before: &Value, after: &Value, transient: &Value) -> bool {
+    before.as_object().into_iter().flatten().any(|(key, value)| transient[key.as_str()] != true && after.get(key.as_str()) != Some(value))
+        || after.as_object().into_iter().flatten().any(|(key, _)| transient[key.as_str()] != true && before.get(key.as_str()).is_none())
 }
 
 /// The metadata without the keys a `TransientMetadata` (`{ key: true }`) marks.

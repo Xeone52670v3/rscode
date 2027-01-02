@@ -2,7 +2,7 @@
 //! viewModelLines.ts `ViewModelLinesFromProjectedModel` maps model positions onto the wrapped and folded view.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -12,7 +12,7 @@ use gpui_sum_tree::{Bias, ContextLessSummary, Item, SeekTarget, SumTree};
 
 use super::cursor::{self, Position, Selection};
 use super::graphemes::{self, GraphemeBreakType};
-use super::injected_text::{InjectedText, LineLayout, WrapWidth};
+use super::injected_text::{InjectedText, InjectionOwner, LineLayout, WrapWidth};
 use super::{OpenEditor, folding, is_basic_ascii_line, minimap::is_full_width_character};
 
 /// The `wordWrapBreakBeforeCharacters` and `wordWrapBreakAfterCharacters` defaults (editorOptions.ts); they have no
@@ -143,18 +143,24 @@ struct Unit<'a> {
 }
 
 /// `text` with `injections` (by column) applied, as units. An injection's chars share its text width evenly, as a
-/// monospace font draws them at any size.
+/// monospace font draws them at any size. An extension's decoration content is CSS content upstream, which wrapping
+/// does not see: it has no unit, only its drawn width counts before the units after it.
 fn line_units<'a>(text: &str, injections: &'a [InjectedText]) -> Vec<Unit<'a>> {
     let mut units = Vec::new();
     let mut pending = injections.iter().enumerate().peekable();
     for (column, c) in text.chars().map(Some).chain([None]).enumerate() {
         let mut injected_before = 0.;
+        let decoration_content = Cell::new(0.);
         let mut push = |units: &mut Vec<Unit<'a>>, c, fixed, wrap_width, drawn: f64| {
             units.push(Unit { column, c, fixed, wrap_width, drawn: Some(drawn), injected_before, hint_char: None });
-            injected_before += drawn;
+            injected_before += decoration_content.take() + drawn;
         };
         while let Some((injection_index, injection)) = pending.next_if(|(_, injection)| injection.position.column == column) {
             let (columns, chars) = (injection.columns as f64, injection.content.chars().count());
+            if injection.owner == InjectionOwner::DecorationContent {
+                decoration_content.set(decoration_content.get() + columns);
+                continue;
+            }
             match injection.wrap {
                 WrapWidth::Fixed => push(&mut units, None, injection.content.as_str(), Some(columns), columns),
                 WrapWidth::Chars if chars == 0 => push(&mut units, None, "", Some(0.), columns),
@@ -332,7 +338,7 @@ pub fn line_breaks_shaped(classifier: &Classifier, text: &str, options: &WrapOpt
         offsets.push(units[i].column);
         injected.push((units[i].injected_before + split_padding(i, units[i].column) + own_right_side) as f32);
     }
-    let trailing: f64 = units.iter().filter(|unit| unit.column == model_chars.len()).filter_map(|unit| unit.drawn).sum();
+    let trailing: f64 = injections.iter().filter(|injection| injection.position.column == model_chars.len()).map(|injection| injection.columns as f64).sum();
     offsets.push(model_chars.len());
     injected.push((trailing + split_padding(units.len(), model_chars.len())) as f32);
     visible_columns.push(visible);
@@ -840,17 +846,19 @@ impl OpenEditor {
     }
 
     /// `MoveOperations.vertical` over view lines: keeps the visible column of the view line, plus the leftover,
-    /// and goes to the document's edge when there is no view line to go to.
+    /// and goes to the document's edge when there is no view line to go to. Down skips view lines of injected text alone
+    /// (`moveDown`): their positions are on the view line before them.
     fn vertical_in_view(&self, position: Position, row_end: bool, leftover: isize, down: bool, count: usize) -> (Position, isize, bool) {
         let view_line = self.position_view_line(position, row_end);
         let segment = self.segment(view_line);
         let visible = self.segment_visible_column(segment, position.column).round() as isize + leftover;
         let last = self.last_shown_position();
         let was_at_edge = if down { position == last } else { position == Position::default() };
-        let (moved, moved_end) = match (down, view_line) {
-            (true, line) if line + count >= self.view_line_count() => (last, false),
-            (false, line) if line < count => (Position::default(), false),
-            _ => self.segment_column(if down { view_line + count } else { view_line - count }, visible.max(0) as f32),
+        let column_on = |target| self.segment_column(target, visible.max(0) as f32);
+        let (moved, moved_end) = match down {
+            true => (view_line + count..self.view_line_count()).map(column_on).find(|&(moved, moved_end)| self.position_view_line(moved, moved_end) > view_line).unwrap_or((last, false)),
+            false if view_line < count => (Position::default(), false),
+            false => column_on(view_line - count),
         };
         let moved_view_line = self.position_view_line(moved, moved_end);
         let moved_visible = self.segment_visible_column(self.segment(moved_view_line), moved.column).round() as isize;
@@ -923,21 +931,24 @@ impl OpenEditor {
         self.word_wrap.row_ends = (!heads.is_empty()).then(|| (self.selections.clone(), heads));
     }
 
-    /// `getViewLineContent`: the wrapped indent's spaces, then the segment's text.
-    pub fn view_line_text(&self, view_line: usize) -> Cow<'_, str> {
+    /// `getViewLineContent`: the wrapped indent's spaces, then the segment's text; an unwrapped line's only up to its
+    /// `max_chars`th char: the minimap draws a line's start alone, and copying a minified file's line of megabytes on
+    /// each of its draws cost a frame.
+    pub fn view_line_text_prefix(&self, view_line: usize, max_chars: usize) -> Cow<'_, str> {
         let segment = self.segment(view_line);
         let document = self.document();
         let text = &document.lines[segment.line];
         if segment.first && segment.last {
-            return Cow::Owned(text.clone());
+            let end = text.char_indices().nth(max_chars).map_or(text.len(), |(byte, _)| byte);
+            return Cow::Owned(text[..end].to_owned());
         }
         Cow::Owned(" ".repeat(segment.indent) + &text.chars().skip(segment.start).take(segment.end - segment.start).collect::<String>())
     }
 
-    /// `view_line_text` with its minimap token runs (byte ends and colors), cut from the model line's `runs`.
-    pub fn view_line_minimap_data(&self, view_line: usize, runs: Vec<(usize, [u8; 3])>) -> (Cow<'_, str>, Vec<(usize, [u8; 3])>) {
+    /// `view_line_text_prefix` with its minimap token runs (byte ends and colors), cut from the model line's `runs`.
+    pub fn view_line_minimap_data(&self, view_line: usize, runs: Vec<(usize, [u8; 3])>, max_chars: usize) -> (Cow<'_, str>, Vec<(usize, [u8; 3])>) {
         let segment = self.segment(view_line);
-        let text = self.view_line_text(view_line);
+        let text = self.view_line_text_prefix(view_line, max_chars);
         if segment.first && segment.last {
             return (text, runs);
         }

@@ -341,10 +341,15 @@ pub struct SoundPlayer {
     sounds: HashMap<&'static str, Retained<NSSound>>,
     #[cfg(target_os = "linux")]
     players: HashMap<&'static str, std::process::Child>,
-    /// The files MCI opened, each under its own alias.
+    /// The files MCI opened, each under its own instance-scoped alias.
     #[cfg(target_os = "windows")]
     opened: std::collections::HashSet<&'static str>,
+    #[cfg(any(target_os = "windows", test))]
+    instance_id: u64,
 }
+
+#[cfg(any(target_os = "windows", test))]
+static NEXT_PLAYER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl SoundPlayer {
     pub fn new(app_root: &Path) -> Self {
@@ -356,6 +361,8 @@ impl SoundPlayer {
             players: HashMap::new(),
             #[cfg(target_os = "windows")]
             opened: std::collections::HashSet::new(),
+            #[cfg(any(target_os = "windows", test))]
+            instance_id: NEXT_PLAYER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -382,7 +389,7 @@ impl SoundPlayer {
     /// MCI's `mpegvideo` device decodes mp3 through Media Foundation; `setaudio` takes the volume in 0..1000.
     #[cfg(target_os = "windows")]
     pub fn play(&mut self, file_name: &'static str, volume_percent: f64) {
-        let alias = file_name.replace(['.', '-'], "_");
+        let alias = self.mci_alias(file_name);
         if !self.opened.contains(file_name) {
             let path = self.media.join(file_name);
             if let Err(error) = mci(&format!("open \"{}\" type mpegvideo alias {alias}", path.display())) {
@@ -395,6 +402,11 @@ impl SoundPlayer {
         if let Err(error) = mci(&format!("setaudio {alias} volume to {volume}")).and_then(|()| mci(&format!("play {alias} from 0"))) {
             eprintln!("Error while playing sound: MCI error {error} ({file_name})");
         }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn mci_alias(&self, file_name: &str) -> String {
+        mci_alias_for(self.instance_id, file_name)
     }
 
     #[cfg(target_os = "macos")]
@@ -412,6 +424,21 @@ impl SoundPlayer {
         sound.setCurrentTime(0.);
         sound.setVolume((volume_percent / 100.) as f32);
         sound.play();
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn mci_alias_for(instance_id: u64, file_name: &str) -> String {
+    format!("rscode_{instance_id}_{}", file_name.replace(['.', '-'], "_"))
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SoundPlayer {
+    fn drop(&mut self) {
+        let instance_id = self.instance_id;
+        for file_name in self.opened.drain() {
+            let _ = mci(&format!("close {}", mci_alias_for(instance_id, file_name)));
+        }
     }
 }
 
@@ -457,5 +484,13 @@ mod tests {
                 assert!(media.join(sound).is_file(), "{sound}");
             }
         }
+    }
+
+    #[test]
+    fn mci_aliases_are_scoped_per_player_instance() {
+        let a = SoundPlayer::new(Path::new("."));
+        let b = SoundPlayer::new(Path::new("."));
+        assert_ne!(a.mci_alias("save-done.mp3"), b.mci_alias("save-done.mp3"));
+        assert!(!a.mci_alias("save-done.mp3").contains(['.', '-']));
     }
 }

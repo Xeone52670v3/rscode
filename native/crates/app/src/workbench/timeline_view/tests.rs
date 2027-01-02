@@ -337,3 +337,132 @@ fn a_click_on_a_header_action_does_not_focus_the_header(cx: &mut TestAppContext)
     });
     assert_eq!(focus, (false, false, true), "the click pins the timeline and moves no focus");
 }
+
+/// `count` items with a hover each, the newest first, and a "Load more" row with `more`.
+fn show_items(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, count: usize, more: bool) {
+    let item = |index: usize| crate::timeline::TimelineItem {
+        handle: format!("git|{index}"),
+        source: "git".into(),
+        id: None,
+        label: format!("change {index}"),
+        label_from_resource: false,
+        description: None,
+        tooltip: Some(format!("change {index}")),
+        timestamp: 1_000_000 - index as i64,
+        theme_icon: None,
+        command: None,
+        context_value: None,
+        resource_uri: None,
+    };
+    workbench.update(cx, |workbench, cx| {
+        workbench.timeline.model.max_item_count = count;
+        workbench.timeline.model.timelines = vec![crate::timeline::TimelineAggregate { source: "git".into(), items: (0..count).map(item).collect(), cursor: more.then(|| "next".into()), stale: false }];
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Where the timeline's list is, how far it is scrolled, and the painted bounds of row `index`.
+fn painted_row(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, index: usize) -> (gpui::Bounds<gpui::Pixels>, f32, Option<gpui::Bounds<gpui::Pixels>>) {
+    workbench.read_with(cx, |workbench, _| {
+        let scroll = &workbench.timeline.scroll;
+        (scroll.bounds(), -f32::from(scroll.offset().y), workbench.painted_hover_bounds(&gpui::SharedString::from(format!("timeline-hover-git|{index}")).into()))
+    })
+}
+
+/// The rows in view are painted where a list that builds every row has them, and a key reveals its row as GPUI's
+/// `scroll_to_item` did over that list: the least scroll that shows the whole row. Items the view loses leave no gap.
+#[gpui::test]
+fn keys_reveal_rows_out_of_view(cx: &mut TestAppContext) {
+    let (_dir, workbench, _receiver, cx) = workbench_in("timeline-rows", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        register_git(workbench, true, cx);
+        workbench.update_timeline(cx);
+        workbench.timeline.model.pending.clear();
+        window.focus(&workbench.timeline.focus.clone(), cx);
+    });
+    show_items(&workbench, cx, 300, false);
+    let mut count = 300;
+    let mut seed = 0x9e37_79b9_u32;
+    for step in 0..120 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let random = seed as usize;
+        let (list, before, _) = painted_row(&workbench, cx, 0);
+        let viewport = f32::from(list.size.height);
+        assert!(viewport > 60., "{step}: the list shows, {list:?}");
+        let key = ["down", "up", "pagedown", "pageup", "home", "end", "", ""][random % 8];
+        if key.is_empty() {
+            count = [5, 300, 300][random / 8 % 3];
+            show_items(&workbench, cx, count, false);
+            workbench.update(cx, |workbench, cx| workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("timeline-tree"), gpui::point(0., (random / 64 % 7000) as f32), cx));
+            cx.run_until_parked();
+        } else {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            let handles = workbench.read_with(cx, |workbench, _| workbench.timeline_row_handles());
+            let focused = workbench.read_with(cx, |workbench, _| workbench.timeline.focused.clone().unwrap());
+            let top = handles.iter().position(|handle| *handle == focused).unwrap() as f32 * 22.;
+            let revealed = if top < before { top } else if top + 22. > before + viewport { top + 22. - viewport } else { before };
+            assert_eq!(painted_row(&workbench, cx, 0).1, revealed, "{step}: {key} to {focused} from {before}");
+        }
+        let (list, scroll, _) = painted_row(&workbench, cx, 0);
+        for index in 0..count {
+            let top = f32::from(list.top()) + 22. * index as f32 - scroll;
+            if top + 22. > f32::from(list.top()) && top < f32::from(list.bottom()) {
+                let painted = painted_row(&workbench, cx, index).2.map(|bounds| f32::from(bounds.top()));
+                assert!(painted.is_some_and(|painted| (painted - top).abs() <= 1.), "{step} {key}: row {index} at {top}, painted at {painted:?}");
+            }
+        }
+    }
+}
+
+/// listView.ts renders the rows in the viewport only; timelinePane.ts `onDidScrollToEnd` asks for the next page once "Load
+/// more" scrolls into view, not before.
+#[gpui::test]
+fn the_timeline_builds_only_the_rows_in_view_and_loads_more_at_its_end(cx: &mut TestAppContext) {
+    let (_dir, workbench, receiver, cx) = workbench_in("timeline-rows-end", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        register_git(workbench, true, cx);
+        workbench.update_timeline(cx);
+        workbench.timeline.model.pending.clear();
+        window.focus(&workbench.timeline.focus.clone(), cx);
+    });
+    show_items(&workbench, cx, 300, true);
+    timeline_requests(&receiver);
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert!(painted_row(&workbench, cx, 0).2.is_some() && painted_row(&workbench, cx, 299).2.is_none());
+    assert!(timeline_requests(&receiver).is_empty());
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert!(painted_row(&workbench, cx, 0).2.is_none() && painted_row(&workbench, cx, 299).2.is_some());
+    let mut requests = timeline_requests(&receiver);
+    assert_eq!(requests.len(), 1);
+    // A dropped request would ask again on every frame.
+    answer(&mut requests[0], json!([]));
+    cx.run_until_parked();
+}
+
+/// Shift+F10 anchors the item menu at the focused row where it is painted, in a scrolled list too.
+#[gpui::test]
+fn shift_f10_shows_the_menu_at_a_scrolled_row(cx: &mut TestAppContext) {
+    let (_dir, workbench, _receiver, cx) = workbench_in("timeline-rows-menu", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        register_git(workbench, true, cx);
+        workbench.update_timeline(cx);
+        workbench.timeline.model.pending.clear();
+        window.focus(&workbench.timeline.focus.clone(), cx);
+        let entry = crate::menus::Entry::Command { id: "test.item".into(), precondition: None, toggled: None, alt: None };
+        workbench.menus.push(crate::menus::MenuItem { menu: MenuId::TimelineItemContext, entry, title: "Test Item".into(), group: "1_test".into(), order: 1., when: None });
+    });
+    show_items(&workbench, cx, 300, false);
+    cx.simulate_keystrokes("end pageup");
+    cx.run_until_parked();
+    let focused = workbench.read_with(cx, |workbench, _| workbench.timeline.focused.clone().unwrap());
+    let row = painted_row(&workbench, cx, focused.strip_prefix("git|").unwrap().parse().unwrap()).2.unwrap();
+    cx.simulate_keystrokes("shift-f10");
+    let origin = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().unwrap().levels[0].origin);
+    assert_eq!(origin, gpui::point(row.left(), row.bottom()));
+}

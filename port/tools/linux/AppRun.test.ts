@@ -14,20 +14,25 @@ function script(path: string, body: string) {
 }
 
 // Starts AppRun as the AppImage does: the executable name filled in, APPDIR set by the runtime. `app` is the body of
-// the fake binary, `ldd` the output of the fake ldd. A fake zenity records the dialog it would show.
-function run({ app, bundled = false, ldd = '', lddError = '', display = true, args = [] as string[] }) {
+// the fake binary, `ldd` the output of the fake ldd, `ldconfig` that of the fake `ldconfig -p` (`null`: it fails). `gles`
+// adds the image's gles/none and gles/fallback folders, `arch` is the image's `uname -m`, `libraryPath` the
+// LD_LIBRARY_PATH it starts with and `cwd` its folder. A fake zenity records the dialog it would show.
+function run({ app, bundled = false, gles = false, arch = 'x86_64', libraryPath = '', cwd = undefined as string | undefined, ldd = '', lddError = '', ldconfig = '' as string | null, display = true, args = [] as string[] }) {
 	const dir = mkdtempSync(join(tmpdir(), 'apprun-'));
 	dirs.push(dir);
 	if (bundled) mkdirSync(join(dir, 'webkit'));
+	if (gles) for (const name of ['none', 'fallback']) mkdirSync(join(dir, 'gles', name), { recursive: true });
 	const appRun = join(dir, 'AppRun');
-	writeFileSync(appRun, readFileSync(join(import.meta.dir, 'AppRun'), 'utf8').replaceAll('@@NAME@@', 'rscode'));
+	writeFileSync(appRun, readFileSync(join(import.meta.dir, 'AppRun'), 'utf8').replaceAll('@@NAME@@', 'rscode').replaceAll('@@ARCH@@', arch));
 	script(join(dir, 'rscode'), app);
 	writeFileSync(join(dir, 'ldd.stdout'), ldd);
 	writeFileSync(join(dir, 'ldd.stderr'), lddError);
 	script(join(dir, 'ldd'), 'cat "$APPDIR/ldd.stdout"; cat "$APPDIR/ldd.stderr" >&2');
+	writeFileSync(join(dir, 'ldconfig.stdout'), ldconfig ?? '');
+	script(join(dir, 'ldconfig'), ldconfig === null ? 'exit 1' : 'cat "$APPDIR/ldconfig.stdout"');
 	script(join(dir, 'zenity'), `printf '%s\\n' "$@" > '${join(dir, 'dialog')}'`);
-	const env = { ...process.env, APPDIR: dir, PATH: `${dir}${delimiter}${process.env.PATH}`, DISPLAY: display ? ':0' : '', WAYLAND_DISPLAY: '' };
-	const result = Bun.spawnSync(['sh', appRun, ...args], { env });
+	const env = { ...process.env, APPDIR: dir, PATH: `${dir}${delimiter}${process.env.PATH}`, DISPLAY: display ? ':0' : '', WAYLAND_DISPLAY: '', LD_LIBRARY_PATH: libraryPath };
+	const result = Bun.spawnSync(['sh', appRun, ...args], { env, cwd });
 	const dialogFile = join(dir, 'dialog');
 	return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString(), dialog: existsSync(dialogFile) ? readFileSync(dialogFile, 'utf8') : undefined };
 }
@@ -90,5 +95,90 @@ test.skipIf(process.platform !== 'linux')('WebKit finds helpers under the mount 
 		app: 'test "$(readlink /proc/self/fd/9)" = "$APPDIR/webkit" && test "$WEBKIT_INJECTED_BUNDLE_PATH" = "$APPDIR/webkit/injected-bundle" && echo "$LD_LIBRARY_PATH"',
 	});
 	expect(code).toBe(0);
-	expect(stdout.trim()).toBe(process.env.LD_LIBRARY_PATH ?? '');
+	expect(stdout.trim()).toBe('');
+});
+
+// A folder holding a libGLESv2.so.2 with an ELF header: 64-bit for x86-64 (e_machine 0x3e) unless told otherwise.
+function hostLibrary({ elfClass = 2, machine = 0x3e, folder = '' } = {}) {
+	const top = mkdtempSync(join(tmpdir(), 'apprun-host-'));
+	dirs.push(top);
+	const dir = join(top, folder);
+	mkdirSync(dir, { recursive: true });
+	const header = new Uint8Array(64);
+	header.set([0x7f, 0x45, 0x4c, 0x46, elfClass, 1, 1]);
+	header.set([3, 0, machine & 0xff, machine >> 8], 16);
+	writeFileSync(join(dir, 'libGLESv2.so.2'), header);
+	return dir;
+}
+// ldconfig -p starts with a header and indents each entry with a tab.
+const cache = (...entries: string[]) => `${entries.length} libs found in cache \`/etc/ld.so.cache'\n${entries.map(entry => `\t${entry}\n`).join('')}`;
+const noCache = cache();
+const glesDescriptor = 'readlink /proc/self/fd/8; echo "path=$LD_LIBRARY_PATH"';
+const notLinux = process.platform !== 'linux';
+test.skipIf(notLinux)("a host's own libGLESv2 is kept: descriptor 8 names the empty folder (rscode#1211)", () => {
+	const ldconfig = cache(`libGLESv2.so.2 (libc6,x86-64) => ${hostLibrary()}/libGLESv2.so.2`);
+	const { code, stdout } = run({ bundled: true, gles: true, ldconfig, app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain('/gles/none\n');
+	expect(stdout).toContain('path=\n');
+});
+test.skipIf(notLinux)('a cached host copy whose path has a space is kept', () => {
+	const ldconfig = cache(`libGLESv2.so.2 (libc6,x86-64) => ${hostLibrary({ folder: 'graphics driver' })}/libGLESv2.so.2`);
+	const { code, stdout } = run({ bundled: true, gles: true, ldconfig, app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain('/gles/none\n');
+});
+test.skipIf(notLinux)('a host without libGLESv2 gets the bundled copy through descriptor 8, not a library path', () => {
+	const { code, stdout } = run({ bundled: true, gles: true, ldconfig: noCache, app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain('/gles/fallback\n');
+	expect(stdout).toContain('path=\n');
+});
+// The cache entry counts only for the image's architecture, and only when its file is there (rscode#1417).
+test.skipIf(notLinux).each([
+	['x86_64', '(libc6)', true, '/gles/fallback'],
+	['x86_64', '(libc6,x86-64, OS ABI: Linux 3.2.0)', true, '/gles/none'],
+	['x86_64', '(libc6,x86-64)', false, '/gles/fallback'],
+	['aarch64', '(libc6,AArch64)', true, '/gles/none'],
+	['aarch64', '(libc6,x86-64)', true, '/gles/fallback'],
+])('on %s, a cache entry %s whose file exists: %p, selects %s', (arch, tag, exists, folder) => {
+	const path = exists ? `${hostLibrary()}/libGLESv2.so.2` : '/nonexistent/libGLESv2.so.2';
+	const { code, stdout } = run({ bundled: true, gles: true, arch, ldconfig: cache(`libGLESv2.so.2 ${tag} => ${path}`), app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain(`${folder}\n`);
+});
+test.skipIf(notLinux)("a host libGLESv2 on LD_LIBRARY_PATH but not in the cache is kept: the RPATH's fallback would hide it", () => {
+	const libraryPath = `/nonexistent:${hostLibrary()}`;
+	const { code, stdout } = run({ bundled: true, gles: true, libraryPath, ldconfig: noCache, app: glesDescriptor });
+	expect(code).toBe(0);
+	expect(stdout).toContain('/gles/none\n');
+	expect(stdout).toContain(`path=${libraryPath}\n`);
+});
+// As the loader reads LD_LIBRARY_PATH: `;` separates as `:` does, and an empty entry, a trailing `:` included, is the current folder.
+test.skipIf(notLinux).each([
+	['/nonexistent;@', undefined],
+	[':/nonexistent', '@'],
+	['/nonexistent:', '@'],
+	['/nonexistent::/nonexistent2', '@'],
+])('LD_LIBRARY_PATH %j (@ the host folder) with the folder %j counts the host copy', (template, cwdTemplate) => {
+	const host = hostLibrary();
+	const libraryPath = template.replace('@', host);
+	const { stdout } = run({ bundled: true, gles: true, libraryPath, cwd: cwdTemplate && host, ldconfig: noCache, app: glesDescriptor });
+	expect(stdout).toContain('/gles/none\n');
+	expect(stdout).toContain(`path=${libraryPath}\n`);
+});
+test.skipIf(notLinux).each([
+	['a 32-bit copy', { elfClass: 1, machine: 0x03 }],
+	['an AArch64 copy', { machine: 0xb7 }],
+])('%s on LD_LIBRARY_PATH cannot load in an x86-64 image, so it gets the fallback', (_, elf) => {
+	const { stdout } = run({ bundled: true, gles: true, libraryPath: hostLibrary(elf), ldconfig: noCache, app: glesDescriptor });
+	expect(stdout).toContain('/gles/fallback\n');
+});
+test.skipIf(notLinux)('an AArch64 image takes an AArch64 copy on LD_LIBRARY_PATH', () => {
+	expect(run({ bundled: true, gles: true, arch: 'aarch64', libraryPath: hostLibrary({ machine: 0xb7 }), ldconfig: noCache, app: glesDescriptor }).stdout).toContain('/gles/none\n');
+});
+test.skipIf(notLinux)('without a linker cache, a host copy on LD_LIBRARY_PATH still counts and none gets the fallback', () => {
+	expect(run({ bundled: true, gles: true, libraryPath: hostLibrary(), ldconfig: null, app: glesDescriptor }).stdout).toContain('/gles/none\n');
+	// An architecture without default folders here, so the build host's own libraries play no part.
+	expect(run({ bundled: true, gles: true, arch: 'riscv64', ldconfig: null, app: glesDescriptor }).stdout).toContain('/gles/fallback\n');
 });

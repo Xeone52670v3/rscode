@@ -433,15 +433,15 @@ impl FileDiff {
     pub fn clear_layout(&mut self) {
         for (editor, placed) in [(self.original_editor.as_mut(), &mut self.placed_zones.0), (self.modified_editor.as_mut(), &mut self.placed_zones.1)] {
             let Some(editor) = editor else { continue };
-            for id in placed.drain(..) {
-                editor.remove_view_zone(id);
+            if !placed.is_empty() {
+                editor.remove_view_zones(placed.drain(..));
             }
             editor.folding.set_hidden_areas(Vec::new());
         }
     }
 
-    /// Places `side_layout` in `side`'s editor.
-    pub fn place_layout(&mut self, side: ZoneSide, rows: &[Row], line_height: f32, placeholder_height: f32) {
+    /// Places `side_layout` in `side`'s editor, whose zones hold content `min_columns` columns wide (the inline deleted lines).
+    pub fn place_layout(&mut self, side: ZoneSide, rows: &[Row], line_height: f32, placeholder_height: f32, min_columns: f32) {
         let (zones, hidden) = self.side_layout(rows, side, &self.own_zones(side), line_height, placeholder_height);
         let (editor, placed) = match side {
             ZoneSide::Original => (self.original_editor.as_mut(), &mut self.placed_zones.0),
@@ -450,7 +450,7 @@ impl FileDiff {
         let Some(editor) = editor else { return };
         editor.folding.set_hidden_areas(hidden);
         for (after, height) in zones {
-            placed.push(editor.add_view_zone(after.checked_sub(1).map(|line| Position::new(line, 0)), height));
+            placed.push(editor.add_wide_view_zone(after.checked_sub(1).map(|line| Position::new(line, 0)), height, min_columns));
         }
     }
 
@@ -643,7 +643,7 @@ mod tests {
         let model = |lines: &[String]| crate::editor::test_editor(&lines.join("\n"), "\n");
         let (original, modified) = (original.map(model), model(modified));
         let versions = (u32::from(original.is_some()), 1);
-        file.diff = Some(ComputedDiff::of(&original.as_ref().map_or(String::new(), |model| model.document().lines.join("\n")), &modified.document().lines.join("\n"), versions, options));
+        file.diff = Some(ComputedDiff::of(&original.as_ref().map_or(String::new(), |model| model.document().lines.join("\n")), &modified.document().lines.join("\n"), versions, options, modified.document().indentation.tab_size));
         file.update(original.as_ref().map(|model| model.text_model()).as_deref(), Some(&modified.text_model()), (3, 3));
     }
 
@@ -663,7 +663,7 @@ mod tests {
     fn a_line_typed_between_the_changes_has_a_row_before_the_next_diff() {
         let (original, modified) = (crate::editor::test_editor("a\nb\nc\nd", "\n"), crate::editor::test_editor("a\nB\nc\nd", "\n"));
         let mut file = FileDiff::new(side("/a.txt"), side("/a.txt"), None);
-        file.diff = Some(ComputedDiff::of("a\nb\nc\nd", "a\nB\nc\nd", (1, 1), DiffOptions::default()));
+        file.diff = Some(ComputedDiff::of("a\nb\nc\nd", "a\nB\nc\nd", (1, 1), DiffOptions::default(), 4));
         let mut rows_after = |line: usize, text: &str| {
             let mut modified = OpenEditor::of_model(modified.model.clone(), false, 9);
             modified.set_selections(vec![Selection::caret(Position::new(line, 0))]);
@@ -683,7 +683,7 @@ mod tests {
         let hidden_after = |start: (usize, usize), end: (usize, usize), typed: &str| {
             let (original, mut modified) = (crate::editor::test_editor(&text.join("\n"), "\n"), crate::editor::test_editor(&changed, "\n"));
             let mut file = FileDiff::new(side("/a.txt"), side("/a.txt"), None);
-            file.diff = Some(ComputedDiff::of(&text.join("\n"), &changed, (1, 1), DiffOptions::default()));
+            file.diff = Some(ComputedDiff::of(&text.join("\n"), &changed, (1, 1), DiffOptions::default(), 4));
             file.update(Some(&original.text_model()), Some(&modified.text_model()), (3, 3));
             modified.set_selections(vec![Selection { anchor: Position::new(start.0, start.1), head: Position::new(end.0, end.1) }]);
             modified.type_text(typed);

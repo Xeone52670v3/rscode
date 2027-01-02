@@ -390,6 +390,9 @@ impl WindowsWindowInner {
     }
 
     fn show_initially(&self) {
+        if self.state.fast_teardown.destroyed() {
+            return;
+        }
         let Some(show) = self.state.pending_show.take() else {
             return;
         };
@@ -635,13 +638,7 @@ impl WindowsWindow {
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
         }
-        // Both show the window in the state it was created in, while
-        // `SW_SHOWNOACTIVATE` would restore a maximized window.
-        let show = if params.show && !params.focus {
-            SW_SHOWNA
-        } else {
-            SW_SHOW
-        };
+        let show = initial_show(&params.window_bounds, !params.show || params.focus);
         this.state.pending_show.set(Some(show));
 
         if params.show {
@@ -727,16 +724,21 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let hwnd = self.inner.hwnd;
+        let window = Rc::downgrade(&self.inner);
         let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
 
         self.inner
             .executor
             .spawn(async move {
+                let Some(window) = window.upgrade() else { return };
+                if window.state.fast_teardown.destroyed() {
+                    return;
+                }
+                // SAFETY: `hwnd` has not been destroyed (checked via `fast_teardown` above) and runs on its UI thread.
                 unsafe {
                     SetWindowPos(
-                        hwnd,
+                        window.hwnd,
                         None,
                         bounds.origin.x.0,
                         bounds.origin.y.0,
@@ -1795,6 +1797,18 @@ fn calculate_client_rect(
     }
 }
 
+/// The first `ShowWindow` command of a new window. `SW_SHOW` and `SW_SHOWNA` show it in the state it was created in,
+/// while `SW_SHOWNOACTIVATE` would restore a maximized window. A maximized window asks for `SW_SHOWMAXIMIZED`: the
+/// process's first `ShowWindow` with `SW_SHOW` takes the launcher's `STARTUPINFO` show command instead, normally
+/// `SW_SHOWNORMAL`, which restores the window `WS_MAXIMIZE` created maximized (rscode#1831).
+fn initial_show(bounds: &WindowBounds, activate: bool) -> SHOW_WINDOW_CMD {
+    match bounds {
+        _ if !activate => SW_SHOWNA,
+        WindowBounds::Maximized(_) => SW_SHOWMAXIMIZED,
+        _ => SW_SHOW,
+    }
+}
+
 /// The client bounds a new window restores to, in device pixels.
 fn restore_bounds(display: WindowsDisplay, requested: Bounds<Pixels>) -> Bounds<DevicePixels> {
     // the bounds may be not inside the display
@@ -1937,7 +1951,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 mod tests {
     use super::{
         ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
-        drop_files_global,
+        drop_files_global, initial_show,
     };
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
@@ -1958,6 +1972,19 @@ mod tests {
             point(DevicePixels(200), DevicePixels(150)),
             size(DevicePixels(360), DevicePixels(240)),
         )
+    }
+
+    /// rscode#1831: a window restored maximized is first shown with `SW_SHOWMAXIMIZED`, which the
+    /// launcher's `STARTUPINFO` show command does not replace; one shown without focus keeps `SW_SHOWNA`.
+    #[test]
+    fn a_maximized_window_is_first_shown_maximized() {
+        use gpui::WindowBounds;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA};
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(768.)));
+        assert_eq!(initial_show(&WindowBounds::Maximized(bounds), true), SW_SHOWMAXIMIZED);
+        assert_eq!(initial_show(&WindowBounds::Windowed(bounds), true), SW_SHOW);
+        assert_eq!(initial_show(&WindowBounds::Fullscreen(bounds), true), SW_SHOW);
+        assert_eq!(initial_show(&WindowBounds::Maximized(bounds), false), SW_SHOWNA);
     }
 
     #[test]

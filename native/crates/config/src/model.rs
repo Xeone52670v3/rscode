@@ -1,6 +1,9 @@
 //! platform/configuration/common/configurationModels.ts and the value tree helpers of configuration.ts: one
 //! layer of settings (`ConfigurationModel`), its parser, and the comparison that names the keys a change touched.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
 use crate::json::{self, ParseError, ParseOptions};
@@ -49,8 +52,9 @@ impl Change {
 /// `mergeChanges`.
 pub fn merge_changes(changes: &[Change]) -> Change {
     let mut merged = Change::default();
+    let mut known = HashSet::new();
     for change in changes {
-        push_distinct(&mut merged.keys, &change.keys);
+        merged.keys.extend(change.keys.iter().filter(|key| known.insert(*key)).cloned());
         for (identifier, keys) in &change.overrides {
             match merged.overrides.iter_mut().find(|(existing, _)| existing == identifier) {
                 Some((_, existing)) => push_distinct(existing, keys),
@@ -86,8 +90,8 @@ impl ConfigurationModel {
     }
 
     /// `rawConfiguration`: the model of everything the input held, before parse options filtered it.
-    pub fn raw_configuration(&self) -> ConfigurationModel {
-        let Some(raws) = &self.raw else { return self.clone() };
+    pub fn raw_configuration(&self) -> Cow<'_, ConfigurationModel> {
+        let Some(raws) = &self.raw else { return Cow::Borrowed(self) };
         let models: Vec<ConfigurationModel> = raws
             .iter()
             .map(|raw| match raw {
@@ -96,7 +100,7 @@ impl ConfigurationModel {
             })
             .collect();
         let (first, rest) = models.split_first().expect("raw holds at least one model");
-        first.merge(rest)
+        Cow::Owned(first.merge(rest))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -459,19 +463,13 @@ pub fn compare(from: Option<&ConfigurationModel>, to: Option<&ConfigurationModel
 type KeysAndContents<'a> = (&'a Vec<String>, &'a Map<String, Value>);
 
 fn compare_contents(to: Option<KeysAndContents>, from: Option<KeysAndContents>) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let added = match (to, from) {
-        (Some(to), Some(from)) => to.0.iter().filter(|k| !from.0.contains(k)).cloned().collect(),
-        (Some(to), None) => to.0.clone(),
-        _ => Vec::new(),
-    };
-    let removed = match (from, to) {
-        (Some(from), Some(to)) => from.0.iter().filter(|k| !to.0.contains(k)).cloned().collect(),
-        (Some(from), None) => from.0.clone(),
-        _ => Vec::new(),
-    };
+    let to_keys: HashSet<&String> = to.map(|(keys, _)| keys.iter().collect()).unwrap_or_default();
+    let from_keys: HashSet<&String> = from.map(|(keys, _)| keys.iter().collect()).unwrap_or_default();
+    let added = to.iter().flat_map(|(keys, _)| *keys).filter(|key| !from_keys.contains(key)).cloned().collect();
+    let removed = from.iter().flat_map(|(keys, _)| *keys).filter(|key| !to_keys.contains(key)).cloned().collect();
     let mut updated = Vec::new();
     if let (Some(to), Some(from)) = (to, from) {
-        for key in from.0.iter().filter(|k| to.0.contains(k)) {
+        for key in from.0.iter().filter(|key| to_keys.contains(key)) {
             if get_configuration_value(from.1, key) != get_configuration_value(to.1, key) {
                 updated.push(key.clone());
             }
@@ -695,6 +693,58 @@ mod tests {
             change(&["b", "c", "a"], &[("a", &["1", "2", "3"]), ("b", &["5", "4", "3"]), ("c", &["1", "4"])])
         );
         assert_eq!(merge_changes(&[]), change(&[], &[]));
+    }
+
+    /// `compareConfigurationContents` with upstream's `indexOf` scans, which the key sets replace.
+    fn compare_by_scans(to: Option<KeysAndContents>, from: Option<KeysAndContents>) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let missing = |keys: Option<KeysAndContents>, other: Option<KeysAndContents>| -> Vec<String> {
+            keys.iter().flat_map(|(keys, _)| *keys).filter(|key| !other.is_some_and(|(other, _)| other.contains(key))).cloned().collect()
+        };
+        let mut updated = Vec::new();
+        if let (Some(to), Some(from)) = (to, from) {
+            for key in from.0.iter().filter(|key| to.0.contains(key)) {
+                if get_configuration_value(from.1, key) != get_configuration_value(to.1, key) {
+                    updated.push(key.clone());
+                }
+            }
+        }
+        (missing(to, from), missing(from, to), updated)
+    }
+
+    /// The changed keys stay in the order of their model, which the extension host and the listeners get.
+    #[test]
+    fn key_sets_compare_as_the_scans_did() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for _ in 0..500 {
+            let mut side = || {
+                let count = next(30);
+                let mut contents = Map::new();
+                let keys: Vec<String> = (0..count).map(|_| format!("section{}.key{}", next(4), next(10))).collect();
+                for key in &keys {
+                    add_to_value_tree(&mut contents, key, json!(next(3)), &mut |_| {});
+                }
+                (next(10) > 0).then_some((keys, contents))
+            };
+            let (to, from) = (side(), side());
+            let (to, from) = (to.as_ref().map(|(keys, contents)| (keys, contents)), from.as_ref().map(|(keys, contents)| (keys, contents)));
+            assert_eq!(compare_contents(to, from), compare_by_scans(to, from), "{to:?} {from:?}");
+        }
+    }
+
+    #[test]
+    fn compare_reads_the_settings_a_filter_dropped() {
+        let filtered = |content| parse(content, ParseFilter { skip_unregistered: true, ..Default::default() });
+        let (from, to) = (filtered(json!({ "b": 1, "a": 1, "c": 1 })), filtered(json!({ "d": 1, "c": 2, "a": 1 })));
+        assert!(from.is_empty() && to.is_empty());
+        assert_eq!(compare(Some(&from), Some(&to)), change(&["d", "c", "b"], &[]), "added, updated, removed");
+        assert_eq!(compare(Some(&from), None), change(&["b", "a", "c"], &[]));
+        assert_eq!(compare(None, Some(&to)), change(&["d", "c", "a"], &[]));
     }
 
     #[test]

@@ -86,6 +86,11 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
             }
         };
     }
+    // A rejected protocol launch has no window to release a wait marker.
+    if parsed.flag("wait") && let Err(error) = parsed.protocol_url() {
+        eprintln!("{error}");
+        return 0;
+    }
     let mut argv = args.to_vec();
     if parsed.flag("transient") {
         match add_transient_dirs(&mut argv) {
@@ -130,7 +135,12 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
             Err(_) => {}
         }
     }
-    let shows_output = parsed.flag("verbose") || parsed.flag("status");
+    // Without a display the app can only forward to a running instance or report a startup error.
+    #[cfg(target_os = "linux")]
+    let missing_display = crate::missing_display();
+    #[cfg(not(target_os = "linux"))]
+    let missing_display = false;
+    let shows_output = missing_display || parsed.flag("verbose") || parsed.flag("status");
     let mut child = match spawn_app(&argv, shows_output) {
         Ok(child) => child,
         Err(error) => {
@@ -152,20 +162,39 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
         let _ = reader.join();
     }
     if shows_output {
-        let _ = child.wait();
+        let status = child.wait();
+        if missing_display {
+            return status.ok().and_then(|status| status.code()).unwrap_or(1);
+        }
     }
     0
 }
 
+fn env_key_matches(key: &str, expected: &str, case_insensitive: bool) -> bool {
+    if case_insensitive { key.eq_ignore_ascii_case(expected) } else { key == expected }
+}
+
+#[cfg(test)]
 fn child_env(vars: impl IntoIterator<Item = (String, String)>, cwd: &Path) -> Vec<(String, String)> {
+    child_env_for(vars, cwd, false, cfg!(windows))
+}
+
+fn child_env_for(vars: impl IntoIterator<Item = (String, String)>, cwd: &Path, shows_output: bool, case_insensitive: bool) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = vars
         .into_iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "ELECTRON_RUN_AS_NODE" | "_" | "VSCODE_CWD" | "VSCODE_CLI" | "ELECTRON_NO_ATTACH_CONSOLE"))
+        .filter(|(key, _)| {
+            key != "_"
+                && !["ELECTRON_RUN_AS_NODE", "VSCODE_CWD", "VSCODE_CLI", "ELECTRON_NO_ATTACH_CONSOLE"]
+                    .iter()
+                    .any(|name| env_key_matches(key, name, case_insensitive))
+        })
         .collect();
     env.push(("VSCODE_CLI".into(), "1".into()));
     // Always pass the CLI's working directory so a stale inherited VSCODE_CWD (e.g. from a parent IDE) does not override `rscode .`.
     env.push(("VSCODE_CWD".into(), cwd.to_string_lossy().into_owned()));
-    env.push(("ELECTRON_NO_ATTACH_CONSOLE".into(), "1".into()));
+    if !shows_output {
+        env.push(("ELECTRON_NO_ATTACH_CONSOLE".into(), "1".into()));
+    }
     env
 }
 
@@ -174,7 +203,7 @@ fn child_env(vars: impl IntoIterator<Item = (String, String)>, cwd: &Path) -> Ve
 /// and `--status` print the app's output: upstream redirects `open`'s to temp files, the port runs the binary.
 fn spawn_app(argv: &[String], shows_output: bool) -> std::io::Result<std::process::Child> {
     let exe = std::env::current_exe()?;
-    let env = child_env(std::env::vars(), &std::env::current_dir()?);
+    let env = child_env_for(std::env::vars(), &std::env::current_dir()?, shows_output, cfg!(windows));
     let bundled = exe.parent().and_then(Path::parent).is_some_and(|contents| contents.join("Info.plist").is_file());
     let mut command = match bundled && !shows_output {
         true => {
@@ -191,9 +220,11 @@ fn spawn_app(argv: &[String], shows_output: bool) -> std::io::Result<std::proces
             command.args(argv).env_clear().envs(env);
             #[cfg(unix)]
             command.process_group(0);
-            // Node's `detached: true` on Windows: DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP.
+            // Node's `detached: true` on Windows: DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP when not printing to caller's console.
             #[cfg(windows)]
-            command.creation_flags(0x8 | 0x200);
+            if !shows_output {
+                command.creation_flags(0x8 | 0x200);
+            }
             command
         }
     };
@@ -288,22 +319,19 @@ fn terminal_encoding(verbose: bool) -> String {
         }
         #[cfg(windows)]
         None => {
-            if verbose {
-                println!("Running \"chcp\" to detect terminal encoding...");
+            // SAFETY: GetConsoleOutputCP takes no arguments and returns the current console code page (0 if none).
+            let console_cp = unsafe { windows_sys::Win32::System::Console::GetConsoleOutputCP() };
+            let oem_cp = if console_cp == 0 {
+                // SAFETY: GetOEMCP takes no arguments and returns the system default OEM code page.
+                unsafe { windows_sys::Win32::Globalization::GetOEMCP() }
+            } else {
+                0
+            };
+            let cp = resolve_windows_code_page(console_cp, oem_cp);
+            if verbose && cp != 0 {
+                println!("Console output code page is: {cp}");
             }
-            // Node's `exec` runs it through cmd.exe, which finds chcp.com; Command only adds `.exe`.
-            let mut command = Command::new("chcp.com");
-            // chcp reports the code page of the console it runs in, so with one attached it must inherit it;
-            // without one, CREATE_NO_WINDOW stops a console window flashing.
-            // SAFETY: GetConsoleWindow takes no arguments and returns a handle or null; no pointers pass.
-            if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
-                exthost::hide_console(&mut command);
-            }
-            let stdout = command.output().map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
-            if verbose && !stdout.is_empty() {
-                println!("Output from \"chcp\" command is: {stdout}");
-            }
-            windows_terminal_encoding(&stdout).unwrap_or_default().to_owned()
+            windows_terminal_encoding_for_code_page(cp).to_owned()
         }
         #[cfg(unix)]
         None => {
@@ -318,6 +346,20 @@ fn terminal_encoding(verbose: bool) -> String {
         println!("Detected raw terminal encoding: {raw}");
     }
     to_iconv_lite_encoding(&raw)
+}
+
+/// Returns `console_cp` when a console is attached, falling back to the system OEM code page when redirected.
+#[cfg(any(windows, test))]
+fn resolve_windows_code_page(console_cp: u32, oem_cp: u32) -> u32 {
+    if console_cp != 0 { console_cp } else { oem_cp }
+}
+
+#[cfg(any(windows, test))]
+fn windows_terminal_encoding_for_code_page(cp: u32) -> &'static str {
+    if cp == 0 {
+        return "";
+    }
+    windows_terminal_encoding(&cp.to_string()).unwrap_or_default()
 }
 
 /// terminalEncoding.ts `windowsTerminalEncodings`: the first code page, in key order, that `chcp`'s output contains.
@@ -379,29 +421,43 @@ fn stdin_has_data_within(timeout: Duration) -> bool {
 pub fn route_stdio_to_console() {
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
-    let redirected = |id: STD_HANDLE| {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let saved = ids.map(|id| {
         // SAFETY: GetStdHandle takes a handle id and returns a handle or null; no pointers pass.
         let handle = unsafe { GetStdHandle(id) };
-        !handle.is_null() && handle != INVALID_HANDLE_VALUE
-    };
-    if redirected(STD_OUTPUT_HANDLE) || redirected(STD_ERROR_HANDLE) {
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle)
+    });
+    route_console_handles(
+        saved,
+        // SAFETY: AttachConsole takes a process id constant and no pointers.
+        || unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 },
+        || {
+            let name: Vec<u16> = "CONOUT$".encode_utf16().chain([0]).collect();
+            // SAFETY: `name` is NUL-terminated UTF-16, alive for the call. Security and template arguments may be null.
+            let console = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+            (console != INVALID_HANDLE_VALUE).then_some(console)
+        },
+        |index, handle| {
+            // SAFETY: a saved process handle or the open console handle. Both live for the rest of the process.
+            unsafe { SetStdHandle(ids[index], handle) };
+        },
+    );
+}
+
+/// AttachConsole can replace all three standard handles. Restore every inherited file or pipe even if opening
+/// CONOUT$ failed. Only missing output streams use the new console handle.
+#[cfg(any(windows, test))]
+fn route_console_handles<H: Copy>(saved: [Option<H>; 3], attach: impl FnOnce() -> bool, open_console: impl FnOnce() -> Option<H>, mut set: impl FnMut(usize, H)) {
+    let [input, output, error] = saved;
+    if (output.is_some() && error.is_some()) || !attach() {
         return;
     }
-    // SAFETY: AttachConsole takes a process id constant; no pointers pass.
-    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
-        return;
-    }
-    let name: Vec<u16> = "CONOUT$".encode_utf16().chain([0]).collect();
-    // SAFETY: `name` is NUL-terminated UTF-16, alive for the call; the security and template arguments may be null.
-    let console = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
-    if console == INVALID_HANDLE_VALUE {
-        return;
-    }
-    // SAFETY: a console handle that lives until the process ends.
-    unsafe {
-        SetStdHandle(STD_OUTPUT_HANDLE, console);
-        SetStdHandle(STD_ERROR_HANDLE, console);
+    let console = open_console();
+    for (index, handle) in [input, output.or(console), error.or(console)].into_iter().enumerate() {
+        if let Some(handle) = handle {
+            set(index, handle);
+        }
     }
 }
 
@@ -431,11 +487,59 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn attaching_to_the_parent_console_preserves_redirected_handles() {
+        for (saved, console, expected) in [
+            ([Some(1), Some(2), None], Some(4), [1, 2, 4]),
+            ([None, None, Some(3)], Some(4), [0, 4, 3]),
+            ([None, Some(2), None], None, [0, 2, 0]),
+            ([None, None, None], Some(4), [0, 4, 4]),
+        ] {
+            let handles = std::cell::Cell::new(saved.map(|handle| handle.unwrap_or_default()));
+            super::route_console_handles(
+                saved,
+                || {
+                    handles.set([0; 3]);
+                    true
+                },
+                || console,
+                |index, handle| {
+                    let mut current = handles.get();
+                    current[index] = handle;
+                    handles.set(current);
+                },
+            );
+            assert_eq!(handles.get(), expected);
+        }
+        super::route_console_handles([None, Some(2), Some(3)], || panic!("already redirected"), || unreachable!(), |_, _| unreachable!());
+        super::route_console_handles([None, Some(2), None], || false, || unreachable!(), |_, _| unreachable!());
+    }
+
+    #[test]
     fn chcp_output_maps_to_the_windows_terminal_encoding() {
         assert_eq!(super::windows_terminal_encoding("Active code page: 852\r\n"), Some("cp852"));
         assert_eq!(super::windows_terminal_encoding("Aktywna strona kodowa: 1252"), Some("cp1252"));
+        assert_eq!(super::windows_terminal_encoding("437"), Some("cp437"));
         assert_eq!(super::windows_terminal_encoding("Active code page: 65001"), None);
+        assert_eq!(super::windows_terminal_encoding("65001"), None);
         assert_eq!(super::windows_terminal_encoding(""), None);
+    }
+
+    #[test]
+    fn windows_unattached_console_falls_back_to_oem_code_page_for_piped_stdin() {
+        let redirected_cp = super::resolve_windows_code_page(0, 437);
+        let redirected_encoding = super::to_iconv_lite_encoding(super::windows_terminal_encoding_for_code_page(redirected_cp));
+        assert_eq!(redirected_encoding, "cp437");
+        let path = std::env::temp_dir().join(format!("rscode-cli-cp437-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        super::copy_stdin(&[0x82][..], file, &redirected_encoding);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "é");
+        std::fs::remove_file(&path).unwrap();
+
+        let utf8_cp = super::resolve_windows_code_page(65001, 437);
+        assert_eq!(super::to_iconv_lite_encoding(super::windows_terminal_encoding_for_code_page(utf8_cp)), "utf8");
+        let cp850 = super::resolve_windows_code_page(850, 437);
+        assert_eq!(super::to_iconv_lite_encoding(super::windows_terminal_encoding_for_code_page(cp850)), "cp850");
+        assert_eq!(super::to_iconv_lite_encoding(super::windows_terminal_encoding_for_code_page(super::resolve_windows_code_page(0, 0))), "utf8");
     }
 
     #[test]
@@ -518,5 +622,30 @@ mod tests {
         assert!(!env.iter().any(|(key, _)| key == "ELECTRON_RUN_AS_NODE"));
         let cwds: Vec<&str> = env.iter().filter(|(key, _)| key == "VSCODE_CWD").map(|(_, value)| value.as_str()).collect();
         assert_eq!(cwds, [r"D:\projects\rscode"]);
+    }
+
+    #[test]
+    fn child_env_matches_names_case_insensitively_only_on_windows() {
+        let base = || {
+            vec![
+                ("vscode_cwd".to_owned(), "/unrelated".to_owned()),
+                ("electron_run_as_node".to_owned(), "1".to_owned()),
+                ("ELECTRON_RUN_AS_NODE".to_owned(), "1".to_owned()),
+            ]
+        };
+        let cwd = Path::new("/cli/dir");
+
+        let unix_env = super::child_env_for(base(), cwd, true, false);
+        assert!(unix_env.iter().any(|(key, value)| key == "VSCODE_CWD" && value == "/cli/dir"));
+        assert!(unix_env.iter().any(|(key, value)| key == "vscode_cwd" && value == "/unrelated"));
+        assert!(unix_env.iter().any(|(key, _)| key == "electron_run_as_node"));
+        assert!(!unix_env.iter().any(|(key, _)| key == "ELECTRON_RUN_AS_NODE"));
+        assert!(!unix_env.iter().any(|(key, _)| key == "ELECTRON_NO_ATTACH_CONSOLE"));
+
+        let win_env = super::child_env_for(base(), cwd, false, true);
+        let cwds: Vec<&str> = win_env.iter().filter(|(key, _)| key.eq_ignore_ascii_case("VSCODE_CWD")).map(|(_, value)| value.as_str()).collect();
+        assert_eq!(cwds, ["/cli/dir"]);
+        assert!(!win_env.iter().any(|(key, _)| key.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE")));
+        assert!(win_env.iter().any(|(key, _)| key == "ELECTRON_NO_ATTACH_CONSOLE"));
     }
 }

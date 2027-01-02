@@ -1,10 +1,11 @@
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL},
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_BUSY, HANDLE, HGLOBAL},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
@@ -16,7 +17,7 @@ use windows::Win32::{
     },
     UI::Shell::{DragQueryFileW, HDROP},
 };
-use windows::core::{HSTRING, Owned, PCWSTR};
+use windows::core::{HRESULT, HSTRING, Owned};
 
 use gpui::{
     ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
@@ -24,42 +25,51 @@ use gpui::{
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
 
-static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
-static CLIPBOARD_METADATA_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal metadata")));
+static CLIPBOARD_HASH_FORMAT: LazyLock<u32> = LazyLock::new(|| {
+    try_register_clipboard_format("GPUI internal text hash").unwrap_or(0)
+});
+static CLIPBOARD_METADATA_FORMAT: LazyLock<u32> = LazyLock::new(|| {
+    try_register_clipboard_format("GPUI internal metadata").unwrap_or(0)
+});
 static CLIPBOARD_SVG_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("image/svg+xml")));
+    LazyLock::new(|| try_register_clipboard_format("image/svg+xml").unwrap_or(0));
 static CLIPBOARD_GIF_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("GIF")));
+    LazyLock::new(|| try_register_clipboard_format("GIF").unwrap_or(0));
 static CLIPBOARD_PNG_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("PNG")));
+    LazyLock::new(|| try_register_clipboard_format("PNG").unwrap_or(0));
 static CLIPBOARD_JPG_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("JFIF")));
+    LazyLock::new(|| try_register_clipboard_format("JFIF").unwrap_or(0));
 
 static IMAGE_FORMATS_MAP: LazyLock<FxHashMap<u32, ImageFormat>> = LazyLock::new(|| {
     let mut map = FxHashMap::default();
-    map.insert(*CLIPBOARD_PNG_FORMAT, ImageFormat::Png);
-    map.insert(*CLIPBOARD_GIF_FORMAT, ImageFormat::Gif);
-    map.insert(*CLIPBOARD_JPG_FORMAT, ImageFormat::Jpeg);
-    map.insert(*CLIPBOARD_SVG_FORMAT, ImageFormat::Svg);
+    for (format, kind) in [
+        (*CLIPBOARD_PNG_FORMAT, ImageFormat::Png),
+        (*CLIPBOARD_GIF_FORMAT, ImageFormat::Gif),
+        (*CLIPBOARD_JPG_FORMAT, ImageFormat::Jpeg),
+        (*CLIPBOARD_SVG_FORMAT, ImageFormat::Svg),
+    ] {
+        if format != 0 {
+            map.insert(format, kind);
+        }
+    }
     map
 });
 
-fn register_clipboard_format(format: PCWSTR) -> u32 {
-    let ret = unsafe { RegisterClipboardFormatW(format) };
+fn try_register_clipboard_format(format: &str) -> Option<u32> {
+    if format.is_empty() || format.contains('\0') {
+        return None;
+    }
+    // SAFETY: the HSTRING keeps the NUL-terminated name alive for the call.
+    let ret = unsafe { RegisterClipboardFormatW(&HSTRING::from(format)) };
     if ret == 0 {
-        panic!(
-            "Error when registering clipboard format: {}",
+        log::error!(
+            "Failed to register clipboard format: {}",
             std::io::Error::last_os_error()
         );
+        return None;
     }
-    log::debug!(
-        "Registered clipboard format {} as {}",
-        unsafe { format.display() },
-        ret
-    );
-    ret
+    log::debug!("Registered clipboard format {format} as {ret}");
+    Some(ret)
 }
 
 fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
@@ -92,15 +102,18 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
 /// Electron's `writeBuffer`: the bytes under the clipboard format registered for `format`, alone (the clipboard
 /// emptied first) or beside what the app wrote last.
 pub(crate) fn write_clipboard_format(format: &str, data: &[u8], beside_text: bool) {
+    let Some(format_id) = try_register_clipboard_format(format) else {
+        return;
+    };
     let Some(_clip) = ClipboardGuard::open() else {
         return;
     };
     let result: Result<()> = (|| {
         if !beside_text {
+            // SAFETY: clipboard is currently open via `ClipboardGuard`.
             unsafe { EmptyClipboard()? };
         }
-        let name = HSTRING::from(format);
-        set_clipboard_bytes(data, register_clipboard_format(PCWSTR(name.as_ptr())))
+        set_clipboard_bytes(data, format_id)
     })();
     if let Err(e) = result {
         log::error!("Failed to write {format} to clipboard: {e}");
@@ -109,8 +122,7 @@ pub(crate) fn write_clipboard_format(format: &str, data: &[u8], beside_text: boo
 
 /// Electron's `readBuffer`: the bytes under the clipboard format registered for `format`.
 pub(crate) fn read_clipboard_format(format: &str) -> Option<Vec<u8>> {
-    let name = HSTRING::from(format);
-    let format = register_clipboard_format(PCWSTR(name.as_ptr()));
+    let format = try_register_clipboard_format(format)?;
     let _clip = ClipboardGuard::open()?;
     get_clipboard_data(format).map(|locked| locked.as_bytes().to_vec())
 }
@@ -214,7 +226,10 @@ fn write_string(item: &ClipboardString) -> Result<()> {
         .collect_vec();
     set_clipboard_bytes(&wide, CF_UNICODETEXT.0 as u32)?;
 
-    if let Some(metadata) = item.metadata.as_ref() {
+    if let Some(metadata) = item.metadata.as_ref()
+        && *CLIPBOARD_HASH_FORMAT != 0
+        && *CLIPBOARD_METADATA_FORMAT != 0
+    {
         let hash_bytes = ClipboardString::text_hash(&text).to_ne_bytes();
         set_clipboard_bytes(&hash_bytes, *CLIPBOARD_HASH_FORMAT)?;
 
@@ -231,14 +246,18 @@ fn write_image(item: &Image) -> Result<()> {
         ImageFormat::Png => Some(*CLIPBOARD_PNG_FORMAT),
         ImageFormat::Jpeg => Some(*CLIPBOARD_JPG_FORMAT),
         _ => None,
-    };
+    }
+    .filter(|&format| format != 0);
     if let Some(format) = native_format {
         set_clipboard_bytes(item.bytes(), format)?;
     }
 
     // Also provide a PNG copy for broad compatibility.
     // SVG can't be rasterized by the image crate, so skip it.
-    if item.format != ImageFormat::Svg && native_format != Some(*CLIPBOARD_PNG_FORMAT) {
+    if item.format != ImageFormat::Svg
+        && native_format != Some(*CLIPBOARD_PNG_FORMAT)
+        && *CLIPBOARD_PNG_FORMAT != 0
+    {
         if let Some(png_bytes) = convert_to_png(item.bytes(), item.format) {
             set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
@@ -267,6 +286,9 @@ fn read_string() -> Option<ClipboardEntry> {
 }
 
 fn read_clipboard_metadata(text: &str) -> Option<String> {
+    if *CLIPBOARD_HASH_FORMAT == 0 || *CLIPBOARD_METADATA_FORMAT == 0 {
+        return None;
+    }
     let locked = get_clipboard_data(*CLIPBOARD_HASH_FORMAT)?;
     let hash_bytes: [u8; 8] = locked.as_bytes().get(..8)?.try_into().ok()?;
     let hash = u64::from_ne_bytes(hash_bytes);
@@ -337,14 +359,24 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     Some(bmp)
 }
 
+fn decode_clipboard_format_name(buffer: &[u16], len: i32) -> String {
+    let len = usize::try_from(len).unwrap_or(0).min(buffer.len());
+    let actual_len = buffer[..len]
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(len);
+    String::from_utf16_lossy(&buffer[..actual_len])
+}
+
 fn log_unsupported_clipboard_formats() {
     let count = unsafe { CountClipboardFormats() };
     let mut format = 0;
     for _ in 0..count {
         format = unsafe { EnumClipboardFormats(format) };
         let mut buffer = [0u16; 64];
-        unsafe { GetClipboardFormatNameW(format, &mut buffer) };
-        let format_name = String::from_utf16_lossy(&buffer);
+        // SAFETY: `buffer` is a valid mutable UTF-16 slice of 64 elements.
+        let len = unsafe { GetClipboardFormatNameW(format, &mut buffer) };
+        let format_name = decode_clipboard_format_name(&buffer, len);
         log::warn!(
             "Try to paste with unsupported clipboard format: {}, {}.",
             format,
@@ -368,12 +400,50 @@ fn gpui_to_image_format(value: ImageFormat) -> Option<image::ImageFormat> {
     }
 }
 
+const CLIPBOARD_RETRY_BUDGET: Duration = Duration::from_millis(8);
+
+fn clipboard_busy(code: HRESULT) -> bool {
+    code == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) || code == HRESULT::from_win32(ERROR_BUSY.0)
+}
+
+/// Like Chromium's ScopedClipboard::Acquire, give a competing owner time to finish. Only
+/// contention starts the clock. A late wakeup still gets one try but no further wait.
+fn open_clipboard_with_retry<T, E>(
+    mut try_open: impl FnMut() -> std::result::Result<T, E>,
+    busy: impl Fn(&E) -> bool,
+    mut elapsed: impl FnMut() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> std::result::Result<T, E> {
+    for delay in [1, 2, 5] {
+        match try_open() {
+            Err(error) if busy(&error) => {
+                let left = CLIPBOARD_RETRY_BUDGET.saturating_sub(elapsed());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                pause(Duration::from_millis(delay).min(left));
+            }
+            result => return result,
+        }
+    }
+    try_open()
+}
+
 struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
+        let mut started = None;
+        match open_clipboard_with_retry(
+            || {
+                // SAFETY: OpenClipboard(None) opens the clipboard for the current task without an owner HWND.
+                unsafe { OpenClipboard(None) }.map(|()| Self)
+            },
+            |error| clipboard_busy(error.code()),
+            || started.get_or_insert_with(Instant::now).elapsed(),
+            std::thread::sleep,
+        ) {
+            Ok(guard) => Some(guard),
             Err(e) => {
                 log::error!("Failed to open clipboard: {e}");
                 None
@@ -425,4 +495,85 @@ impl Drop for LockedGlobal {
 pub(crate) fn read_raw_clipboard_text() -> Option<String> {
     let _clip = ClipboardGuard::open()?;
     get_clipboard_string(CF_UNICODETEXT.0 as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_register_clipboard_format_empty_returns_none() {
+        assert_eq!(try_register_clipboard_format(""), None);
+        assert_eq!(try_register_clipboard_format("PNG\0other"), None);
+    }
+
+    #[test]
+    fn decode_clipboard_format_name_truncates_at_returned_len_and_nul() {
+        let mut buffer = [0u16; 16];
+        for (slot, unit) in buffer.iter_mut().zip("HTML Format\0extra".encode_utf16()) {
+            *slot = unit;
+        }
+        assert_eq!(decode_clipboard_format_name(&buffer, 4), "HTML");
+        assert_eq!(decode_clipboard_format_name(&buffer, 16), "HTML Format");
+        assert_eq!(decode_clipboard_format_name(&buffer, 0), "");
+        assert_eq!(decode_clipboard_format_name(&buffer, -1), "");
+    }
+
+    #[test]
+    fn clipboard_open_retries_until_a_short_lock_is_released() {
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let mut waits = Vec::new();
+        let result = open_clipboard_with_retry(
+            || if elapsed.get() < Duration::from_millis(3) { Err("busy") } else { Ok(42) },
+            |_| true,
+            || elapsed.get(),
+            |delay| {
+                waits.push(delay.as_millis());
+                elapsed.set(elapsed.get() + delay);
+            },
+        );
+        assert_eq!(result, Ok(42));
+        assert_eq!(waits, [1, 2]);
+    }
+
+    #[test]
+    fn clipboard_open_stops_on_other_errors_or_an_expired_budget() {
+        assert!(clipboard_busy(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+        assert!(clipboard_busy(HRESULT::from_win32(ERROR_BUSY.0)));
+        let invalid = HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_HANDLE.0);
+        let result: Result<(), _> = open_clipboard_with_retry(
+            || Err(invalid),
+            |code| clipboard_busy(*code),
+            || panic!("a permanent error must not start the clock"),
+            |_| panic!("a permanent error must not wait"),
+        );
+        assert_eq!(result, Err(invalid));
+        let result = open_clipboard_with_retry(
+            || Ok::<_, HRESULT>(7),
+            |_| panic!("uncontended"),
+            || panic!("uncontended"),
+            |_| panic!("uncontended"),
+        );
+        assert_eq!(result, Ok(7));
+        for (extra, expected) in [(0, vec![1, 2, 5]), (2, vec![1, 2, 1]), (16, vec![1])] {
+            let elapsed = std::cell::Cell::new(Duration::ZERO);
+            let mut tries = 0;
+            let mut waits = Vec::new();
+            let result: Result<(), _> = open_clipboard_with_retry(
+                || {
+                    tries += 1;
+                    Err("locked")
+                },
+                |_| true,
+                || elapsed.get(),
+                |delay| {
+                    waits.push(delay.as_millis());
+                    elapsed.set(elapsed.get() + delay + Duration::from_millis(extra));
+                },
+            );
+            assert_eq!(result, Err("locked"));
+            assert_eq!(waits, expected);
+            assert_eq!(tries, waits.len() + 1);
+        }
+    }
 }

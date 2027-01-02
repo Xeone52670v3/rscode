@@ -8,7 +8,7 @@ use super::super::terminal_editor::TERMINAL_EDITOR_SCHEME;
 use crate::editor::OpenEditor;
 
 impl Workbench {
-    pub(in crate::workbench) fn ensure_editor_limit(&mut self, opened: Option<(u32, u32)>) -> bool {
+    pub(in crate::workbench) fn ensure_editor_limit(&mut self, opened: Option<(u32, u32)>, cx: &mut gpui::Context<Self>) -> bool {
         if self.setting("workbench.editor.limit.enabled") != true {
             return false;
         }
@@ -17,18 +17,18 @@ impl Workbench {
         let exclude = opened.map(|(_, tab)| tab).or_else(|| self.editors.group_active_tab(self.editor_group_id()).map(|tab| tab.model_id));
         let groups: Vec<_> = self.groups_including_modal().collect();
         if self.setting("workbench.editor.limit.perEditorGroup") != true {
-            return self.trim_editors(&groups, limit as usize, exclude_dirty, exclude);
+            return self.trim_editors(&groups, limit as usize, exclude_dirty, exclude, cx);
         }
         let mut closed = false;
         for group in groups {
             if opened.is_none_or(|(target, _)| target == group) {
-                closed |= self.trim_editors(&[group], limit as usize, exclude_dirty, exclude);
+                closed |= self.trim_editors(&[group], limit as usize, exclude_dirty, exclude, cx);
             }
         }
         closed
     }
 
-    fn trim_editors(&mut self, groups: &[u32], limit: usize, exclude_dirty: bool, exclude: Option<u32>) -> bool {
+    fn trim_editors(&mut self, groups: &[u32], limit: usize, exclude_dirty: bool, exclude: Option<u32>, cx: &mut gpui::Context<Self>) -> bool {
         let mut count = groups.iter().map(|group| self.editors.group_tabs(*group).0.len()).sum::<usize>();
         if count <= limit {
             return false;
@@ -54,7 +54,6 @@ impl Workbench {
         }
         closable.sort_unstable();
         closable.truncate(count - limit);
-        // shortcut: send_tabs sends the final model on group changes, not each intermediate close event.
         // Close the chosen editors in descending index order within each group, preserving focus.
         closable.sort_unstable_by_key(|&(_, group, index)| (group, Reverse(index)));
         for tabs in closable.chunk_by(|a, b| a.1 == b.1) {
@@ -72,7 +71,7 @@ impl Workbench {
                 }
             });
             if std::mem::take(&mut self.editors.closed_last_editor) {
-                self.close_group_if_empty(group);
+                self.close_group_if_empty(group, cx);
             }
         }
         true

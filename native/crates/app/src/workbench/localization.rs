@@ -43,7 +43,7 @@ impl Workbench {
         });
     }
 
-    fn user_data(&self) -> PathBuf {
+    pub(super) fn user_data(&self) -> PathBuf {
         self.settings.lock().unwrap().user_home().parent().expect("the user home is <user data>/User").to_path_buf()
     }
 
@@ -335,14 +335,9 @@ fn relaunch(cx: &mut Context<Workbench>) {
     }
 }
 
-// shortcut: the new process starts before this one exits; wait for it once single instance runs on Windows (port/ledger.md M24 row app/src/launch.rs:5).
 #[cfg(windows)]
 fn relaunch(cx: &mut Context<Workbench>) {
-    let exe = std::env::current_exe().expect("the running binary");
-    match std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn() {
-        Ok(_) => cx.quit(),
-        Err(error) => eprintln!("[localization] restarting: {error}"),
-    }
+    super::relauncher::relaunch(cx);
 }
 
 #[cfg(test)]

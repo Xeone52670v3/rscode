@@ -1,9 +1,10 @@
-use super::whole_scene_layer;
+use super::{dragged_origin, on_screen, whole_scene_layer};
 use gpui::{
     AppContext as _, Bounds, ComposedSceneLayer, CompositionSurfaceId, ContentMask, Context,
     DevicePixels, IntoElement, ParentElement as _, PlatformHeadlessRenderer as _, Quad, Render,
     ScaledPixels, Scene, Styled as _, TestAppContext, Window, div, point, px, size,
 };
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use crate::metal_renderer::MetalHeadlessRenderer;
 
@@ -123,4 +124,28 @@ fn partial_or_split_layers_require_replay_even_when_primitives_match() {
         assert!(std::ptr::eq(borrowed, &empty));
     }
     assert!(whole_scene_layer(&empty, &[layer(vec![0..0]), layer(vec![0..0])]).is_none());
+}
+
+#[test]
+fn a_dragged_window_keeps_the_press_under_the_pointer() {
+    let press = NSPoint::new(350., 385.);
+    let origin = dragged_origin(press, 400., NSPoint::new(836., 660.), Some(949.));
+    assert_eq!(origin, NSPoint::new(486., 275.));
+}
+
+#[test]
+fn a_dragged_window_stops_below_the_menu_bar() {
+    let press = NSPoint::new(350., 385.);
+    let origin = dragged_origin(press, 400., NSPoint::new(836., 981.), Some(949.));
+    assert_eq!(origin, NSPoint::new(486., 549.));
+}
+
+#[test]
+fn a_point_on_the_edge_of_two_screens_is_on_one() {
+    let screen = |x: f64, y: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(1512., 982.));
+    let (lower, upper, right) = (screen(0., 0.), screen(0., 982.), screen(1512., 0.));
+    let stacked = NSPoint::new(700., 982.);
+    assert!(on_screen(stacked, lower) && !on_screen(stacked, upper));
+    let beside = NSPoint::new(1512., 500.);
+    assert!(on_screen(beside, right) && !on_screen(beside, lower));
 }

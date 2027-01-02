@@ -182,3 +182,18 @@ fn upstream_json_puts_the_cached_fs_path_and_external_before_the_parts() {
     assert_eq!(uri.to_upstream_json_cached(Some("/a"), Some("file:///a")).to_string(), r#"{"$mid":1,"fsPath":"/a","external":"file:///a","path":"/a","scheme":"file"}"#);
     assert_eq!(uri.to_upstream_json_cached(None, Some("file:///a")).to_string(), r#"{"$mid":1,"external":"file:///a","path":"/a","scheme":"file"}"#);
 }
+
+/// resources.ts `normalizePath`: a `file` path as its platform's `normalize`, another scheme's as POSIX's.
+#[test]
+fn a_path_is_normalized_as_its_scheme_and_platform_do() {
+    let windows = |authority: &str, path: &str| normalize_file_path_on(authority, path, true);
+    assert_eq!(windows("", "/D:/../a.txt"), "/D:/a.txt");
+    assert_eq!(windows("", "/D:/ws//x/./../a.txt"), "/D:/ws/a.txt");
+    assert_eq!(windows("", "/D:/x/.."), "/D:/");
+    assert_eq!(windows("host", "/share/../../a.txt"), "/share/a.txt");
+    assert_eq!(windows("host", "/share"), "/share/");
+    assert_eq!(windows("", "/ws/../../a.txt"), "/a.txt");
+    assert_eq!(normalize_file_path_on("", "/D:/../a.txt", false), "/a.txt");
+    assert_eq!(normalize_file_path_on("", "//ws/./a\\b.txt", false), "/ws/a\\b.txt");
+    assert_eq!(["/x:", "/x:/../a", "/a//b/", "/", "/../.."].map(normalize_path), ["/x:", "/a", "/a/b/", "/", "/"]);
+}

@@ -515,6 +515,30 @@ mod tests {
         (dir, settings)
     }
 
+    /// workbench.contribution.ts folds the two experiments into the unified toggle
+    /// only when there is no explicit choice, including an explicit false.
+    #[test]
+    fn modern_ui_migration_respects_an_explicit_classic_layout() {
+        let modern = "workbench.experimental.modernUI";
+        for (name, old, value) in [
+            ("panels", "workbench.experimental.floatingPanels", json!(true)),
+            ("overrides", "workbench.experimental.styleOverrides", json!(["tabs"])),
+        ] {
+            for explicit in [false, true] {
+                let mut user = json!({ (old): value });
+                if explicit {
+                    user[modern] = json!(false);
+                }
+                let (dir, mut settings) = settings_with(&format!("modern-ui-{name}-{explicit}"), &user.to_string(), "{}");
+                migrate_configurations(&mut settings);
+                let local = &settings.configuration.local_user;
+                assert_eq!(local.get_value(Some(old)), None);
+                assert_eq!(local.get_value(Some(modern)), Some(json!(!explicit)));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     #[test]
     fn legacy_editor_values_are_rewritten_in_user_and_workspace_settings() {
         let user = r#"{

@@ -16,6 +16,7 @@ use storage::Storage;
 
 use super::Workbench;
 use super::context_menu::{LayoutAnchorPosition, layout2d};
+use super::title_bar_style;
 use crate::commands::Outcome;
 use crate::nls::localize_key;
 use crate::ps::{self, ProcessItem};
@@ -123,6 +124,7 @@ fn open_process_explorer(workbench: WeakEntity<Workbench>, storage: Arc<Mutex<St
         ..Default::default()
     };
     let opened = cx.open_window_sync(options, |window, cx| {
+        title_bar_style::refresh_on_decorations_change(window);
         let closing_storage = storage.clone();
         window.on_window_should_close(cx, move |window, _| {
             save_window_state(&closing_storage, window);
@@ -417,6 +419,11 @@ impl ProcessExplorer {
         self.selection = vec![id];
     }
 
+    fn close(&self, window: &mut Window) {
+        save_window_state(&self.storage, window);
+        window.remove_window();
+    }
+
     /// The list and tree keybindings (`list.*`) and `onTreeKeyDown`'s Alt+E.
     fn tree_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
@@ -435,10 +442,7 @@ impl ProcessExplorer {
                 }
             }
             // The editor's Close: the auxiliary window closes with its only editor.
-            "w" if only(command) => {
-                save_window_state(&self.storage, window);
-                window.remove_window();
-            }
+            "w" if only(command) => self.close(window),
             "a" if only(command) => self.selection = rows.iter().map(|row| row.id).collect(),
             "down" if plain || only(shift) => self.focus_row(&rows, focused.map_or(0, |index| (index + 1).min(last)), !plain),
             "up" if plain || only(shift) => self.focus_row(&rows, focused.map_or(last, |index| index.saturating_sub(1)), !plain),
@@ -668,6 +672,25 @@ impl ProcessExplorer {
             .into_any_element()
     }
 
+    /// OpenProcessExplorer opens a compact auxiliary window. On Linux the compositor can leave its frame to us.
+    fn title_bar(&self, workbench: &Workbench, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let active = window.is_window_active();
+        let foreground = workbench.foreground_or(if active { "titleBar.activeForeground" } else { "titleBar.inactiveForeground" });
+        let background = workbench.theme.on_workbench(if active { "titleBar.activeBackground" } else { "titleBar.inactiveBackground" });
+        let title = div().flex_1().min_w_0().h_full().flex().items_center().pl(px(12.)).child(div().truncate().child(self.tree_label.clone()));
+        div()
+            .debug_selector(|| "titlebar".into())
+            .flex()
+            .flex_none()
+            .h(px(workbench.title_bar_height(true)))
+            .text_color(foreground)
+            .when_some(background, |bar, color| bar.bg(color))
+            .child(title_bar_style::drag_region(title, &workbench.title_bar_press))
+            .when(workbench.native_title_bar || !workbench.window_controls_hidden, |bar| {
+                bar.child(workbench.window_controls_with_close(foreground, background, window, cx.listener(|explorer, _, window, _| explorer.close(window))))
+            })
+    }
+
     /// The context view: a block over the window that hides the menu on any press outside it, and the menu.
     fn render_menu(&self, workbench: &Workbench, cx: &Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
@@ -753,6 +776,7 @@ impl Render for ProcessExplorer {
         let active_guides = active_guide_nodes(&rows, &active);
         let elements: Vec<AnyElement> = rows.iter().enumerate().map(|(index, row)| self.render_row(index, row, workbench, tree_focused, &active_guides, cx)).collect();
         let (background, foreground) = (workbench.color("editor.background"), workbench.color("foreground"));
+        let title_bar = (title_bar_style::draws_window_frame(window) && !crate::full_screen::is_full_screen(window)).then(|| self.title_bar(workbench, window, cx));
         let menu = self.render_menu(workbench, cx);
         let tree = div()
             .id("process-explorer")
@@ -769,7 +793,12 @@ impl Render for ProcessExplorer {
             .children(elements);
         // processExplorerControl.ts: a WorkbenchDataTree, which scrolls in a list's ScrollableElement.
         let tree = workbench_entity.update(cx, |workbench, cx| workbench.scrollable("process-explorer", Some(&self.scroll), tree, cx));
-        div().size_full().relative().bg(background).text_color(foreground).text_size(px(13.)).child(tree.size_full()).children(menu)
+        let root = div().size_full().relative().bg(background).text_color(foreground).text_size(px(13.));
+        match title_bar {
+            Some(bar) => root.flex().flex_col().child(bar).child(tree.flex_1()).children(title_bar_style::resize_edges(window)),
+            None => root.child(tree.size_full()),
+        }
+        .children(menu)
     }
 }
 

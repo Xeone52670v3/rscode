@@ -18,7 +18,7 @@ For work that [AGENTS.md](../../AGENTS.md#orchestration) gives to the team, use 
 
 ## Model Fallback
 
-This applies to delegated roles. The director stays in the original thread. Respect the runner's authorization rules for every switch. With “bez fallbacku” or a specific model required by the owner, report unavailability and stop that assignment unless the owner explicitly allowed alternatives.
+This applies to delegated roles. The director stays in the original thread. Respect the runner's authorization rules for every switch. With “bez fallbacku” (no fallback) or a specific model required by the owner, report unavailability and stop that assignment unless the owner explicitly allowed alternatives.
 
 1. Use the owner's ordered list instead of the role's optional `fallbacks` list when supplied. An explicit list is exhaustive. Without either list, prefer another model in the same family, then the other family. Default alternatives are limited to GPT and Gemini. Filter the live catalog by allowed providers, families, required capabilities, isolation and options. Never broaden the owner's constraints or silently drop a required setting.
 2. Switch automatically on a missing model, exhausted quota, rate limit, expired provider login or a confirmed service outage. Skip a provider with a failed login, provider-wide quota or outage. A wait timeout can leave the task running. Follow the runner's instructions until it finishes or cancellation is confirmed. A wait timeout or cancellation alone does not trigger fallback. Never switch to bypass a refusal, approval, failed test or adverse review.

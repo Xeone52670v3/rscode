@@ -12,7 +12,7 @@ use gpui::{Context, Div, ExternalPaths, MouseButton, MouseDownEvent, MouseUpEven
 use super::super::Workbench;
 use super::super::add_tab::AddTabPlace;
 use super::super::list_scroll::ListId;
-use super::TabRow;
+use super::{EditorTabs, TabRow, TabSizing, TabStyle};
 use crate::contextkey::KeyContext;
 
 /// multiEditorTabsControl.ts `TAB_WIDTH.fit`: with less room than this left beside them, sticky tabs scroll too.
@@ -30,14 +30,16 @@ const MOUSE_WHEEL_DISTANCE_THRESHOLD: f32 = 1.5;
 #[derive(Clone, Default)]
 pub(in crate::workbench) struct TabScroll {
     pub(in crate::workbench) handle: ScrollHandle,
-    /// The space for tabs after Add Tab, as last laid out.
+    /// Height of both bars on the lower scroll when the title does not wrap.
+    pub(super) strip_height: f32,
+    /// The space for tabs after the sticky Add Tab button, as last laid out.
     area_width: Rc<Cell<Option<f32>>>,
     /// The width of the sticky tabs that stay in place before the scrolled ones.
     pub(in crate::workbench) sticky_width: Rc<Cell<f32>>,
     /// The model ids of the scrolled tabs as last laid out: `handle`'s child bounds are theirs.
     laid_out: Rc<RefCell<Vec<u32>>>,
-    /// The active tab and the bar's widths the last reveal ran for.
-    revealed: Rc<Cell<Option<(u32, f32, f32)>>>,
+    /// The active tab, style and bar widths the last reveal ran for.
+    revealed: Rc<Cell<Option<(u32, TabStyle, f32, f32)>>>,
 }
 
 /// multieditortabscontrol.css: an intrinsic Fit width, a fixed slot (also a wrapped row end), or a
@@ -56,7 +58,7 @@ impl TabWidth {
 }
 
 /// multiEditorTabsControl.ts `doLayoutTabsNonWrapping` and `updateFitTabMaxWidth`.
-/// The viewport already excludes Add Tab. Use the same sticky reserve for positioning and sizing.
+/// The viewport already excludes a sticky Add Tab. Use the same sticky reserve for positioning and sizing.
 fn fit_tab_space(viewport: Option<f32>, sticky: f32, connected: bool) -> (f32, f32) {
     let Some(width) = viewport else { return (0., FIT_TAB_MAX_WIDTH) };
     let reserve = if width - sticky >= TAB_WIDTH_FIT { sticky } else { 0. };
@@ -109,22 +111,26 @@ impl Workbench {
 
     /// The tabs of one bar of the active group, `upper` for the sticky tabs' own bar: the sticky ones that stay in
     /// place, then the scrolled ones with their scrollbar. `context`: the group's key context (`text_editor_part`).
-    pub(super) fn tab_bar_tabs(&self, tabs: Range<usize>, upper: bool, height: f32, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn tab_bar_tabs(&self, options: &EditorTabs, tabs: Range<usize>, upper: bool, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
         let group = self.editors.id;
         let scroll = self.tab_scroll(group, upper);
-        let active = self.editors.active_index().expect("tab bars are drawn only with an editor open");
-        let place = if upper { AddTabPlace::UpperBar } else { AddTabPlace::AfterLastTab { gap: 0. } };
-        let bar = self.tab_bar(upper, false);
-        let add_tab = self.add_tab_button(group, place, bar, context, window, cx);
-        let connected = !upper && self.connected_editor_tabs();
-        let sticky_count = self.editors.sticky_count().saturating_sub(tabs.start).min(tabs.len());
-        let sticky_width = if sticky_count > 0 { self.sticky_tab_width(tabs.start).unwrap_or_default() * sticky_count as f32 } else { 0. };
+        let active = options.active;
+        let style = options.style;
+        let height = if upper && options.connected() { options.wrapped_row_height() } else { options.height };
+        let place = if upper { AddTabPlace::UpperBar { gap: 0. } } else { AddTabPlace::AfterLastTab { gap: 0. } };
+        let bar = options.bar(tabs.start);
+        let add_tab = self.add_tab_button(options.connected(), place, bar, context, window, cx);
+        // multiEditorTabsControl.ts `stickyAddTabContainer`: only Modern UI pins the button to the end of the bar.
+        let (scroll_add, sticky_add) = if options.classic() { (add_tab, None) } else { (None, add_tab) };
+        let connected = !upper && options.connected();
+        let sticky_count = options.sticky_count.saturating_sub(tabs.start).min(tabs.len());
+        let sticky_width = options.sticky_width.unwrap_or_default() * sticky_count as f32;
         let available = scroll.area_width.get();
         let (reserve, cap) = fit_tab_space(available, sticky_width, connected);
         let fixed = if !upper && reserve > 0. { tabs.start + sticky_count } else { tabs.start };
         scroll.sticky_width.set(if upper { 0. } else { reserve });
         let count = if sticky_width > 0. { tabs.len() - sticky_count } else { tabs.len() };
-        let sizing = self.tab_width(available.unwrap_or_default() - sticky_width, count, cap);
+        let sizing = options.tab_width(available.unwrap_or_default() - sticky_width, count, cap);
         let scrolled = fixed..tabs.end;
         let ids: Vec<u32> = scrolled.clone().map(|index| self.editors.editors[index].model_id).collect();
         let clip = match connected && scrolled.contains(&active) && *scroll.laid_out.borrow() == ids {
@@ -136,7 +142,7 @@ impl Workbench {
             false => None,
         };
         let row = |index: usize| match upper {
-            true => TabRow::Upper { wrapped: false, first: index == tabs.start },
+            true => TabRow::Upper { wrapped: false, first: index == tabs.start, last: index + 1 == tabs.end },
             false => TabRow::Main { first: index == tabs.start, clip: clip.filter(|_| index == active).unwrap_or_default(), after_sticky: fixed > tabs.start, wrapped: false },
         };
         let active_id = self.editors.editors[active].model_id;
@@ -144,39 +150,39 @@ impl Workbench {
         let has_left_neighbor = active > tabs.start;
         let last = active + 1 == tabs.end;
         let laid_out = scroll.clone();
-        let add_width = add_tab.as_ref().map(|_| self.tab_wrap(group).add_tab_width);
+        let add_width = if sticky_add.is_some() { place.width(options.connected()) } else { 0. };
         let end = tabs.end;
         self.tab_bar_drop(div().relative().flex_1().min_w_0().h_full().flex(), group, bar, cx)
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_tabs_bar_context_menu(group, event.position, window, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(move |workbench, event: &MouseUpEvent, window, cx| workbench.double_click_tabs_container(group, event, window, cx)))
             // multiEditorTabsControl.ts: files dropped on the bar's empty space go after its last tab.
             .on_drop(cx.listener(move |workbench, paths: &ExternalPaths, window, cx| workbench.drop_external_paths_on_tabs(paths.paths().to_vec(), group, end, window, cx)))
-            .child(div().flex_none().h_full().flex().children((tabs.start..fixed).map(|index| self.measured_tab(index, index == active, row(index), sizing, window, cx))))
+            .child(div().flex_none().h_full().flex().children((tabs.start..fixed).map(|index| self.measured_tab(options, index, row(index), sizing, window, cx))))
             // The tabs' overflow also clips vertically in GPUI, so the scrolled box reaches into the part's top
             // border row, where the active tab's fill starts.
             .child(
                 div()
                     .id((if upper { "upper-tabs" } else { "tabs" }, group as usize))
                     // The add tab button follows the last tab, and stays at the bar's end while the tabs overflow.
-                    .map(|tabs| if add_tab.is_some() { tabs.flex_initial() } else { tabs.flex_1() })
+                    .map(|tabs| if sticky_add.is_some() { tabs.flex_initial() } else { tabs.flex_1() })
                     .min_w_0()
-                    .mt(px(-1.))
-                    .pt(px(1.))
-                    .h(px(height + 1.))
+                    .h(px(height))
+                    .when(connected, |tabs| tabs.mt(px(-1.)).pt(px(1.)).h(px(height + 1.)))
                     // connectedEditorTabs.css `.connected-tab-last`: the last tab keeps its shoulder and stroke after it.
                     .when(connected, |tabs| tabs.pr(px(CONNECTED_TAB_RADIUS + 1.)))
                     .flex()
                     .overflow_x_scroll()
                     .track_scroll(&scroll.handle)
-                    .children(scrolled.map(|index| self.measured_tab(index, index == active, row(index), sizing, window, cx))),
+                    .children(scrolled.map(|index| self.measured_tab(options, index, row(index), sizing, window, cx)))
+                    .children(scroll_add),
             )
-            .children(add_tab)
+            .children(sticky_add)
             .child(self.list_scroll_layer(ListId::EditorTabs { group, upper }, cx))
             // After the tabs' prepaint: their bounds are this frame's.
             .child(
                 canvas(
                     move |area, window, cx| {
-                        let width = f32::from(area.size.width) - add_width.as_ref().map_or(0., |width| width.get());
+                        let width = f32::from(area.size.width) - add_width;
                         // Most bars are wider than 400px. Measuring one does not require a second
                         // frame unless it changes the sizing or sticky positioning.
                         let previous = laid_out.area_width.replace(Some(width));
@@ -188,7 +194,7 @@ impl Workbench {
                         let handle = &laid_out.handle;
                         let (bounds, Some(tab)) = (handle.bounds(), handle.bounds_for_item(child)) else { return };
                         let width = f32::from(bounds.size.width);
-                        let key = (active_id, width, width + f32::from(handle.max_offset().x));
+                        let key = (active_id, style, width, width + f32::from(handle.max_offset().x));
                         if laid_out.revealed.replace(Some(key)) == Some(key) {
                             return;
                         }
@@ -211,32 +217,6 @@ impl Workbench {
                 .absolute()
                 .size_full(),
             )
-    }
-
-    /// Compute once per bar. Only the Fit mode uses the 400px limit.
-    pub(super) fn tab_width(&self, available: f32, count: usize, cap: f32) -> TabWidth {
-        match self.setting("workbench.editor.tabSizing").as_str() {
-            Some("shrink") => TabWidth::Shrink,
-            Some("fixed") => {
-                let min = self.setting("workbench.editor.tabSizingFixedMinWidth").as_f64().unwrap_or(50.) as f32;
-                let max = self.setting("workbench.editor.tabSizingFixedMaxWidth").as_f64().unwrap_or(160.) as f32;
-                TabWidth::Exact((available / count.max(1) as f32).clamp(min, max.max(min)))
-            }
-            _ => TabWidth::fit(cap, self.legacy_tab_sizing()),
-        }
-    }
-
-    /// multiEditorTabsControl.ts `getStickyTabWidth`: a sticky tab's width with `workbench.editor.pinnedTabSizing`
-    /// compact (28px with the modern UI tabs) or shrink (80px); `None` for other tabs and `normal`.
-    pub(super) fn sticky_tab_width(&self, index: usize) -> Option<f32> {
-        if !self.editors.editors[index].sticky {
-            return None;
-        }
-        match self.setting("workbench.editor.pinnedTabSizing").as_str() {
-            Some("compact") => Some(if self.legacy_tab_sizing() { 38. } else { 28. }),
-            Some("shrink") => Some(80.),
-            _ => None,
-        }
     }
 
     /// multiEditorTabsControl.ts's wheel listener: with `workbench.editor.scrollToSwitchTabs` (or Shift without it)
@@ -269,6 +249,17 @@ impl Workbench {
         self.editors.activate(next);
         self.editors_changed(cx);
         true
+    }
+}
+
+impl EditorTabs {
+    /// Compute once per bar. Only Fit uses the 400px limit.
+    pub(super) fn tab_width(&self, available: f32, count: usize, cap: f32) -> TabWidth {
+        match self.sizing {
+            TabSizing::Shrink => TabWidth::Shrink,
+            TabSizing::Fixed { min, max } => TabWidth::Exact((available / count.max(1) as f32).clamp(min, max.max(min))),
+            TabSizing::Fit => TabWidth::fit(cap, self.classic()),
+        }
     }
 }
 

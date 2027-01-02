@@ -20,7 +20,7 @@ helpers = root / 'webkit'
 shutil.copytree(webkit, helpers, ignore=shutil.ignore_patterns('MiniBrowser'))
 
 # Resolve the complete dependency tree on the build host. Leave glibc and the graphics driver stack to the desktop.
-# WebKit uses GIO's TLS backend for HTTPS.
+# WebKit uses GIO's TLS backend for HTTPS. libGLESv2 is the host's too, see `gles` below.
 tls = system / 'gio/modules/libgiognutls.so'
 (root / 'gio').mkdir()
 shutil.copyfile(tls, root / 'gio' / tls.name)
@@ -46,6 +46,17 @@ for binary in [app, tls, *helpers.glob('WebKit*Process'), *helpers.glob('injecte
 for name, path in libraries.items():
     shutil.copyfile(path, lib / name)
 
+# libepoxy loads libGLESv2 by name. It is a libglvnd stub whose dispatch slots must match libGLdispatch, which is the
+# host's: Jammy's copy (libglvnd 1.4) in `lib` aborted the web process beside a host's libglvnd 1.7, a blank webview
+# (rscode#1211). A Jammy host without libgles2, the AppImageHub baseline, still needs this copy. AppRun opens
+# descriptor 8 on `gles/fallback` only when the host has no libGLESv2, else on the empty `gles/none`, and the editor's
+# and WebKit's RPATH end in /proc/self/fd/8, so no library path reaches terminals or extensions.
+gles = root / 'gles'
+(gles / 'none').mkdir(parents=True)
+(gles / 'fallback').mkdir()
+gles_lib = system / 'libGLESv2.so.2'
+shutil.copyfile(gles_lib, gles / 'fallback' / gles_lib.name)
+
 # WebKitGTK release builds ignore WEBKIT_EXEC_PATH. Keep the helper directory reachable at a
 # fixed path through the descriptor opened by AppRun, including when the mount name has spaces.
 library = lib / 'libwebkit2gtk-4.1.so.0'
@@ -59,7 +70,7 @@ library.write_bytes(data.replace(old + b'\0', new.ljust(len(old) + 1, b'\0')))
 # Keep these paths local to the editor and WebKit processes. Terminals and extensions must
 # not inherit an LD_LIBRARY_PATH pointing at old desktop libraries.
 for binary in [app, *helpers.glob('WebKit*Process')]:
-    rpath = '$ORIGIN/lib' if binary == app else '$ORIGIN/../lib'
+    rpath = ('$ORIGIN/lib' if binary == app else '$ORIGIN/../lib') + ':/proc/self/fd/8'
     subprocess.run(['patchelf', '--force-rpath', '--set-rpath', rpath, binary], check=True)
 
 schemas = root / 'schemas'
@@ -71,7 +82,7 @@ subprocess.run(['glib-compile-schemas', '--strict', schemas], check=True)
 # Keep the distribution's license notices and source package versions with the libraries.
 notices = root / 'licenses'
 shutil.copytree('/usr/share/common-licenses', notices / 'common-licenses')
-owners = subprocess.check_output(['dpkg-query', '-S', *{'*/' + p.resolve().name for p in [tls, *libraries.values()]}], text=True)
+owners = subprocess.check_output(['dpkg-query', '-S', *{'*/' + p.resolve().name for p in [tls, gles_lib, *libraries.values()]}], text=True)
 packages = sorted({line.split(':')[0] for line in owners.splitlines() if ': /' in line} | {'gsettings-desktop-schemas'})
 for pkg in packages:
     notice = Path('/usr/share/doc') / pkg / 'copyright'

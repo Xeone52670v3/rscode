@@ -7,7 +7,7 @@ The owner's message wins over this file. This file wins over a skill, a document
 Three ways to lose work or leak it:
 
 - Never edit `upstream/`. A change the port needs there is a file in `port/patches`.
-- Never touch another session's worktree (`git worktree list`), and never push to `main` unless the owner asked for it.
+- Never touch another session's worktree (`git worktree list`) until its pull request is merged, and never push to `main` unless the owner asked for it.
 - The repository is public: no credentials, personal data, host names or internal links in code, commits, pull requests or docs. Name a secret by its variable, never by its value.
 
 The port's state, about 1 MB: search it with `rg`, never read it whole.
@@ -26,6 +26,7 @@ How the code is built, read before the first edit in an area:
 
 Rules:
 
+- A checkout is ready when `upstream/package.json` is at 1.151.0 and `out-exthost/bootstrap-exthost.js` exists. If not, run `port/tools/setup` before the first build. When tools are missing, it names them with their install commands and stops: install them, then run it again. With the Studio, `port/tools/setup --source` is enough. In a new worktree without `upstream/`, first link the main checkout's (`ln -s <main checkout>/upstream upstream`): the setup then only bundles the extension host.
 - Port 1:1: match upstream 1.151.0's behavior, look and tests, citing the upstream file. A difference is a decision in `port/notes.md` or a ledger row that is not `verified`.
 - Use `port/tools/infra/studio '<cmd>'` for builds and tests when you have SSH access to the Studio. Without access or if the Studio is unreachable, build locally and run non-GUI tests directly (see [Testing](docs/testing.md)). Run GUI tools on the Studio with `port/tools/infra/studio --lane '<cmd>'`.
 - Run tests with `port/tools/checks/cargo-test [-p <crate>] <filter>`, and every other cargo command as `cargo gc <cmd>` (bounds `native/target`): only failures and summaries, and a filter that matches nothing fails.
@@ -33,6 +34,7 @@ Rules:
 - Whenever you update `README.md`, check that all information on rscode.app (`site/`) is current, including coverage, benchmarks, versions, supported platforms and download links. Update any stale information in the same change. The README's Benchmark section holds no numbers, only a link to the notes of the latest release (`https://github.com/rokartur/rscode/releases/latest`).
 - UI labels use title-style capitalization, as upstream's.
 - Remove temporary files and scripts made while working.
+- Only in the owner's checkouts, the ones that have the `rscode` remote: before the final report of every session, a read-only one too, the lead runs `bun port/tools/ledger/ai-usage.ts`. It adds the project's new model calls to the README cost chart. The owner approved its push to the `ai-usage` branch, and to no other branch, for every session. If it fails, name the error in the report and finish: the next run catches up.
 - Releases: read [What a release needs](docs/packaging.md#what-a-release-needs) before you tag, publish or write release notes.
 - `unsafe` only in `app` and `exthost`, each block under a `// SAFETY:` comment that names the fact it relies on, its file a row of the inventory in `docs/memory-safety.md`. The check: `cargo gc clippy --workspace --all-targets --locked -- -D warnings`.
 - Speed and memory are the product: the goal is the fastest editor there is, ahead of Zed on every benchmark and lowest in RAM, with every VS Code feature (`docs/performance.md`). Every change picks the design that costs the least time and memory; one that makes a measured number worse names it and why in the report.
@@ -44,7 +46,7 @@ Rules:
 
 The lead in the owner's thread is always the [director](.agents/profiles/director.md). Handle direct commands, investigations and a change to one unit that is not security-sensitive yourself unless the owner requests the team. For a batch of issues, a change across several units, independent reviews by multiple models, a security-sensitive change, named roles or resuming team work, follow [`$rscode-team`](.agents/skills/rscode-team/SKILL.md) and delegate the roles the task needs. See the [team guide](.agents/README.md) for examples.
 
-Only the director assigns work, requests corrections and accepts results. Each worker follows its brief and profile, reports directly to the director and never delegates. “Bez agentów” keeps all work in the current thread.
+Only the director assigns work, requests corrections and accepts results. Each worker follows its brief and profile, reports directly to the director and never delegates. “Bez agentów” (no agents) keeps all work in the current thread.
 
 ## Agent skills
 
@@ -54,7 +56,7 @@ GitHub Issues in `rokartur/rscode` via `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Pull requests
 
-Open every pull request through `.agents/skills/pr/SKILL.md`, the repo's own `pr` skill. It replaces the global one here, because it adds the `rscode` remote and the labels the review bot leaves to a person. It asks `rokartur-review` for review only when the user asks.
+Open every pull request through `.agents/skills/pr/SKILL.md`, the repo's own `pr` skill. It replaces the global one here, because it knows the remote or fork to push to and the labels the review bot leaves to a person. It asks `rokartur-review` for review only when the user asks.
 
 ### Triage labels
 
@@ -62,4 +64,4 @@ Read `docs/agents/triage-labels.md` before you triage an issue, set a label on a
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` at the root, extended by `/domain-modeling` when a term is resolved; decisions in `port/notes.md`. See `docs/agents/domain.md`.
+Single-context: `GLOSSARY.md` at the root, where a term is added once it is resolved; decisions in `port/notes.md`. See `docs/agents/domain.md`.

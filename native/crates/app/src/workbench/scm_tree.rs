@@ -69,9 +69,7 @@ impl Workbench {
         let hovered = self.scm.hovered_row.as_ref() == Some(&id);
         let hover_id = id.clone();
         let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
-        let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
         let folder = root.join(&key.2);
-        let args: Vec<Value> = folder_resources(&folder, &paths).into_iter().map(|index| Self::resource_arg(provider, group, &group.resources[index])).collect();
         // renderCompressedElements: `fileDecorations: { colors: false, badges: true }`; labels.ts titles the label with
         // its path, then the decoration's tooltip.
         let decoration = self.file_decoration(&folder, true);
@@ -81,26 +79,9 @@ impl Workbench {
             None => crate::quick_input::path_label(&folder, None),
         };
         let hover = self.hover_target(gpui::SharedString::from(format!("{id}-hover")), super::hover::HoverContent::Text(title), super::hover::HoverOptions::mouse());
-        let actions = self.inline_actions(MenuId::ScmResourceFolderContext, None, &context, args.clone(), foreground, cx);
+        let actions = self.scm_inline_actions_row(hovered, || self.inline_actions(MenuId::ScmResourceFolderContext, None, &context, Self::folder_args(provider, group, &folder), foreground, cx));
+        let (provider_handle, group_handle) = (provider.handle, group.handle);
         let selector = id.to_string();
-        // iconLabel.ts with a compressed label array: the folder segments joined by a half-opaque `/` with 2px on
-        // each side (iconlabel.css `.label-separator`).
-        let label_box = div().flex_1().min_w_0().ml(px(label_margin));
-        let label_box = if label.contains('/') {
-            let parts: Vec<&str> = label.split('/').collect();
-            let mut children = Vec::with_capacity(parts.len() * 2);
-            for (index, part) in parts.iter().enumerate() {
-                // Each segment shrinks within the flex box, so the parent's ellipsis reaches the text
-                // instead of the box clipping full-width segments.
-                children.push(div().min_w_0().truncate().child((*part).to_string()));
-                if index + 1 < parts.len() {
-                    children.push(div().flex_shrink_0().mx(px(2.)).opacity(0.5).debug_selector(|| "scm-folder-separator".into()).child(if cfg!(windows) { "\\" } else { "/" }));
-                }
-            }
-            label_box.flex().overflow_hidden().text_ellipsis().children(children)
-        } else {
-            label_box.truncate().child(label)
-        };
         div()
             .id(id.clone())
             .debug_selector(move || selector)
@@ -123,8 +104,11 @@ impl Workbench {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                let Some(provider) = workbench.scm.model.provider(provider_handle) else { return };
+                let Some(group) = provider.groups.iter().find(|group| group.handle == group_handle) else { return };
+                let args = Self::folder_args(provider, group, &folder);
                 let actions = crate::menus::menu_group_actions(&workbench.menus, MenuId::ScmResourceFolderContext, &*context, |group| group != "inline");
-                workbench.show_context_menu_actions(actions, &context, Bounds::new(event.position, Default::default()), args.clone(), window, cx);
+                workbench.show_context_menu_actions(actions, &context, Bounds::new(event.position, Default::default()), args, window, cx);
             }))
             .child(hover)
             .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground))
@@ -133,9 +117,17 @@ impl Workbench {
                 let icon_selector = format!("{id}-icon");
                 icon.debug_selector(move || icon_selector).ml(px(3.))
             }))
-            .child(label_box)
-            .children(self.scm_inline_actions_row(hovered, actions))
+            .child(folder_label(label, label_margin))
+            .children(actions)
             .children(badge)
+    }
+
+    /// `RepositoryPaneActionRunner.runAction`: a folder's resources. It reads every change of the group, so a row asks
+    /// for them when its actions show or its menu opens, not in each frame.
+    fn folder_args(provider: &Provider, group: &Group, folder: &Path) -> Vec<Value> {
+        let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
+        let paths: Vec<PathBuf> = group.resources.iter().map(|resource| rooted_path(&root, resource)).collect();
+        folder_resources(folder, &paths).into_iter().map(|index| Self::resource_arg(provider, group, &group.resources[index])).collect()
     }
 
     pub(super) fn scm_tree_mode(&self) -> bool {
@@ -168,10 +160,27 @@ impl Workbench {
             if !mode.tree {
                 return list_rows(&group.resources, &mode.sort_key);
             }
-            let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
+            let paths: Vec<PathBuf> = group.resources.iter().map(|resource| rooted_path(root, resource)).collect();
             tree_rows(root, &paths, mode.compact, &|_| false)
         })
     }
+}
+
+/// iconLabel.ts with a compressed label array, shared by Changes and Graph.
+pub(super) fn folder_label(label: String, margin: f32) -> Div {
+    let label_box = div().flex_1().min_w_0().ml(px(margin));
+    if !label.contains('/') {
+        return label_box.truncate().child(label);
+    }
+    let mut label_box = label_box.flex().overflow_hidden().text_ellipsis();
+    for (index, part) in label.split('/').enumerate() {
+        if index != 0 {
+            label_box = label_box.child(div().flex_shrink_0().mx(px(2.)).opacity(0.5).debug_selector(|| "scm-folder-separator".into()).child(if cfg!(windows) { "\\" } else { "/" }));
+        }
+        // Each segment shrinks within the flex box so the ellipsis reaches the text.
+        label_box = label_box.child(div().min_w_0().truncate().child(part.to_string()));
+    }
+    label_box
 }
 
 /// What the rows of a group come from: they stay as built while all of it is the same.
@@ -225,8 +234,13 @@ impl RowCache {
 /// The rows of a fully expanded `rows` that show when the folders `collapsed` is true for hide their children: the
 /// deeper rows that follow such a folder. The same rows as `tree_rows` builds with the folders collapsed.
 pub fn visible_rows<'a>(rows: &'a [TreeRow], collapsed: &'a dyn Fn(&Path) -> bool) -> impl Iterator<Item = &'a TreeRow> {
+    visible_row_indices(rows, collapsed).map(move |index| &rows[index])
+}
+
+pub(super) fn visible_row_indices<'a>(rows: &'a [TreeRow], collapsed: &'a dyn Fn(&Path) -> bool) -> impl Iterator<Item = usize> + 'a {
     let mut hidden_below: Option<usize> = None;
-    rows.iter().filter(move |row| {
+    (0..rows.len()).filter(move |&index| {
+        let row = &rows[index];
         let (TreeRow::Folder { depth, .. } | TreeRow::Resource { depth, .. }) = row;
         if let Some(folder_depth) = hidden_below {
             if *depth > folder_depth {
@@ -245,6 +259,16 @@ pub fn visible_rows<'a>(rows: &'a [TreeRow], collapsed: &'a dyn Fn(&Path) -> boo
 
 fn resource_path(resource: &Resource) -> PathBuf {
     super::host_requests::uri_parts(&resource.uri).map(|(_, path)| path).unwrap_or_default()
+}
+
+/// A resource's path with `root` spelled as the provider spells it: resourceTree.ts `extUri.relativePath` ignores the
+/// case of a Windows root on disk, then keys the folders below by their exact names.
+pub(super) fn rooted_path(root: &Path, resource: &Resource) -> PathBuf {
+    let path = resource_path(resource);
+    if resource.uri["scheme"] != "file" {
+        return path;
+    }
+    files::strip_prefix_platform(&path, root).map_or(path, |relative| root.join(relative))
 }
 
 /// `ResourceTree.collect` of the folder at `folder`: its resources depth first, each node's children in the order
@@ -301,45 +325,74 @@ pub fn list_rows(resources: &[Resource], sort_key: &str) -> Vec<TreeRow> {
 #[derive(Default)]
 struct Folder {
     folders: Vec<(String, Folder)>,
+    positions: HashMap<String, usize>,
     resources: Vec<usize>,
+}
+
+impl Folder {
+    fn build(root: &Path, paths: &[PathBuf]) -> Self {
+        let mut top = Self::default();
+        for (index, path) in paths.iter().enumerate() {
+            let relative = path.strip_prefix(root).unwrap_or(path);
+            let mut folder = &mut top;
+            for part in relative.parent().into_iter().flat_map(|parent| parent.components()) {
+                let part = part.as_os_str().to_string_lossy().into_owned();
+                let position = if let Some(&position) = folder.positions.get(&part) { position } else {
+                    let position = folder.folders.len();
+                    folder.positions.insert(part.clone(), position);
+                    folder.folders.push((part, Self::default()));
+                    position
+                };
+                folder = &mut folder.folders[position].1;
+            }
+            folder.resources.push(index);
+        }
+        top
+    }
+
+    fn rows(&self, paths: &[PathBuf], compact: bool, collapsed: &dyn Fn(&Path) -> bool) -> Vec<TreeRow> {
+        let mut rows = Vec::new();
+        push_children(self, PathBuf::new(), 0, paths, compact, collapsed, &mut rows);
+        rows
+    }
+
+    fn can_compact(&self) -> bool {
+        self.folders.iter().any(|(_, child)| (child.resources.is_empty() && child.folders.len() == 1) || child.can_compact())
+    }
 }
 
 /// `ResourceTree` of the resources at `paths` under `root`, then the rows of a compressible tree, folders first by name.
 pub fn tree_rows(root: &Path, paths: &[PathBuf], compact: bool, collapsed: &dyn Fn(&Path) -> bool) -> Vec<TreeRow> {
-    let mut top = Folder::default();
-    for (index, path) in paths.iter().enumerate() {
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        let mut folder = &mut top;
-        let parts: Vec<String> = relative.parent().into_iter().flat_map(|parent| parent.components()).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
-        for part in parts {
-            let position = match folder.folders.iter().position(|(name, _)| *name == part) {
-                Some(position) => position,
-                None => {
-                    folder.folders.push((part, Folder::default()));
-                    folder.folders.len() - 1
-                }
-            };
-            folder = &mut folder.folders[position].1;
-        }
-        folder.resources.push(index);
-    }
-    let mut rows = Vec::new();
-    push_children(&top, PathBuf::new(), 0, paths, compact, collapsed, &mut rows);
-    rows
+    Folder::build(root, paths).rows(paths, compact, collapsed)
+}
+
+/// Both history layouts from one topology; a wide tree without compactable chains needs only one row vector.
+pub(super) fn history_tree_rows(root: &Path, paths: &[PathBuf]) -> (Vec<TreeRow>, Option<Vec<TreeRow>>) {
+    let folders = Folder::build(root, paths);
+    (folders.rows(paths, false, &|_| false), folders.can_compact().then(|| folders.rows(paths, true, &|_| false)))
 }
 
 fn push_children(folder: &Folder, path: PathBuf, depth: usize, paths: &[PathBuf], compact: bool, collapsed: &dyn Fn(&Path) -> bool, rows: &mut Vec<TreeRow>) {
     let mut folders: Vec<&(String, Folder)> = folder.folders.iter().collect();
     folders.sort_by(|a, b| compare_file_names(&a.0, &b.0));
     for (name, child) in folders {
-        let mut label = name.clone();
         let mut child_path = path.join(name);
+        // PathIterator skips the leading separator. Keep it in the path used for folder actions.
+        if name == std::path::MAIN_SEPARATOR_STR {
+            push_children(child, child_path, depth, paths, compact, collapsed, rows);
+            continue;
+        }
+        let mut label = name.clone();
         let mut node = child;
         // compressedObjectTreeModel.ts: a folder whose only child is a folder joins it.
-        while compact && node.resources.is_empty() && node.folders.len() == 1 {
+        while node.resources.is_empty() && node.folders.len() == 1 {
             let (next_name, next) = &node.folders[0];
-            label = format!("{label}/{next_name}");
-            child_path = child_path.join(next_name);
+            // A Windows drive and its root separator belong to the same row even without compression.
+            if next_name != std::path::MAIN_SEPARATOR_STR {
+                if !compact { break; }
+                label = format!("{label}/{next_name}");
+            }
+            child_path.push(next_name);
             node = next;
         }
         rows.push(TreeRow::Folder { path: child_path.clone(), label, depth });
@@ -381,8 +434,44 @@ mod tests {
                 TreeRow::Resource { index: 0, depth: 0 },
             ]
         );
+        let (plain, compact) = history_tree_rows(Path::new("/r"), &paths);
+        assert_eq!(plain, tree_rows(Path::new("/r"), &paths, false, &|_| false));
+        assert_eq!(compact, Some(rows));
+        let wide = [PathBuf::from("/r/a/x"), PathBuf::from("/r/b/y")];
+        assert!(history_tree_rows(Path::new("/r"), &wide).1.is_none());
         let collapsed = tree_rows(Path::new("/r"), &paths, true, &|path| path == Path::new("lib"));
         assert_eq!(collapsed.len(), 5);
+    }
+
+    /// mainThreadSCM.ts uses URI.file('/') for a provider without rootUri. PathIterator skips leading separators.
+    #[test]
+    fn a_provider_without_a_root_shows_only_named_folders() {
+        let paths = [PathBuf::from("/a.ts"), PathBuf::from("/src/b.ts")];
+        let (history, compressed) = history_tree_rows(Path::new(""), &paths);
+        assert!(compressed.is_none());
+        for compact in [false, true] {
+            let rows = tree_rows(Path::new(""), &paths, compact, &|_| false);
+            assert_eq!(rows, [
+                TreeRow::Folder { path: "/src".into(), label: "src".into(), depth: 0 },
+                TreeRow::Resource { index: 1, depth: 1 },
+                TreeRow::Resource { index: 0, depth: 0 },
+            ]);
+            assert_eq!(history, rows);
+            let collapsed = tree_rows(Path::new(""), &paths, compact, &|path| path == Path::new("/src"));
+            assert_eq!(collapsed, [rows[0].clone(), rows[2].clone()]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_provider_without_a_root_keeps_drive_paths_absolute() {
+        let paths = [PathBuf::from("c:/src/a.ts"), PathBuf::from("d:/src/b.ts")];
+        let rows = tree_rows(Path::new(""), &paths, false, &|_| false);
+        assert_eq!(rows[0], TreeRow::Folder { path: "c:/".into(), label: "c:".into(), depth: 0 });
+        assert_eq!(rows[1], TreeRow::Folder { path: "c:/src".into(), label: "src".into(), depth: 1 });
+        let compact = tree_rows(Path::new(""), &paths, true, &|_| false);
+        assert_eq!(compact[2], TreeRow::Folder { path: "d:/src".into(), label: "d:/src".into(), depth: 0 });
+        assert_eq!(history_tree_rows(Path::new(""), &paths), (rows, Some(compact)));
     }
 
     /// resourceTree.test.ts: deleting a child does not remove a folder that has its own element.
@@ -401,6 +490,18 @@ mod tests {
         let paths: Vec<PathBuf> = resources.iter().map(resource_path).collect();
         assert_eq!(folder_resources(Path::new("/r/src"), &paths), [0, 1, 4, 3]);
         assert_eq!(folder_resources(Path::new("/r/src/deep"), &paths), [1, 4]);
+    }
+
+    #[test]
+    fn a_resource_takes_the_spelling_of_its_providers_root() {
+        let resource = |path: &str| Resource { uri: json!({ "scheme": "file", "path": path }), ..Resource::default() };
+        let (root, other) = if cfg!(windows) { (Path::new(r"C:\Repo"), "/c:/repo/Src/a.ts") } else { (Path::new("/Repo"), "/repo/Src/a.ts") };
+        let below = if cfg!(windows) { root.join(r"Src\a.ts") } else { PathBuf::from(other) };
+        assert_eq!(rooted_path(root, &resource(other)), below);
+        let virtual_resource = Resource { uri: json!({ "scheme": "memfs", "path": "/repo/src/b" }), ..Resource::default() };
+        assert_eq!(rooted_path(Path::new("/Repo"), &virtual_resource), Path::new("/repo/src/b"));
+        let parent = if cfg!(windows) { "/c:/repo/src/../lib/a.ts" } else { "/Repo/src/../lib/a.ts" };
+        assert_eq!(folder_resources(&root.join("src/../lib"), &[rooted_path(root, &resource(parent))]), [0]);
     }
 
     #[test]

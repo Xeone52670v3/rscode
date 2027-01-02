@@ -1,17 +1,13 @@
-//! The workbench grid of browser/layout.ts for the floating (modern UI) layout: `createGridDescriptor` and
+//! The workbench grid of browser/layout.ts: `createGridDescriptor` and
 //! `arrangeMiddleSectionNodes` build a tree of split views, orthogonal at each depth, with the parts at the leaves.
 //! The side bar sits left or right, the panel at any edge of the editor with its alignment; moving a part builds the
 //! tree again from the parts' sizes as `adjustPartPositions` and `setPanelPosition` move views.
-//! Part views include the 4px floating card margins (floatingPanels.css), as the reference's grid views do.
+//! Part views include the floating card margins (floatingPanels.css) when the modern UI uses its default density.
 
 use crate::split_view::{Priority, SashState, SplitView, View};
 
 /// `--modern-ui-floating-card-margin` and `--modern-ui-floating-card-outer-margin`.
 pub const CARD_MARGIN: f32 = 4.;
-/// The activity bar's 44px card and its outer margin.
-pub const ACTIVITY_BAR_WIDTH: f32 = 48.;
-/// activitybarPart.ts with `window.density.layout: compact`: the 36px items and the 4px lane, without an outer margin.
-pub const COMPACT_ACTIVITY_BAR_WIDTH: f32 = 40.;
 /// sidebarPart.ts and auxiliaryBarPart.ts `minimumWidth`.
 const SIDE_BAR_MINIMUM_WIDTH: f32 = 170.;
 /// panelPart.ts `minimumWidth` and `minimumHeight`.
@@ -20,6 +16,56 @@ const PANEL_MINIMUM_HEIGHT: f32 = 77.;
 /// editor.ts `DEFAULT_EDITOR_MIN_DIMENSIONS`.
 const EDITOR_MINIMUM_WIDTH: f32 = 220.;
 const EDITOR_MINIMUM_HEIGHT: f32 = 70.;
+
+/// layout.ts `isFloatingPanelsEnabled` and `isModernUICompact`. Only the modern UI applies the density preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LayoutMode {
+    Classic,
+    Modern,
+    Compact,
+}
+
+/// The settings that determine the grid's metrics. Activity Bar Size is independent of Layout Density.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LayoutSettings {
+    pub mode: LayoutMode,
+    pub activity_bar_compact: bool,
+    pub shadows: bool,
+    pub uppercase: bool,
+    pub sash_size: f32,
+}
+
+impl Default for LayoutSettings {
+    fn default() -> Self {
+        Self { mode: LayoutMode::Modern, activity_bar_compact: false, shadows: true, uppercase: false, sash_size: 4. }
+    }
+}
+
+impl LayoutSettings {
+    /// activitybarPart.ts `baseWidth` and the lane inside the rail, excluding the margins outside it.
+    pub fn activity_bar_width(self) -> f32 {
+        if self.mode == LayoutMode::Classic {
+            return if self.activity_bar_compact { 36. } else { 48. };
+        }
+        let base = if self.activity_bar_compact { 28. } else { 36. };
+        base + if self.mode == LayoutMode::Compact { 4. } else { 8. }
+    }
+
+    /// `floatingHorizontalGutter`: a right rail with no side bar before it supplies its own leading gap.
+    fn activity_bar_cell_width(self, side: Position, side_bar_visible: bool) -> f32 {
+        let leading_gap = side == Position::Right && !side_bar_visible;
+        self.activity_bar_width() + self.mode.margin() * if leading_gap { 2. } else { 1. }
+    }
+
+    /// contrib/sash/browser/sash.ts `onDidChangeSize`: the pointer target and its highlight have different limits.
+    pub fn sash_size(self) -> f32 {
+        self.sash_size.clamp(4., 20.)
+    }
+
+    pub fn sash_hover_size(self) -> f32 {
+        self.sash_size.clamp(1., 8.)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Part {
@@ -178,13 +224,13 @@ pub struct Grid {
     height: f32,
     surroundings: Surroundings,
     dragged: Option<usize>,
-    /// `window.density.layout: compact` (layoutService.ts `isModernUICompact`): the cards meet without gaps.
-    compact: bool,
+    settings: LayoutSettings,
 }
 
 impl Grid {
     /// `createGridDescriptor` for a middle section of `width` by `height`; `visible` says which parts show.
-    pub fn new(width: f32, height: f32, sizes: PartSizes, arrangement: Arrangement, visible: impl Fn(Part) -> bool) -> Self {
+    pub(super) fn new(width: f32, height: f32, sizes: PartSizes, arrangement: Arrangement, settings: LayoutSettings, visible: impl Fn(Part) -> bool) -> Self {
+        let rail = settings.activity_bar_cell_width(arrangement.side_bar, visible(Part::SideBar));
         let leaf = |part: Part, size: f32, horizontal: bool| {
             let (minimum, maximum) = part_limits(part, horizontal);
             let view = View::new(size, minimum, maximum).visible(visible(part));
@@ -202,11 +248,11 @@ impl Grid {
         let left = arrangement.side_bar == Position::Left;
         let mut row = Vec::new();
         if !arrangement.panel.is_horizontal() {
-            let editor_width = width - shown(Part::ActivityBar, ACTIVITY_BAR_WIDTH) - shown(Part::SideBar, sizes.side_bar) - shown(Part::Panel, sizes.panel) - shown(Part::AuxiliaryBar, sizes.auxiliary_bar);
+            let editor_width = width - shown(Part::ActivityBar, rail) - shown(Part::SideBar, sizes.side_bar) - shown(Part::Panel, sizes.panel) - shown(Part::AuxiliaryBar, sizes.auxiliary_bar);
             row.push(leaf(Part::Editor, editor_width, true));
             let panel = leaf(Part::Panel, sizes.panel, true);
             if arrangement.panel == Position::Right { row.push(panel) } else { row.insert(0, panel) }
-            let (outer, inner) = (leaf(Part::ActivityBar, ACTIVITY_BAR_WIDTH, true), leaf(Part::SideBar, sizes.side_bar, true));
+            let (outer, inner) = (leaf(Part::ActivityBar, rail, true), leaf(Part::SideBar, sizes.side_bar, true));
             let auxiliary_bar = leaf(Part::AuxiliaryBar, sizes.auxiliary_bar, true);
             if left {
                 row.push(auxiliary_bar);
@@ -219,7 +265,7 @@ impl Grid {
             }
         } else {
             let (side_bar_next, auxiliary_bar_next) = arrangement.next_to_editor();
-            let section_width = width - shown(Part::ActivityBar, ACTIVITY_BAR_WIDTH) - if side_bar_next { 0. } else { shown(Part::SideBar, sizes.side_bar) } - if auxiliary_bar_next { 0. } else { shown(Part::AuxiliaryBar, sizes.auxiliary_bar) };
+            let section_width = width - shown(Part::ActivityBar, rail) - if side_bar_next { 0. } else { shown(Part::SideBar, sizes.side_bar) } - if auxiliary_bar_next { 0. } else { shown(Part::AuxiliaryBar, sizes.auxiliary_bar) };
             let editor_height = height - shown(Part::Panel, sizes.panel);
             // `arrangeEditorNodes`: the editor alone, or a row with the side bars that sit next to it.
             let editor = if !side_bar_next && !auxiliary_bar_next {
@@ -248,12 +294,12 @@ impl Grid {
                 let auxiliary_bar = leaf(Part::AuxiliaryBar, sizes.auxiliary_bar, true);
                 if left { row.push(auxiliary_bar) } else { row.insert(0, auxiliary_bar) }
             }
-            let activity_bar = leaf(Part::ActivityBar, ACTIVITY_BAR_WIDTH, true);
+            let activity_bar = leaf(Part::ActivityBar, rail, true);
             if left { row.insert(0, activity_bar) } else { row.push(activity_bar) }
         }
         let (children, views) = row.into_iter().unzip();
         let root = Branch { split: SplitView::with_priorities(width, views), children };
-        let mut grid = Grid { root, arrangement, width, height, surroundings: Surroundings::default(), dragged: None, compact: false };
+        let mut grid = Grid { root, arrangement, width, height, surroundings: Surroundings::default(), dragged: None, settings };
         grid.refresh();
         grid
     }
@@ -266,18 +312,6 @@ impl Grid {
         self.arrangement
     }
 
-    pub fn is_compact(&self) -> bool {
-        self.compact
-    }
-
-    /// A changed `window.density.layout` resizes the activity bar (`ModernUIContribution` relayouts).
-    pub fn set_compact(&mut self, compact: bool) {
-        if self.compact != compact {
-            self.compact = compact;
-            self.refresh();
-        }
-    }
-
     /// The parts around the middle section and full screen: a view snapped against the window's edge shows again from
     /// its sash only with `edgeSnapping`.
     pub fn set_surroundings(&mut self, surroundings: Surroundings) {
@@ -287,11 +321,12 @@ impl Grid {
         }
     }
 
-    pub fn layout(&mut self, width: f32, height: f32) {
-        if (width, height) == (self.width, self.height) {
+    /// `ModernUIContribution.layout` and `ActivitybarPart` can change constraints without resizing the window.
+    pub(super) fn layout(&mut self, width: f32, height: f32, settings: LayoutSettings) {
+        if (width, height, settings) == (self.width, self.height, self.settings) {
             return;
         }
-        (self.width, self.height) = (width, height);
+        (self.width, self.height, self.settings) = (width, height, settings);
         self.refresh();
     }
 
@@ -334,13 +369,43 @@ impl Grid {
         self.bounds().into_iter().find(|(shown, _)| *shown == part).map(|(_, bounds)| bounds)
     }
 
-    /// The sashes with their states and bounds within the middle section. In the floating layout a sash fills the
-    /// 4px gap after its boundary (`workbench-sash-start-at-gap`); a horizontal one starts half a gap in. Compact cards
-    /// meet without a gap, so the sash is splitview's own, centered on the boundary.
+    /// The sashes with their states and hit bounds within the middle section. Classic and compact sashes are
+    /// centered on the split. Floating cards shift the center into their gap. A hidden panel has no gap.
     pub fn sashes(&self) -> Vec<(Sash, SashState, [f32; 4])> {
         let mut sashes = Vec::new();
-        self.root.sashes(true, [0., 0., self.width, self.height], self.compact, &mut 0, &mut sashes);
+        self.root.sashes(true, [0., 0., self.width, self.height], self.settings, self.is_visible(Part::Panel), &mut 0, &mut sashes);
         sashes
+    }
+
+    /// sash.css `::before` along the resize axis, as (offset from the hit target, thickness).
+    pub(super) fn sash_highlight_span(&self, sash: Sash, state: SashState, extent: f32) -> (f32, f32) {
+        let size = self.settings.sash_size();
+        let hover = self.settings.sash_hover_size();
+        // floatingPanels.css .nopanel .horizontal.maximum moves only the highlight up by half the sash size.
+        // Its center is at the start of the clipped hit target, also in compact density.
+        if !sash.vertical && state == SashState::AtMaximum && self.settings.mode != LayoutMode::Classic && !self.is_visible(Part::Panel) {
+            return (-hover / 2., hover);
+        }
+        let inset = (size - hover) / 2.;
+        let thickness = hover.min((extent - inset).max(0.));
+        let offset = if state == SashState::AtMinimum && extent < size { 0. } else { inset };
+        (offset, thickness)
+    }
+
+    /// sashHandles.css: a collapsed primary side bar still has a gap while the activity bar stands alone.
+    pub(super) fn shows_sash_grip(&self, sash: Sash) -> bool {
+        if self.settings.mode != LayoutMode::Modern {
+            return false;
+        }
+        if !sash.vertical {
+            return self.is_visible(Part::Panel);
+        }
+        if self.is_visible(Part::ActivityBar) || self.is_visible(Part::SideBar) {
+            return true;
+        }
+        let branch = self.root.nth_branch_ref(sash.branch, &mut 0).expect("a sash of the grid");
+        let index = if self.arrangement.side_bar == Position::Left { sash.index } else { sash.index + 1 };
+        !matches!(branch.children.get(index), Some(Node::Leaf(Part::SideBar)))
     }
 
     pub fn start_sash_drag(&mut self, sash: Sash, position: f32, alt: bool) {
@@ -378,10 +443,10 @@ impl Grid {
 
     fn refresh(&mut self) {
         self.root.update_limits(true);
-        let rail = self.activity_bar_width();
+        let rail = self.settings.activity_bar_cell_width(self.arrangement.side_bar, self.is_visible(Part::SideBar));
         let (branch, index) = self.root.find_mut(Part::ActivityBar).expect("every part is in the grid");
         branch.split.set_limits(index, rail, rail);
-        if branch.split.is_view_visible(index) && branch.split.sizes()[index] != rail {
+        if branch.split.is_view_visible(index) && branch.split.visible_size(index) != rail {
             branch.split.resize_view(index, rail);
         }
         self.root.layout(self.width, self.height);
@@ -392,15 +457,6 @@ impl Grid {
     fn update_edge_snapping(&mut self) {
         let (size, surroundings) = ([self.width, self.height], self.surroundings);
         self.root.update_edge_snapping(true, [0., 0., self.width, self.height], size, surroundings);
-    }
-
-    /// activitybarPart.ts `floatingHorizontalGutter`: a right rail with no side bar before it adds the gap it needs.
-    fn activity_bar_width(&self) -> f32 {
-        if self.compact {
-            return COMPACT_ACTIVITY_BAR_WIDTH;
-        }
-        let leading_gap = self.arrangement.side_bar == Position::Right && !self.is_visible(Part::SideBar);
-        ACTIVITY_BAR_WIDTH + if leading_gap { CARD_MARGIN } else { 0. }
     }
 }
 
@@ -421,7 +477,8 @@ fn branch(size: f32, orthogonal: f32, nodes: Vec<(Node, View)>) -> (Node, View) 
 /// A part's minimum and maximum width (`horizontal`) or height.
 fn part_limits(part: Part, horizontal: bool) -> (f32, f32) {
     match (part, horizontal) {
-        (Part::ActivityBar, true) => (ACTIVITY_BAR_WIDTH, ACTIVITY_BAR_WIDTH),
+        // The rail is always in the root. Grid::refresh sets its fixed width before laying out the split.
+        (Part::ActivityBar, true) => (0., f32::INFINITY),
         (Part::SideBar | Part::AuxiliaryBar, true) => (SIDE_BAR_MINIMUM_WIDTH, f32::INFINITY),
         (Part::Panel, true) => (PANEL_MINIMUM_WIDTH, f32::INFINITY),
         (Part::Panel, false) => (PANEL_MINIMUM_HEIGHT, f32::INFINITY),
@@ -615,22 +672,30 @@ impl Branch {
         }
     }
 
-    fn sashes(&self, horizontal: bool, [x, y, width, height]: [f32; 4], compact: bool, counter: &mut usize, out: &mut Vec<(Sash, SashState, [f32; 4])>) {
+    fn sashes(&self, horizontal: bool, [x, y, width, height]: [f32; 4], settings: LayoutSettings, panel_visible: bool, counter: &mut usize, out: &mut Vec<(Sash, SashState, [f32; 4])>) {
         let id = *counter;
         *counter += 1;
         let sizes = self.split.sizes();
         let mut offset = 0.;
-        // A sash at the branch's edge, where a view snapped, stays inside the branch: at the end it takes the last card's
-        // outer gap rather than the status bar's top, which would take the press too.
+        let size = settings.sash_size();
+        // floatingPanels.css applies translateY and the horizontal sash's endpoint insets only without .nopanel.
+        // A horizontal split lays out vertical sashes, whose translateX is independent of panel visibility.
+        let shift = if horizontal || panel_visible { settings.mode.margin() / 2. } else { 0. };
         let along = if horizontal { width } else { height };
         for (index, state) in self.split.sash_states().into_iter().enumerate() {
             offset += sizes[index];
-            let start = if compact { offset - CARD_MARGIN / 2. } else { offset }.min(along - CARD_MARGIN).max(0.);
-            let rect = match (horizontal, compact) {
-                (true, false) => [x + start, y, CARD_MARGIN, height],
-                (false, false) => [x + CARD_MARGIN / 2., y + start, width - CARD_MARGIN / 2., CARD_MARGIN],
-                (true, true) => [x + start, y, CARD_MARGIN, height],
-                (false, true) => [x, y + start, width, CARD_MARGIN],
+            // sash.ts `layout` centers the unshifted hit target on the split. Clip its outer half at a hidden panel.
+            let start = offset + shift - size / 2.;
+            let (start, extent) = if shift > 0. {
+                (start.min(along - size).max(0.), size)
+            } else {
+                let end = (start + size).min(along);
+                (start.max(0.), (end - start.max(0.)).max(0.))
+            };
+            let rect = if horizontal {
+                [x + start, y, extent, height]
+            } else {
+                [x + shift, y + start, (width - shift).max(0.), extent]
             };
             out.push((Sash { branch: id, index, vertical: horizontal }, state, rect));
         }
@@ -639,36 +704,45 @@ impl Branch {
             let rect = if horizontal { [x + offset, y, size, height] } else { [x, y + offset, width, size] };
             offset += size;
             if let Node::Branch(branch) = child {
-                branch.sashes(!horizontal, rect, compact, counter, out);
+                branch.sashes(!horizontal, rect, settings, panel_visible, counter, out);
             }
         }
     }
 }
 
-/// The floating card margins of a part at `rect` (left, top, right, bottom), floatingPanels.css and layoutService.ts
-/// `getFloatingPaneCompositeHorizontalMargins`, `getFloatingPaneCompositeVerticalMargins` and
-/// `getFloatingEditorVerticalMargins` for the default density: each card keeps the gap on its leading edge, the
-/// outermost cards the outer gutter on the window's sides and bottom. The side bar meets the activity bar flush.
-/// `top_exposed` is `isFloatingTopEdgeExposed`: no title bar and no banner above the grid.
-pub fn card_margins(part: Part, rect: [f32; 4], parts: &[(Part, [f32; 4])], arrangement: Arrangement, width: f32, height: f32, top_exposed: bool) -> [f32; 4] {
-    let [x, y, w, h] = rect;
-    let activity_bar = parts.iter().find(|(shown, _)| *shown == Part::ActivityBar).map(|(_, rect)| rect);
-    let side_bar_visible = parts.iter().any(|(shown, _)| *shown == Part::SideBar);
-    let left_rail = arrangement.side_bar == Position::Left;
-    let right_edge = x + w >= width - 0.5;
-    let left = match part {
-        _ if x <= 0.5 => CARD_MARGIN,
-        Part::SideBar if left_rail && activity_bar.is_some() => 0.,
-        // activitybarPart.ts `needsFloatingLeadingGap`: a right rail after the side bar meets it flush.
-        Part::ActivityBar if side_bar_visible => 0.,
-        _ => CARD_MARGIN,
-    };
-    // A top or bottom panel reaching under the side bar to a right rail keeps a gap before it.
-    let meets_right_rail = !left_rail && part != Part::SideBar && side_bar_visible && activity_bar.is_some_and(|rail| (rail[0] - (x + w)).abs() < 0.5);
-    let right = if right_edge || meets_right_rail { CARD_MARGIN } else { 0. };
-    let top = if y > 0.5 || top_exposed { CARD_MARGIN } else { 0. };
-    let bottom = if y + h >= height - 0.5 { CARD_MARGIN } else { 0. };
-    [left, top, right, bottom]
+impl LayoutMode {
+    pub fn margin(self) -> f32 {
+        if self == Self::Modern { CARD_MARGIN } else { 0. }
+    }
+
+    /// The floating card margins of a part at `rect` (left, top, right, bottom), floatingPanels.css and layoutService.ts
+    /// `getFloatingPaneCompositeHorizontalMargins`, `getFloatingPaneCompositeVerticalMargins` and
+    /// `getFloatingEditorVerticalMargins`. Each card keeps the gap on its leading edge, the outermost cards the outer
+    /// gutter on the window's sides and bottom. The side bar meets the activity bar flush.
+    /// `top_exposed` is `isFloatingTopEdgeExposed`: no title bar and no banner above the grid.
+    pub fn card_margins(self, part: Part, rect: [f32; 4], parts: &[(Part, [f32; 4])], arrangement: Arrangement, [width, height]: [f32; 2], top_exposed: bool) -> [f32; 4] {
+        if self != Self::Modern {
+            return [0.; 4];
+        }
+        let [x, y, w, h] = rect;
+        let activity_bar = parts.iter().find(|(shown, _)| *shown == Part::ActivityBar).map(|(_, rect)| rect);
+        let side_bar_visible = parts.iter().any(|(shown, _)| *shown == Part::SideBar);
+        let left_rail = arrangement.side_bar == Position::Left;
+        let right_edge = x + w >= width - 0.5;
+        let left = match part {
+            _ if x <= 0.5 => CARD_MARGIN,
+            Part::SideBar if left_rail && activity_bar.is_some() => 0.,
+            // activitybarPart.ts `needsFloatingLeadingGap`: a right rail after the side bar meets it flush.
+            Part::ActivityBar if side_bar_visible => 0.,
+            _ => CARD_MARGIN,
+        };
+        // A top or bottom panel reaching under the side bar to a right rail keeps a gap before it.
+        let meets_right_rail = !left_rail && part != Part::SideBar && side_bar_visible && activity_bar.is_some_and(|rail| (rail[0] - (x + w)).abs() < 0.5);
+        let right = if right_edge || meets_right_rail { CARD_MARGIN } else { 0. };
+        let top = if y > 0.5 || top_exposed { CARD_MARGIN } else { 0. };
+        let bottom = if y + h >= height - 0.5 { CARD_MARGIN } else { 0. };
+        [left, top, right, bottom]
+    }
 }
 
 #[cfg(test)]

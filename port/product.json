@@ -10,7 +10,7 @@
 	"updateUrl": "https://github.com/rokartur/rscode/releases",
 	"downloadUrl": "https://github.com/rokartur/rscode/releases/latest",
 	"releaseNotesUrl": "https://github.com/rokartur/rscode/releases",
-	"release": 5,
+	"release": 6,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"
@@ -422,7 +422,14 @@
 			"contribEditorContentMenu"
 		]
 	},
-	"extensionDistribution": {},
+	"extensionDistribution": {
+		"rscode": {
+			"rscode.theme": {
+				"mode": "builtin",
+				"folder": "rscode-theme"
+			}
+		}
+	},
 	"extensionStores": [
 		{
 			"id": "open-vsx",
@@ -452,6 +459,14 @@
 			"version": "2.8.0",
 			"activationEvents": [
 				"onLanguage"
+			]
+		},
+		{
+			"name": "unifiedjs.vscode-mdx",
+			"version": "2.0.3",
+			"sha256": "fb15e8b80bd42d11da4c2582379cd5e1286abc4c6ab2b706216b336d26464006",
+			"activationEvents": [
+				"onLanguage:mdx"
 			]
 		}
 	]

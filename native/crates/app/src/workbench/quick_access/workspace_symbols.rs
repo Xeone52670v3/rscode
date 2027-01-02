@@ -2,12 +2,14 @@
 //! access, the symbols every workspace symbol provider gives for the first word of the filter, 200ms after the last
 //! keystroke, scored on the name and the container.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::{Context, Task, Window};
 use serde_json::{Value, json};
 
 use super::Accept;
+use crate::commands::Outcome;
 use crate::fuzzy_scorer::{PreparedQuery, piece_to_query, prepare_query, score_fuzzy2};
 use crate::outline_model::Range;
 use crate::quick_input::{Entry, Item};
@@ -42,7 +44,8 @@ pub struct WorkspaceSymbol {
     kind: u64,
     container: Option<String>,
     uri: String,
-    range: Range,
+    /// None when only resolving the symbol gives it.
+    range: Option<Range>,
 }
 
 impl WorkspaceSymbol {
@@ -55,7 +58,7 @@ impl WorkspaceSymbol {
             kind: dto["kind"].as_u64().unwrap_or(0),
             container: dto["containerName"].as_str().filter(|name| !name.is_empty()).map(String::from),
             uri: uri_key(&location["uri"])?,
-            range: Range::from_dto(&location["range"])?,
+            range: Range::from_dto(&location["range"]),
             dto: dto.clone(),
         })
     }
@@ -83,20 +86,29 @@ impl Workbench {
         Some((entries, picks.into_iter().map(Accept::WorkspaceSymbol).collect(), false))
     }
 
-    /// `getWorkspaceSymbols` after the typing delay: every provider asked, each one's previous result released
-    /// (`$releaseWorkspaceSymbols`), a failing one giving nothing, then the duplicates dropped.
+    /// `getWorkspaceSymbols` after the typing delay.
     fn search_workspace_symbols(&mut self, id: i64, query: String, window: &Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |workbench, cx| {
             cx.background_executor().timer(TYPING_SEARCH_DELAY).await;
-            let Ok(calls) = workbench.update(cx, |workbench, _| {
-                let providers: Vec<(u64, bool)> = workbench.language_features.all(REGISTER).map(|registration| (registration.handle, registration.supports_resolve)).collect();
-                providers
-                    .into_iter()
-                    .map(|(handle, resolve)| (handle, resolve, workbench.host.call_cancellable("ExtHostLanguageFeatures", "$provideWorkspaceSymbols", vec![json!(handle), json!(query)])))
-                    .collect::<Vec<_>>()
-            }) else {
-                return;
-            };
+            let Ok(symbols) = workbench.update(cx, |workbench, cx| workbench.workspace_symbols(&query, cx)) else { return };
+            let symbols = symbols.await;
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                let Some(state) = workbench.quick_access.workspace_symbols.as_mut().filter(|state| state.input == id) else { return };
+                state.symbols = Some(symbols);
+                workbench.update_quick_access_picks(id, window, cx);
+            });
+        })
+    }
+
+    /// `getWorkspaceSymbols`: every provider asked, each one's previous result released (`$releaseWorkspaceSymbols`),
+    /// a failing one giving nothing, then the duplicates dropped.
+    fn workspace_symbols(&mut self, query: &str, cx: &mut Context<Self>) -> Task<Vec<WorkspaceSymbol>> {
+        let providers: Vec<(u64, bool)> = self.language_features.all(REGISTER).map(|registration| (registration.handle, registration.supports_resolve)).collect();
+        let calls: Vec<_> = providers
+            .into_iter()
+            .map(|(handle, resolve)| (handle, resolve, self.host.call_cancellable("ExtHostLanguageFeatures", "$provideWorkspaceSymbols", vec![json!(handle), json!(query)])))
+            .collect();
+        cx.spawn(async move |workbench, cx| {
             let mut symbols = Vec::new();
             let mut results = Vec::new();
             for (handle, supports_resolve, call) in calls {
@@ -106,17 +118,26 @@ impl Workbench {
                 }
                 symbols.extend(answer["symbols"].as_array().into_iter().flatten().filter_map(|dto| WorkspaceSymbol::from_dto(handle, supports_resolve, dto)));
             }
-            let _ = workbench.update_in(cx, |workbench, window, cx| {
+            let _ = workbench.update(cx, |workbench, _| {
                 for (handle, cache_id) in results {
                     if let Some(previous) = workbench.quick_access.workspace_symbol_results.insert(handle, cache_id) {
                         workbench.host.send("ExtHostLanguageFeatures", "$releaseWorkspaceSymbols", vec![json!(handle), json!(previous)]);
                     }
                 }
-                let Some(state) = workbench.quick_access.workspace_symbols.as_mut().filter(|state| state.input == id) else { return };
-                state.symbols = Some(deduplicate(symbols));
-                workbench.update_quick_access_picks(id, window, cx);
             });
+            deduplicate(symbols)
         })
+    }
+
+    /// search.contribution.ts `_executeWorkspaceSymbolProvider`.
+    pub(in crate::workbench) fn register_workspace_symbol_command(&mut self) {
+        self.commands.register("_executeWorkspaceSymbolProvider", |workbench, args, _, cx| {
+            let Some(query) = args.first().and_then(Value::as_str) else { return Outcome::error("Illegal argument") };
+            let symbols = workbench.workspace_symbols(query, cx);
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            cx.spawn(async move |_, _| drop(sender.send(Ok(symbols.await.into_iter().map(|symbol| symbol.dto).collect())))).detach();
+            Outcome::Pending(receiver)
+        });
     }
 
     /// `labelService.getUriLabel(uri, { relative: true })`.
@@ -148,8 +169,7 @@ impl Workbench {
                     }
                     return;
                 }
-                let start = &location["range"];
-                let selection = json!({ "startLineNumber": start["startLineNumber"], "startColumn": start["startColumn"], "endLineNumber": start["startLineNumber"], "endColumn": start["startColumn"] });
+                let selection = location["range"].as_object().map(|start| json!({ "startLineNumber": start["startLineNumber"], "startColumn": start["startColumn"], "endLineNumber": start["startLineNumber"], "endColumn": start["startColumn"] }));
                 let pinned = in_background || workbench.setting("workbench.editor.enablePreviewFromQuickOpen") != true || workbench.setting("workbench.editor.enablePreview") == false;
                 let options = json!({ "selection": selection, "pinned": pinned, "preserveFocus": in_background });
                 let resource = location["uri"].clone();
@@ -169,19 +189,29 @@ fn symbol_query(query: &PreparedQuery) -> PreparedQuery {
 }
 
 /// `getWorkspaceSymbols`' `compareItems` and `groupBy`: of the symbols with the same name, kind, resource,
-/// intersecting range and container, the first one (a resolving provider's first).
+/// intersecting range and container, the first one (a resolving provider's first). A symbol without a range equals one
+/// with any range from a provider that resolves alike; comparing them so would leave the order not total.
 fn deduplicate(mut symbols: Vec<WorkspaceSymbol>) -> Vec<WorkspaceSymbol> {
     let compare = |a: &WorkspaceSymbol, b: &WorkspaceSymbol| {
-        let intersect = !(a.range.end <= b.range.start || b.range.end <= a.range.start);
+        let by_range = match (&a.range, &b.range) {
+            (Some(a), Some(b)) if !(a.end <= b.start || b.end <= a.start) => std::cmp::Ordering::Equal,
+            (None, None) => b.supports_resolve.cmp(&a.supports_resolve),
+            (a, b) => a.cmp(b),
+        };
         a.name
             .cmp(&b.name)
             .then(a.kind.cmp(&b.kind))
             .then(a.uri.cmp(&b.uri))
-            .then(if intersect { std::cmp::Ordering::Equal } else { a.range.cmp(&b.range) })
+            .then(by_range)
             .then(a.container.as_deref().unwrap_or_default().cmp(b.container.as_deref().unwrap_or_default()))
     };
     symbols.sort_by(compare);
     symbols.dedup_by(|later, first| compare(first, later).is_eq());
+    if symbols.iter().any(|symbol| symbol.range.is_none()) {
+        let key = |symbol: &WorkspaceSymbol| (symbol.name.clone(), symbol.kind, symbol.uri.clone(), symbol.supports_resolve, symbol.container.clone());
+        let with_range: HashSet<_> = symbols.iter().filter(|symbol| symbol.range.is_some()).map(key).collect();
+        symbols.retain(|symbol| symbol.range.is_some() || !with_range.contains(&key(symbol)));
+    }
     symbols
 }
 

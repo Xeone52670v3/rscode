@@ -94,9 +94,9 @@ impl Workbench {
         // xtermTerminal.ts `getSelectionAsHtml(command)`: the rows after the prompt, the output as the plain text.
         self.commands.register("terminal.copyOutputAsHtml", |workbench, args, _, cx| {
             let Some((instance, command)) = workbench.decorated_command(&args) else { return Outcome::done() };
-            let (Some(start), Some(end)) = (command.prompt_line.or(command.command_line), command.end_line) else { return Outcome::done() };
-            let (colors, family, size) = workbench.terminal_html_style();
             let Some(terminal) = workbench.terminal_view.instance(instance) else { return Outcome::done() };
+            let (Some(start), Some(end)) = (terminal.command_start_row(&command), terminal.command_row(command.end_line)) else { return Outcome::done() };
+            let (colors, family, size) = workbench.terminal_html_style();
             let html = terminal.serialize_html((start + 1, 0), (end - 1, usize::MAX), &colors.palette, &family, size);
             cx.write_to_clipboard(ClipboardItem::new_string(command.output.trim_end().to_owned()));
             crate::clipboard::write_html(&html, cx);
@@ -359,13 +359,13 @@ impl Workbench {
     }
 
     /// quickFixAddon.ts `_registerQuickFixDecoration`: a light bulb (a sparkle when every fix explains) over the gutter
-    /// of the line the cursor was on when the command finished, opening the fixes on a click.
+    /// of the line the cursor was on when the fixes resolved, opening the fixes on a click.
     fn terminal_light_bulb(&self, id: u32, origin: gpui::Point<gpui::Pixels>, viewport_y: i64, rows: i64, scalar: f32, cell_height: f32, cx: &mut gpui::Context<Self>) -> Option<AnyElement> {
         if self.setting("terminal.integrated.shellIntegration.quickFixEnabled") == json!(false) {
             return None;
         }
-        let shown = self.terminal_view.quick_fixes.shown.get(&id)?;
-        let row = shown.line - viewport_y;
+        let (shown, line) = self.live_terminal_quick_fixes(id)?;
+        let row = line - viewport_y;
         if !(0..rows).contains(&row) {
             return None;
         }

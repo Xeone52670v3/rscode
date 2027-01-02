@@ -37,6 +37,7 @@ pub(crate) fn io_error(err: std::io::Error, syscall: &str, path: &Path) -> crate
         Some(17) => ("EEXIST", FILE_EXISTS, "file already exists"),
         Some(1) => ("EPERM", NO_PERMISSIONS, "operation not permitted"),
         Some(13) => ("EACCES", NO_PERMISSIONS, "permission denied"),
+        Some(16) => ("EBUSY", UNKNOWN, "resource busy or locked"),
         Some(66) => ("ENOTEMPTY", UNKNOWN, "directory not empty"),
         _ => return provider_error(UNKNOWN, format!("{err}, {syscall} '{}'", path.display())),
     };
@@ -44,8 +45,12 @@ pub(crate) fn io_error(err: std::io::Error, syscall: &str, path: &Path) -> crate
 }
 
 /// The errno libuv's `uv_translate_sys_error` gives a Win32 error, as the numbers `io_error` matches: a missing
-/// parent (`ERROR_PATH_NOT_FOUND`) is ENOENT too, access denied is EPERM.
+/// parent (`ERROR_PATH_NOT_FOUND`) is ENOENT too, access denied is EPERM, and sharing/lock violations are EBUSY.
 fn windows_errno(err: &std::io::Error) -> Option<i32> {
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION map to EBUSY in libuv (Unknown in diskFileSystemProvider.ts).
+        return Some(16);
+    }
     Some(match err.kind() {
         ErrorKind::NotFound => 2,
         ErrorKind::IsADirectory => 21,
@@ -154,6 +159,71 @@ fn validate_move_copy(from: &Path, to: &Path, copy: bool, overwrite: bool) -> Re
         Disk.delete(&Resource::file(to.to_string_lossy()), true, false)?;
     }
     Ok(from_stat)
+}
+
+/// fileService.ts `doMoveCopy` with `overwrite`, for a file: an existing `target` is replaced, so a link goes and the file
+/// it points to stays. A target that is the source, under this name or another one (a link, another case), stays as it is
+/// (`false`).
+pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<bool> {
+    copy_over_if(source, target, || Ok(()))
+}
+
+/// A Save As can be superseded while a provider reads or while the temporary file is being copied.
+/// Claim the rename only after the last byte reached the temporary file.
+pub fn copy_over_if(source: &Path, target: &Path, before_rename: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<bool> {
+    check_access(source)?;
+    check_access(target)?;
+    // A target that does not open is another file, or none.
+    if same_file::is_same_file(source, target).unwrap_or(false) {
+        return Ok(false);
+    }
+    replace_file(target, |temporary| {
+        std::fs::copy(source, temporary)?;
+        before_rename()
+    }).map(|()| true)
+}
+
+/// download.ts `downloadFile`: reads the whole file, then writes the target in place, so the source itself can be the
+/// target and a target that exists keeps its permissions.
+pub fn download(source: &Path, target: &Path) -> std::io::Result<()> {
+    check_access(source)?;
+    check_access(target)?;
+    // A link to /dev/null reads as empty and would truncate the target, a pipe would block.
+    if !std::fs::metadata(source)?.is_file() {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "The source is not a regular file"));
+    }
+    std::fs::write(target, std::fs::read(source)?)
+}
+
+fn check_access(path: &Path) -> std::io::Result<()> {
+    crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))
+}
+
+/// diskFileSystemProvider.ts `doWriteFileAtomic`: `write` creates a file next to `target`, which is then renamed over it.
+/// Upstream's copy deletes the target first; here a failure leaves the target as it was. The file is made in a folder only
+/// this user can write to, so that in a shared folder nobody can put a link in its place.
+fn replace_file(target: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    // Refused before the bytes are written, not by the rename.
+    if std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(ErrorKind::IsADirectory.into());
+    }
+    let mut folder = tempfile::Builder::new();
+    folder.prefix(".").suffix(".vsctmp");
+    #[cfg(unix)]
+    folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let folder = folder.tempdir_in(target.parent().unwrap_or(Path::new("")))?;
+    let temporary = folder.path().join("copy");
+    write(&temporary)?;
+    std::fs::rename(temporary, target)
+}
+
+/// `copy_over` of another provider's file, by its bytes.
+pub fn write_over(target: &Path, bytes: &[u8], before_rename: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    check_access(target)?;
+    replace_file(target, |temporary| {
+        std::fs::write(temporary, bytes)?;
+        before_rename()
+    })
 }
 
 /// pfs.ts `copy` with `preserveSymlinks`: links are recreated, not followed.
@@ -377,5 +447,148 @@ mod tests {
         // CAPABILITIES, so the bit has to live in the constant, not only in Disk::capabilities (#631).
         let in_constant = CAPABILITIES & crate::PATH_CASE_SENSITIVE != 0;
         assert_eq!(in_constant, cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn a_copy_onto_the_file_itself_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("files-copy-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, link, other) = (dir.join("a.png"), dir.join("link.png"), dir.join("other.png"));
+        std::fs::write(&source, "image").unwrap();
+        std::fs::write(&other, "a longer old text").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&source, &link).unwrap();
+        // Another file where names are case sensitive: it gets the bytes too.
+        for (target, copied) in [(&source, Some(false)), (&link, Some(false)), (&dir.join("A.PNG"), None), (&other, Some(true)), (&dir.join("new.png"), Some(true))] {
+            let wrote = copy_over(&source, target).unwrap();
+            assert_eq!(wrote, copied.unwrap_or(wrote), "{}", target.display());
+            assert_eq!((std::fs::read(&source).unwrap(), std::fs::read(target).unwrap()), (b"image".to_vec(), b"image".to_vec()), "{}", target.display());
+        }
+        assert!(copy_over(&dir.join("missing.png"), &other).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"image", "a source that is gone leaves the target");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_the_target_and_no_other_file() {
+        let dir = std::env::temp_dir().join(format!("files-copy-over-fails-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let target = dir.join("a.png");
+        std::fs::write(&target, "image").unwrap();
+        assert!(copy_over(&dir.join("folder"), &target).is_err(), "a folder has no bytes to copy");
+        assert!(copy_over(&target, &dir.join("folder")).is_err());
+        assert!(write_over(&dir.join("folder"), b"bytes", || Ok(())).is_err());
+        // A text save wins after staging and before the rename. Both paths discard the staged file.
+        let superseded = || Err(ErrorKind::Interrupted.into());
+        let source = dir.join("source");
+        std::fs::write(&source, b"copy").unwrap();
+        assert_eq!(copy_over_if(&source, &target, superseded).unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(write_over(&target, b"provider", superseded).unwrap_err().kind(), ErrorKind::Interrupted);
+        std::fs::remove_file(source).unwrap();
+        let half_written = replace_file(&target, |temporary| {
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(temporary.parent().unwrap())?.permissions()) & 0o777, 0o700);
+            std::fs::write(temporary, "im")?;
+            Err(ErrorKind::StorageFull.into())
+        });
+        assert_eq!(half_written.unwrap_err().kind(), ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&target).unwrap(), b"image");
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["a.png", "folder"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_replaces_a_link_and_keeps_the_file_it_points_to() {
+        let dir = std::env::temp_dir().join(format!("files-copy-over-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let (source, linked, link) = (dir.join("a.png"), dir.join("linked.png"), dir.join("link.png"));
+        std::fs::write(&source, "image").unwrap();
+        std::fs::write(&linked, "linked").unwrap();
+        for points_to in [&linked, &dir.join("missing.png")] {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(points_to, &link).unwrap();
+            copy_over(&source, &link).unwrap();
+            assert!(!link.is_symlink(), "{}", points_to.display());
+            assert_eq!(std::fs::read(&link).unwrap(), b"image");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(points_to, &link).unwrap();
+            write_over(&link, b"bytes", || Ok(())).unwrap();
+            assert!(!link.is_symlink(), "{}", points_to.display());
+            assert_eq!(std::fs::read(&link).unwrap(), b"bytes");
+        }
+        assert_eq!(std::fs::read(&linked).unwrap(), b"linked");
+        assert!(!dir.join("missing.png").exists());
+        assert!(copy_over(&source, &dir.join("folder")).is_err());
+        assert!(dir.join("folder").is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_download_of_a_special_file_keeps_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("null.png"), dir.path().join("target.png"));
+        std::os::unix::fs::symlink("/dev/null", &source).unwrap();
+        std::fs::write(&target, "image").unwrap();
+        assert_eq!(download(&source, &target).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), b"image");
+    }
+
+    #[test]
+    fn a_copy_from_or_to_a_unc_host_needs_access() {
+        let dir = std::env::temp_dir().join(format!("files-copy-over-unc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.png");
+        std::fs::write(&file, "image").unwrap();
+        let unc = Path::new(r"\\server\share\a.png");
+        crate::unc::restrict_unc_access_on_this_thread(Some(&[]));
+        let errors = [
+            copy_over(&file, unc).unwrap_err(),
+            copy_over(unc, &file).unwrap_err(),
+            write_over(unc, b"image", || Ok(())).unwrap_err(),
+            download(&file, unc).unwrap_err(),
+            download(unc, &file).unwrap_err(),
+        ];
+        crate::unc::restrict_unc_access_on_this_thread(None);
+        for error in errors {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("security.allowedUNCHosts"), "{error}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"image");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_errno_maps_sharing_and_lock_violations_to_ebusy() {
+        assert_eq!(windows_errno(&std::io::Error::from_raw_os_error(32)), Some(16));
+        assert_eq!(windows_errno(&std::io::Error::from_raw_os_error(33)), Some(16));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_removes_readonly_files_and_folders() {
+        let root = std::env::temp_dir().join(format!("rscode-disk-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join(".git/objects/00");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        let pack_file = obj_dir.join("abcdef");
+        std::fs::write(&pack_file, b"pack").unwrap();
+        let mut permissions = std::fs::metadata(&pack_file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&pack_file, permissions).unwrap();
+
+        let single_file = root.join("single.txt");
+        std::fs::write(&single_file, b"x").unwrap();
+        let mut file_perms = std::fs::metadata(&single_file).unwrap().permissions();
+        file_perms.set_readonly(true);
+        std::fs::set_permissions(&single_file, file_perms).unwrap();
+
+        Disk.delete(&Resource::from_fs_path(&single_file), false, false).unwrap();
+        assert!(!single_file.exists());
+        Disk.delete(&Resource::from_fs_path(&root), true, false).unwrap();
+        assert!(!root.exists());
     }
 }

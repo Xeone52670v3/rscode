@@ -55,6 +55,11 @@ struct Area {
 }
 
 impl Workbench {
+    /// The focused editor owns the area. Other visible editors were requested by the last painted tab body.
+    pub(super) fn code_editor_shown(&self, group: u32, model_id: u32) -> bool {
+        self.code_editors.owners.get(&group) == Some(&model_id) || self.code_editors.wanted.borrow().contains(&(group, model_id))
+    }
+
     /// The group's viewport and text area cells go to the code editor that has the focus now (codeEditorWidget.ts: each
     /// editor keeps its own layout).
     pub(super) fn code_editor_focus_moved(&mut self) {

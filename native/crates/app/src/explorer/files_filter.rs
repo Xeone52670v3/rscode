@@ -26,7 +26,7 @@ impl FilterKey {
     pub(super) fn new(root: &Path, folder: &Path, exclude: Value, exclude_git_ignore: bool) -> Self {
         let gitignores = exclude_git_ignore.then(|| {
             let mut files = Vec::new();
-            for dir in folder.ancestors().take_while(|dir| dir.starts_with(root)) {
+            for dir in folder.ancestors().take_while(|dir| files::path_is_equal_or_parent(dir, root)) {
                 let file = dir.join(".gitignore");
                 if let Ok(mtime) = std::fs::metadata(&file).and_then(|metadata| metadata.modified()) {
                     files.push((file, mtime));
@@ -77,7 +77,7 @@ impl FilesFilter {
     /// excluded and shown only because an exception may match beneath it. Walks from the root down.
     pub(super) fn is_folder_excluded(&self, folder: &Path) -> bool {
         let mut excluded = false;
-        let Ok(relative) = folder.strip_prefix(&self.root) else { return false };
+        let Some(relative) = files::strip_prefix_platform(folder, &self.root) else { return false };
         let mut dir = self.root.clone();
         for name in relative.components() {
             let parent = dir.clone();
@@ -88,7 +88,8 @@ impl FilesFilter {
     }
 
     fn evaluate(&self, path: &Path, is_dir: bool, is_parent_excluded: bool, has_sibling: &dyn Fn(&str) -> bool) -> glob::Evaluation {
-        let relative = path.strip_prefix(&self.root).expect("an Explorer item is under its root").to_string_lossy();
+        let relative = files::strip_prefix_platform(path, &self.root).expect("an Explorer item is under its root");
+        let relative = relative.to_string_lossy();
         let basename = path.file_name().map(|name| name.to_string_lossy());
         let entry = ExcludeTreeEntry {
             path: &relative,
@@ -105,7 +106,13 @@ impl FilesFilter {
     fn is_git_ignored(&self, path: &Path, is_dir: bool) -> bool {
         let Some(files) = &self.ignore_files else { return false };
         let path = uri_path(path);
-        let nearest = files.iter().rev().find(|(dir, _)| path.starts_with(dir.as_str()));
+        let nearest = files.iter().rev().find(|(dir, _)| {
+            if IGNORE_CASE {
+                path.get(..dir.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(dir) || (!prefix.is_ascii() && prefix.to_lowercase() == dir.to_lowercase()))
+            } else {
+                path.starts_with(dir.as_str())
+            }
+        });
         nearest.is_some_and(|(_, file)| !file.is_path_included_in_traversal(&path, is_dir))
     }
 }
@@ -116,5 +123,39 @@ fn uri_path(path: &Path) -> String {
     match cfg!(windows) {
         true => crate::uri::Uri::file(&path).path,
         false => path.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn filter_ignores_gitignored_paths_without_utf8_panic() {
+        let dir = std::env::temp_dir().join(format!("rscode-files-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".gitignore"), "*.log\n").unwrap();
+
+        let key = FilterKey::new(&dir, &sub, json!({ "build": true }), true);
+        let filter = FilesFilter::new(&key);
+        assert!(!filter.is_git_ignored(&dir.join("aé/app.log"), false));
+        assert!(filter.is_git_ignored(&sub.join("app.log"), false));
+        assert!(!filter.is_visible(&dir.join("build/out.txt"), false, true, &|_| false));
+
+        #[cfg(windows)]
+        {
+            let upper_root = PathBuf::from(dir.to_string_lossy().to_uppercase());
+            let upper_sub = upper_root.join("A");
+            let upper_key = FilterKey::new(&upper_root, &sub, json!({ "build": true }), true);
+            assert!(upper_key.gitignores.as_ref().is_some_and(|list| !list.is_empty()));
+            assert!(filter.is_folder_excluded(&upper_root.join("Build")));
+            assert!(filter.is_git_ignored(&upper_sub.join("app.log"), false));
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

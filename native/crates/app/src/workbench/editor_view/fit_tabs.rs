@@ -21,7 +21,9 @@ impl Render for Title {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.0.update(cx, |wb, cx| {
             let group = div().relative().size_full().flex().flex_col().text_size(px(13.));
-            wb.measure_group_height(group).child(wb.tab_strip(&OnceCell::new(), window, cx))
+            let settings = wb.settings.lock().unwrap().configuration.context_keys();
+            let tabs = wb.editor_tabs(&settings, false);
+            wb.measure_group_height(group, &tabs).child(wb.tab_strip(&tabs, &OnceCell::new(), window, cx))
         })
     }
 }
@@ -97,6 +99,165 @@ impl<'a> Tabs<'a> {
         });
         self.cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn modern_ui_switches_the_tab_style_and_keeps_the_chosen_height(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("tab-style", &["a", "b"], cx);
+    for style in ["connected", "pill"] {
+        tabs.style(style);
+        for density in ["default", "compact"] {
+            tabs.set(json!({"window.density.editorTabHeight": density}));
+            for modern in [true, false, true] {
+                tabs.set(json!({"workbench.experimental.modernUI": modern}));
+                tabs.layout(600.);
+                let strip = tabs.cx.debug_bounds("editor-tab-strip").unwrap();
+                let [first, second] = [tabs.tab(0), tabs.tab(1)];
+                let height = match (modern, density) {
+                    (false, "compact") => 22.,
+                    (false, _) => 35.,
+                    (true, "compact") => 28.,
+                    (true, _) => 32.,
+                };
+                assert_eq!((strip.size.height, first.size.height, second.size.height), (px(height), px(height), px(height)));
+                assert_eq!(first.right(), second.left());
+                assert_eq!(first.left() - strip.left(), px(if modern && style == "pill" { 2. } else { 0. }));
+                assert_eq!(tabs.cx.debug_bounds("tab-pill-1").is_some(), modern && style == "pill");
+                assert_eq!(tabs.cx.debug_bounds("tab-divider-1").is_some(), modern && style == "pill");
+                if !modern {
+                    assert_eq!(first.size.width, px(120.));
+                    assert_eq!(tabs.close(1).center().y, second.center().y);
+                }
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn modern_ui_remeasures_wrapped_fit_tabs_and_both_pinned_rows(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("wrapped-style", &["a", "b"], cx);
+    tabs.set(json!({"workbench.editor.wrapTabs": true, "workbench.experimental.modernUIEditorTabStyle": "pill"}));
+    for modern in [true, false, true] {
+        tabs.set(json!({"workbench.experimental.modernUI": modern}));
+        tabs.layout(205.);
+        let [first, second] = [tabs.tab(0), tabs.tab(1)];
+        assert_eq!(second.top() - first.top(), px(if modern { 0. } else { 35. }));
+        if !modern {
+            assert_eq!(first.right(), px(205.));
+        }
+    }
+    tabs.wb.update(tabs.cx, |wb, _| wb.editors.stick(0));
+    tabs.set(json!({
+        "workbench.editor.pinnedTabsOnSeparateRow": true, "workbench.editor.pinnedTabSizing": "compact",
+        "window.density.editorTabHeight": "compact", "workbench.experimental.modernUI": false,
+    }));
+    tabs.layout(500.);
+    let [first, second] = [tabs.tab(0), tabs.tab(1)];
+    assert_eq!((first.left(), first.size.width, first.size.height), (px(0.), px(38.), px(22.)));
+    assert_eq!((second.left(), second.top(), second.size.height), (px(0.), first.bottom(), px(22.)));
+    assert_eq!(tabs.wb.read_with(tabs.cx, |wb, _| wb.tab_strip_height(wb.editors.id)), 44.);
+    assert!(tabs.cx.debug_bounds("tab-action-0").is_none());
+}
+
+#[gpui::test]
+fn modern_ui_off_paints_classic_tabs_through_their_edges(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("classic-edges", &["a", "b", "c"], cx);
+    tabs.set(json!({
+        "workbench.experimental.modernUI": false,
+        "workbench.experimental.modernUIEditorTabStyle": "connected",
+        "workbench.editor.tabSizing": "fixed", "workbench.editor.tabSizingFixedMinWidth": 120,
+        "workbench.editor.tabSizingFixedMaxWidth": 120, "workbench.editor.pinnedTabSizing": "normal",
+        "workbench.editor.highlightModifiedTabs": true,
+    }));
+    tabs.wb.update(tabs.cx, |wb, cx| {
+        wb.theme.set_customizations(&json!({
+            "editorGroupHeader.tabsBackground": "#202020", "editorGroupHeader.tabsBorder": "#303030",
+            "tab.inactiveBackground": "#404040", "tab.activeBackground": "#505050", "tab.hoverBackground": "#606060",
+            "tab.border": "#707070", "tab.lastPinnedBorder": "#808080", "tab.activeBorderTop": "#909090",
+            "tab.activeBorder": "#a0a0a0", "tab.hoverBorder": "#b0b0b0", "tab.activeModifiedBorder": "#c0c0c0",
+            "tab.inactiveModifiedBorder": "#d0d0d0", "modernEditorTab.activeBackground": "#ee0011",
+        }), &Value::Null);
+        wb.editors.stick(0);
+        wb.editors.activate(1);
+        wb.editors_changed(cx);
+    });
+    tabs.cx.simulate_scale_factor_change(1.);
+    tabs.layout(600.);
+    // Window::bounds_changed resets the pointer to TestWindow's (0, 0), inside the first tab.
+    // Move it off the strip after resizing so the first frame sampled is the inactive fill.
+    tabs.cx.simulate_mouse_move(point(px(10.), px(60.)), None, Modifiers::none());
+    tabs.cx.run_until_parked();
+    let pixel = |cx: &mut VisualTestContext, x: f32, y: f32, color| {
+        let sample = point(px(x + 0.5), px(y + 0.5)).scale(1.);
+        let paint = cx.read_rendered_frame(|scene, _| scene.quads.iter()
+            .filter(|quad| quad.background.as_solid().is_some_and(|color| color.a > 0.) && quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample))
+            .max_by_key(|quad| quad.order).and_then(|quad| quad.background.as_solid()));
+        assert_eq!(paint, Some(rgb(color).into()), "at ({x}, {y})");
+    };
+    pixel(tabs.cx, 0., 0., 0x404040);
+    pixel(tabs.cx, 119., 8., 0x808080);
+    pixel(tabs.cx, 120., 0., 0x909090);
+    pixel(tabs.cx, 120., 1., 0x505050);
+    pixel(tabs.cx, 120., 34., 0xa0a0a0);
+    pixel(tabs.cx, 239., 8., 0x707070);
+    pixel(tabs.cx, 240., 34., 0x303030);
+    pixel(tabs.cx, 360., 8., 0x202020);
+    tabs.cx.read_rendered_frame(|scene, _| {
+        let mut insets = scene.shadows.iter().filter(|shadow| shadow.inset.as_bool());
+        let active = insets.next().expect("the active tab's shadow");
+        assert_eq!(active.shape_corner_radii.bottom_left.0, 0.);
+        assert!(insets.next().is_none(), "no connected shoulders");
+    });
+    tabs.set(json!({"workbench.shadows": false}));
+    tabs.cx.run_until_parked();
+    tabs.cx.read_rendered_frame(|scene, _| assert!(!scene.shadows.iter().any(|shadow| shadow.inset.as_bool())));
+    for (x, y, expected) in [(0., 0., 0x606060), (240., 1., 0x606060), (120., 1., 0x505050)] {
+        tabs.cx.simulate_mouse_move(point(px(x + 20.), px(12.)), None, Modifiers::none());
+        tabs.cx.run_until_parked();
+        pixel(tabs.cx, x, y, expected);
+        pixel(tabs.cx, x, 34., 0xb0b0b0);
+    }
+    tabs.wb.update(tabs.cx, |wb, cx| {
+        let change = wb.editors.active_mut().unwrap().type_text("x");
+        wb.model_content_changed(change, Cursor { moved: true, source: "keyboard", reveal: Reveal::All }, cx);
+    });
+    tabs.cx.run_until_parked();
+    pixel(tabs.cx, 120., 0., 0xc0c0c0);
+    pixel(tabs.cx, 120., 1., 0xc0c0c0);
+    pixel(tabs.cx, 120., 2., 0x505050);
+    tabs.activate(2);
+    pixel(tabs.cx, 120., 1., 0xd0d0d0);
+}
+
+#[gpui::test]
+fn modern_ui_off_scrolls_add_tab_and_wraps_it_without_shortening_the_last_fit_tab(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("classic-add", &[SHORT, LONG], cx);
+    tabs.set(json!({"workbench.experimental.modernUI": false, "workbench.editor.newTabButton": true}));
+    tabs.layout(240.);
+    assert_eq!(tabs.tab(1).size.width, px(240.), "a scrolling Add Tab reserves no part of the viewport");
+    let end = tabs.tab(1).right();
+    assert_eq!(tabs.cx.debug_bounds("add-tab").unwrap().left() - end, px(4.));
+    tabs.set(json!({"workbench.editor.wrapTabs": true}));
+    tabs.layout(240.);
+    let last = tabs.tab(1);
+    assert_eq!((last.size.width, last.top()), (px(240.), px(35.)));
+    let button = tabs.cx.debug_bounds("add-tab").unwrap();
+    assert_eq!(button.left(), px(4.));
+    assert!(button.top() >= last.bottom());
+    assert_eq!(tabs.cx.debug_bounds("editor-tab-strip").unwrap().size.height, px(105.));
+    tabs.layout(430.);
+    let last = tabs.tab(1);
+    let button = tabs.cx.debug_bounds("add-tab").unwrap();
+    assert_eq!(last.size.width, px(400.));
+    assert_eq!(button.left() - last.right(), px(4.));
+    assert!(button.bottom() <= last.bottom());
+    tabs.wb.update(tabs.cx, |wb, _| wb.editors.stick(0));
+    tabs.set(json!({"workbench.editor.pinnedTabsOnSeparateRow": true, "workbench.editor.pinnedTabSizing": "compact"}));
+    tabs.layout(240.);
+    let pinned = tabs.cx.debug_bounds("pinned-add-tab").unwrap();
+    assert_eq!(pinned.left() - tabs.tab(0).right(), px(4.));
+    assert!(pinned.bottom() <= tabs.tab(0).bottom());
+    assert!(tabs.cx.debug_bounds("add-tab").unwrap().top() >= tabs.tab(1).bottom());
 }
 
 #[gpui::test]
@@ -290,6 +451,42 @@ fn shrink_tabs_continue_to_use_available_space_for_exceptionally_long_labels(cx:
 }
 
 #[gpui::test]
+fn wrapped_shrink_tabs_keep_close_clear_of_editor_actions(cx: &mut TestAppContext) {
+    for add in [false, true] {
+        let mut tabs = Tabs::new("shrink-actions", &[SHORT, MEDIUM, LONG], cx);
+        tabs.set(json!({
+            "workbench.editor.wrapTabs": true,
+            "workbench.editor.tabSizing": "shrink",
+            "workbench.editor.editorActionsLocation": "default",
+            "workbench.editor.newTabButton": add,
+        }));
+        // End in classic mode for the Close hit test.
+        for style in ["connected", "pill", "legacy"] {
+            tabs.style(style);
+            tabs.layout(240.);
+            let [first, second, last] = [0, 1, 2].map(|i| tabs.tab(i));
+            let toolbar = tabs.cx.debug_bounds("editor-tab-toolbar").unwrap();
+            assert_eq!(first.top(), second.top());
+            assert!(second.right() > toolbar.left(), "the first row can use the toolbar's column");
+            assert!(last.top() >= second.bottom() && last.right() <= toolbar.left(), "{style}, add {add}: {last:?}, {toolbar:?}");
+            assert!(tabs.close(2).right() <= last.right());
+            let button = tabs.cx.debug_bounds("add-tab");
+            assert_eq!(button.is_some(), add);
+            if let Some(button) = button {
+                assert!(last.right() <= button.left() && button.right() <= toolbar.left());
+            }
+        }
+        let close = tabs.close(2);
+        tabs.cx.simulate_click(close.center(), Modifiers::none());
+        tabs.cx.run_until_parked();
+        tabs.wb.read_with(tabs.cx, |wb, _| {
+            assert_eq!(wb.editors.editors.len(), 2);
+            assert!(wb.editors.editors.iter().all(|editor| editor.document().name() != LONG));
+        });
+    }
+}
+
+#[gpui::test]
 fn wrapped_legacy_fit_tabs_preserve_pinned_row_end_widths(cx: &mut TestAppContext) {
     let mut tabs = Tabs::new("pinned-wrap", &["pinned-a.ts", "pinned-b.ts", "pinned-c.ts", SHORT], cx);
     tabs.style("legacy");
@@ -342,7 +539,7 @@ fn wrapped_legacy_fit_tabs_reflow_on_resize_and_release_row_end_bases(cx: &mut T
     tabs.set(json!({"workbench.editor.wrapTabs": true}));
     for (width, expected) in [(700., [0, 0, 1, 2]), (1000., [0, 0, 0, 1]), (700., [0, 0, 1, 2])] {
         tabs.layout(width);
-        assert_eq!([0, 1, 2, 3].map(|i| tabs.tab(i).top()), expected.map(|row| px(row as f32 * WRAPPED_TAB_ROW_HEIGHT)));
+        assert_eq!([0, 1, 2, 3].map(|i| tabs.tab(i).top()), expected.map(|row| px(row as f32 * 35.)));
     }
     for sizing in ["shrink", "fixed"] {
         tabs.set(json!({"workbench.editor.tabSizing": sizing}));
@@ -404,4 +601,23 @@ fn fit_tabs_reapply_the_viewport_limit_when_the_rows_are_too_tall(cx: &mut TestA
     tabs.layout(300.);
     assert!(tabs.tab(1).top() >= tabs.tab(0).bottom());
     assert_eq!(tabs.tab(0).right(), px(300.));
+}
+
+/// After a label change, compute wrapping from the new labels even if the old ones filled their rows.
+#[gpui::test]
+fn wrapped_fit_tabs_remeasure_shorter_labels(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("wrapped-label-format", &["a.ts", "b.ts"], cx);
+    for format in ["long", "default"] {
+        let settings = json!({
+            "workbench.editor.editorActionsLocation": "hidden",
+            "workbench.editor.wrapTabs": true,
+            "workbench.editor.labelFormat": format,
+        });
+        std::fs::write(tabs.dir.join("User/settings.json"), settings.to_string()).unwrap();
+        tabs.wb.update(tabs.cx, |wb, cx| wb.reload_changed_settings_files(cx));
+        tabs.layout(260.);
+        let [first, second] = [0, 1].map(|i| tabs.tab(i));
+        assert_eq!(tabs.cx.debug_bounds("tab-description-0").is_some(), format == "long");
+        assert_eq!(first.top() == second.top(), format == "default", "{format}: {first:?} {second:?}");
+    }
 }

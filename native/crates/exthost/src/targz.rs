@@ -9,6 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
 
+/// The most regular file data a package may unpack to.
+const UNPACKED_LIMIT: u64 = 512 << 20;
+
 #[derive(Debug)]
 enum Kind {
     Directory,
@@ -30,10 +33,15 @@ pub struct Package {
 
 impl Package {
     pub fn open(bytes: &[u8]) -> anyhow::Result<Package> {
-        Self::open_with_limit(bytes, 512 << 20)
+        Self::open_with_limit(bytes, UNPACKED_LIMIT)
     }
 
-    fn open_with_limit(bytes: &[u8], mut remaining: u64) -> anyhow::Result<Package> {
+    fn open_with_limit(bytes: &[u8], remaining: u64) -> anyhow::Result<Package> {
+        Self::read(bytes, remaining, |_| true)
+    }
+
+    /// `open` keeping the contents of the files `keep` accepts. Every entry is checked, a skipped file too.
+    fn read(bytes: &[u8], mut remaining: u64, keep: impl Fn(&Path) -> bool) -> anyhow::Result<Package> {
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
         let mut entries = Vec::new();
         for entry in archive.entries().context("reading the package")? {
@@ -45,7 +53,9 @@ impl Package {
                 tar::EntryType::Regular | tar::EntryType::Continuous => {
                     remaining = remaining.checked_sub(entry.size()).context("The unpacked archive exceeds the size limit.")?;
                     let mut data = Vec::new();
-                    entry.read_to_end(&mut data).with_context(|| format!("reading {}", raw_path.display()))?;
+                    if keep(&path) {
+                        entry.read_to_end(&mut data).with_context(|| format!("reading {}", raw_path.display()))?;
+                    }
                     Kind::File { data, executable: entry.header().mode().is_ok_and(|mode| mode & 0o111 != 0) }
                 }
                 tar::EntryType::Symlink => Kind::Symlink(entry.link_name()?.context("a symbolic link without a target")?.into_owned()),
@@ -66,6 +76,15 @@ impl Package {
         self.entries.iter().find_map(|entry| match &entry.kind {
             Kind::File { data, .. } if entry.path == Path::new(path) => Some(data.as_slice()),
             _ => None,
+        })
+    }
+
+    /// Every file with its contents. A symbolic link to a file of the package has the contents of that file.
+    pub fn files(&self) -> impl Iterator<Item = (&Path, &[u8])> {
+        self.entries.iter().filter_map(move |entry| match &entry.kind {
+            Kind::File { data, .. } => Some((entry.path.as_path(), data.as_slice())),
+            Kind::Symlink(link) => Some((entry.path.as_path(), self.file(entry.path.parent()?.join(link).to_str()?)?)),
+            Kind::Directory => None,
         })
     }
 
@@ -117,6 +136,12 @@ impl Package {
         }
         Ok(())
     }
+}
+
+/// Whether the package has a regular file at `path`, with the checks of `Package::open`, keeping no other file's
+/// contents.
+pub fn holds_file(bytes: &[u8], path: &str) -> anyhow::Result<bool> {
+    Ok(Package::read(bytes, UNPACKED_LIMIT, |entry| entry == Path::new(path))?.file(path).is_some())
 }
 
 /// The entry's path relative to the package's root, without `.` components; one that is absolute or climbs out is

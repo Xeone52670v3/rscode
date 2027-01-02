@@ -15,6 +15,7 @@ use serde_json::json;
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::workbench::Workbench;
+use crate::workbench::manage_stores::tests as stores;
 
 struct Fixture {
     dir: PathBuf,
@@ -41,7 +42,7 @@ fn workbench_on_gallery<'a>(name: &str, entries: &[(&str, &[&str], &[&str])], cx
     std::fs::create_dir_all(&downloads).unwrap();
     for (id, _, _) in entries {
         let extension = stores.installable_extension(id, None, false, None).unwrap();
-        std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), b"").unwrap();
+        std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), exthost::zip::write_stored(&[("extension/package.json", b"{}")])).unwrap();
     }
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
@@ -57,20 +58,40 @@ fn workbench_on_gallery<'a>(name: &str, entries: &[(&str, &[&str], &[&str])], cx
     (Fixture { dir, messages }, workbench, cx)
 }
 
-/// extensionsActions.ts `InstallAction` on an unsigned extension: the prompt is refused in tests (skipDialogs), and the
-/// signed install fails `NotSigned`; "Install Anyway" (`donotVerifySignature`) installs it.
+/// extensionsActions.ts `InstallAction` on an unsigned extension. A refused prompt and the ordinary install
+/// send no job. Explicitly accepting Install Anyway (`donotVerifySignature`) installs that package.
 #[gpui::test]
 fn install_anyway_installs_an_unsigned_extension(cx: &mut TestAppContext) {
-    let (fixture, workbench, cx) = workbench_on_gallery("install-unsigned", &[("a.yaml", &[], &[])], cx);
-    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value("extensions.verifySignature", Some(&json!(true)), config::service::Target::User, None, &[]).unwrap());
-    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.extensions.action.installUnsigned", vec![json!("a.yaml")], window, cx)));
-    cx.run_until_parked();
-    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery_verifying("a.yaml".into(), None, false, None, true, cx)));
+    use crate::workbench::manage_stores::tests::{both, gallery, red_hat_in, unsigned_gallery, workbench_on_stores};
+
+    let (fixture, workbench, cx) = workbench_on_stores("install-unsigned", both(gallery(), unsigned_gallery()), cx);
+    let publisher = red_hat_in(&workbench, cx, "mirror");
+    workbench.update(cx, |workbench, _| {
+        workbench.settings.lock().unwrap().update_value("extensions.verifySignature", Some(&json!(true)), config::service::Target::User, None, &[]).unwrap();
+        workbench.trust_publishers(&[publisher]);
+    });
+    let answer_warning = |button, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.extensions.action.installUnsigned", vec![json!("redhat.toml"), json!(false), json!("mirror")], window, cx)));
+        cx.run_until_parked();
+        workbench.update(cx, |workbench, cx| {
+            assert!(workbench.dialogs.first().expect("Install Anyway").dialog.message.contains("unknown source"));
+            workbench.close_custom_dialog(button, cx);
+        });
+        cx.run_until_parked();
+    };
+    answer_warning(1, cx);
+    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery("redhat.toml".into(), None, false, Some("mirror".into()), cx)));
     cx.run_until_parked();
     assert_eq!(sent_jobs(&fixture.messages), Vec::<String>::new(), "refused prompt and the signed install send nothing");
-    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery_verifying("a.yaml".into(), None, false, None, false, cx)));
-    cx.run_until_parked();
-    assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
+    answer_warning(0, cx);
+    assert_eq!(sent_jobs(&fixture.messages), ["redhat.toml"]);
+}
+
+#[test]
+fn install_anyway_keeps_signature_checks_for_pack_members() {
+    let policy = super::SignaturePolicy { enabled: true, install_anyway: true };
+    assert!(policy.verify(false), "a dependency still needs its signature");
+    assert!(!policy.verify(true), "only the requested extension has the exception");
 }
 
 /// The gallery's id and version are untrusted: one that would leave the picked folder names no file.
@@ -138,6 +159,99 @@ fn a_gallery_install_brings_its_dependencies_and_pack_first(cx: &mut TestAppCont
     assert_eq!(sent_jobs(&fixture.messages), ["a.dep", "a.leaf", "a.member", "a.root"]);
 }
 
+fn dependency_galleries(dependencies: &[&str]) -> serde_json::Value {
+    let mut entries = vec![("second.yaml".into(), stores::gallery_entry("second.yaml", dependencies, &[]))];
+    entries.extend(dependencies.iter().map(|id| (id.to_string(), stores::gallery_entry(id, &[], &[]))));
+    stores::both(serve_gallery(entries), stores::gallery())
+}
+
+fn disabled_mirror_dependency(workbench: &mut Workbench, fixture: &stores::Fixture) {
+    stores::set_installed_toml(workbench, fixture, "mirror", "1.0.0");
+    workbench.extensions.clear();
+    workbench.extensions_viewlet.builtins = workbench.extensions_viewlet.installed.clone();
+    workbench.extensions_viewlet.disabled_in_env.push("redhat.toml".into());
+}
+
+fn install_with_dependencies(workbench: &mut Workbench, vsix: Option<PathBuf>, cx: &mut gpui::Context<Workbench>) -> crate::commands::Outcome {
+    if let Some(vsix) = vsix {
+        return workbench.install_vsixs(vec![vsix], false, cx);
+    }
+    let authority = workbench.stores.get("open-vsx").unwrap().publisher_authority().unwrap();
+    workbench.trust_publishers(&[(format!("{authority}/second"), "Second".into())]);
+    workbench.install_from_gallery("second.yaml".into(), None, false, Some("open-vsx".into()), cx)
+}
+
+/// abstractExtensionManagementService.ts `installExtensions` uses the profile's installed set. An extension
+/// disabled there and another still running until restart must both be omitted from dependency jobs.
+#[gpui::test]
+fn gallery_and_vsix_dependencies_preserve_disabled_and_running_only_copies(cx: &mut TestAppContext) {
+    let dependencies = ["redhat.toml", "a.running", "a.missing"];
+    for local in [false, true] {
+        let (fixture, workbench, cx) = stores::workbench_on_stores(&format!("dependency-profile-{local}"), dependency_galleries(&dependencies), cx);
+        let vsix = local.then(|| write_vsix(&fixture.dir, &dependencies, &[]));
+        workbench.update(cx, |workbench, cx| {
+            disabled_mirror_dependency(workbench, &fixture);
+            workbench.extensions.push(exthost::scan::ScannedExtension {
+                id: "a.running".into(), location: fixture.dir.clone(),
+                description: json!({ "publisher": "a", "name": "running", "version": "1.0.0", "store": "mirror" }).into(),
+            });
+            drop(install_with_dependencies(workbench, vsix, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(sent_jobs(&fixture.messages), ["a.missing", if local { "vsix" } else { "second.yaml" }]);
+    }
+}
+
+#[gpui::test]
+fn a_vsix_rechecks_signature_policy_between_dependency_lookup_and_download(cx: &mut TestAppContext) {
+    let (gallery, requests) = exthost::stores::test_support::serve_logged_gallery(vec![("redhat.toml".into(), stores::gallery_entry("redhat.toml", &[], &[]))]);
+    let (fixture, workbench, cx) = stores::workbench_on_stores("vsix-lookup-policy", stores::both(gallery, stores::gallery()), cx);
+    let vsix = write_vsix(&fixture.dir, &["redhat.toml"], &[]);
+    let result = workbench.update(cx, |workbench, cx| {
+        let pending = workbench.install_vsixs(vec![vsix], false, cx);
+        stores::enable_signature_checks(workbench);
+        pending
+    });
+    cx.run_until_parked();
+    assert!(requests.lock().unwrap().iter().any(|body| body.contains("redhat.toml")));
+    assert!(!fixture.dir.join("data/CachedExtensionVSIXs/open-vsx").exists());
+    let crate::commands::Outcome::Pending(mut result) = result else { panic!("waiting for the lookup") };
+    let error = result.try_recv().unwrap().expect("the batch was rejected").unwrap_err();
+    assert_eq!(error["message"], "The source of 'redhat.toml' changed or was disabled.");
+    assert!(sent_jobs(&fixture.messages).is_empty());
+}
+
+/// A pending batch must still match each dependency's recorded store and policy once downloads finish.
+#[gpui::test]
+fn gallery_and_vsix_jobs_recheck_each_dependency_before_submission(cx: &mut TestAppContext) {
+    for (local, change) in [(false, "profile"), (true, "profile"), (true, "store"), (true, "policy")] {
+        let dependencies = ["redhat.toml"];
+        let (fixture, workbench, cx) = stores::workbench_on_stores(&format!("dependency-change-{local}-{change}"), dependency_galleries(&dependencies), cx);
+        let vsix = local.then(|| write_vsix(&fixture.dir, &dependencies, &[]));
+        let result = workbench.update(cx, |workbench, cx| install_with_dependencies(workbench, vsix, cx));
+        let crate::commands::Outcome::Pending(mut result) = result else { panic!("waiting for the downloads") };
+        let cache = fixture.dir.join("data/CachedExtensionVSIXs/open-vsx");
+        while !cache.exists() {
+            assert!(cx.executor().tick(), "the gallery download did not start");
+        }
+        assert!(std::fs::read_dir(cache).unwrap().next().is_some(), "the worker wrote the package");
+        workbench.update(cx, |workbench, _| match change {
+            "profile" => disabled_mirror_dependency(workbench, &fixture),
+            "store" => {
+                let mut current = workbench.stores.all().to_vec();
+                current[0].url.push_str("/replacement");
+                workbench.stores = exthost::stores::Stores::new(current, &crate::VERSION);
+            }
+            "policy" => stores::enable_signature_checks(workbench),
+            _ => unreachable!(),
+        });
+        cx.run_until_parked();
+        let error = result.try_recv().unwrap().expect("the batch was rejected").unwrap_err();
+        assert_eq!(error["message"], "The source of 'redhat.toml' changed or was disabled.");
+        assert!(sent_jobs(&fixture.messages).is_empty());
+    }
+}
+
 /// Starts `workbench` with version 1.0.0 of the gallery extension `a.yaml` installed; the gallery has 2.0.0.
 fn start_with_an_outdated_extension(fixture: &Fixture, workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
     let description = json!({ "name": "yaml", "publisher": "a", "version": "1.0.0", "uuid": "uuid-a.yaml" });
@@ -174,6 +288,49 @@ fn an_outdated_extension_updates_by_itself_at_the_next_interval(cx: &mut TestApp
     cx.executor().advance_clock(Duration::from_secs(12 * 60 * 60));
     cx.run_until_parked();
     assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
+}
+
+/// An update installs from the store the check found it in: a storeless install whose update came from the second
+/// store does not move to the first store carrying the same id.
+#[gpui::test]
+fn an_update_installs_from_the_store_that_was_checked(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("update-checked-store", &[("a.yaml", &[], &[])], cx);
+    let entry = || vec![("a.yaml".to_string(), gallery_entry("a.yaml", &[], &[]))];
+    let stores = exthost::stores::Stores::new(
+        vec![
+            exthost::stores::test_support::vscode_store("first", &serve_gallery(entry())),
+            exthost::stores::test_support::vscode_store("mirror", &serve_gallery(entry())),
+        ],
+        &crate::VERSION,
+    );
+    let downloads = fixture.dir.join("data/CachedExtensionVSIXs");
+    let mut trusted = Vec::new();
+    for store in ["first", "mirror"] {
+        let extension = stores.installable_extension("a.yaml", None, false, Some(store)).unwrap();
+        trusted.push((extension.publisher_trust_key(), extension.publisher_display_name.clone()));
+        std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), exthost::zip::write_stored(&[("extension/package.json", b"{}")])).unwrap();
+    }
+    let description = json!({ "name": "yaml", "publisher": "a", "version": "1.0.0", "uuid": "uuid-a.yaml" });
+    let installed = exthost::scan::ScannedExtension { id: "a.yaml".into(), location: fixture.dir.clone(), description: description.into() };
+    workbench.update(cx, |workbench, cx| {
+        workbench.stores = stores;
+        workbench.trust_publishers(&trusted);
+        workbench.extensions = vec![installed.clone()];
+        workbench.extensions_viewlet.installed = vec![installed];
+        workbench.extensions_viewlet.gallery.insert("a.yaml".into(), GalleryExtension { id: "a.yaml".into(), version: "2.0.0".into(), store: "mirror".into(), ..Default::default() });
+        let extension = workbench.find_extension("a.yaml").unwrap();
+        drop(workbench.update_extension(&extension, cx));
+    });
+    cx.run_until_parked();
+    let job_stores: Vec<String> = fixture
+        .messages
+        .try_iter()
+        .filter_map(|message| match message.extensions {
+            Some((Job::InstallGallery(_, extension), _)) => Some(extension.store),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(job_stores, ["mirror"]);
 }
 
 /// extensionsActions.ts `InstallAnotherVersionAction`: a pre-release install picks from every compatible version, the
@@ -310,6 +467,18 @@ fn the_stores_follow_the_setting(cx: &mut TestAppContext) {
     });
 }
 
+#[test]
+fn a_missing_gallery_key_uses_the_signature_message_in_the_active_language() {
+    let error = anyhow::Error::new(exthost::stores::vscode::InstallError::MissingGalleryKey);
+    assert!(super::install_error(&error).contains("public key"));
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/platform/extensionManagement/node/extensionManagementService": {
+            "signature verification failed": "Signaturkontrollen mislyktes med feilen {0}."
+        }
+    }));
+    assert_eq!(super::install_error(&error), "Signaturkontrollen mislyktes med feilen MissingOpenVSXPublicKey.");
+}
+
 #[gpui::test]
 fn failed_install_uses_the_gallery_message_and_preserves_the_id(cx: &mut TestAppContext) {
     let _pack = crate::nls::test_pack::set(json!({
@@ -444,4 +613,49 @@ fn a_zed_package_s_contributions_come_and_go_with_it(cx: &mut TestAppContext) {
         assert!(!workbench.languages.is_registered("toml"));
         assert!(!workbench.has_document_symbol_provider(workbench.editors.active().unwrap().model_id));
     });
+}
+
+/// The reasons only the port has: a store that is off, removed, missing or changed.
+#[test]
+fn a_store_that_cannot_install_is_named_in_the_display_language() {
+    use exthost::stores::vscode::InstallError;
+    let _pack = crate::nls::test_pack::set(crate::nls::test_pack::gaps("de"));
+    let (id, store) = ("a.b".to_owned(), "Meins".to_owned());
+    for (error, message) in [
+        (InstallError::StoreDisabled(id.clone(), store.clone()), "Die Erweiterung „a.b“ kann nicht installiert werden, weil ihr Store „Meins“ deaktiviert ist."),
+        (InstallError::StoreRemoved(id.clone(), store), "Die Erweiterung „a.b“ kann nicht installiert werden, weil ihr Store „Meins“ entfernt wurde."),
+        (InstallError::NoStore(id.clone()), "Die Erweiterung „a.b“ kann nicht installiert werden, weil kein Erweiterungsstore aktiviert ist. Aktivieren Sie einen unter „Erweiterungen: Stores verwalten...“"),
+        (InstallError::SourceChanged(id.clone()), "Die Quelle von „a.b“ hat sich geändert oder wurde deaktiviert."),
+    ] {
+        assert_eq!(super::install_error(&error.into()), message);
+    }
+    // The error itself stays English, for a caller without the pack.
+    assert_eq!(InstallError::NotFound(id, None).to_string(), "The extension 'a.b' cannot be installed because it was not found.");
+}
+
+/// `installExtensions` runs its tasks together, and the dependencies and pack members still install in their order.
+#[test]
+fn a_pack_downloads_together_into_jobs_in_its_order() {
+    let ids = ["a.one", "a.two", "a.three", "a.four", "a.five", "a.six"];
+    let stores = exthost::stores::test_support::product_gallery(&serve_gallery(ids.iter().map(|id| (id.to_string(), gallery_entry(id, &[], &[]))).collect()), &crate::VERSION);
+    let downloads = std::env::temp_dir().join(format!("code-download-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&downloads);
+    let packages: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let extension = stores.installable_extension(id, None, false, None).unwrap();
+            std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), exthost::zip::write_stored(&[("extension/package.json", b"{}")])).unwrap();
+            (extension, exthost::stores::Operation::Install)
+        })
+        .collect();
+    let jobs = super::download_all(&stores, packages, &downloads, super::SignaturePolicy { enabled: false, install_anyway: false }).unwrap();
+    let installed: Vec<&str> = jobs
+        .iter()
+        .map(|job| match job {
+            Job::InstallGallery(_, extension) => extension.id.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(installed, ids);
+    std::fs::remove_dir_all(&downloads).unwrap();
 }

@@ -83,9 +83,13 @@ pub(super) const CONTEXTMENU: EditorOption<bool> = EditorOption { key: "editor.c
 pub(super) const CURSOR_BLINKING: EditorOption<&str> = EditorOption { key: "editor.cursorBlinking", validate: |value| string_set(value, "blink", &["blink", "smooth", "phase", "expand", "solid"]) };
 pub(super) const CURSOR_SMOOTH_CARET_ANIMATION: EditorOption<&str> = EditorOption { key: "editor.cursorSmoothCaretAnimation", validate: |value| string_set(value, "off", &["off", "explicit", "on"]) };
 pub(super) const CURSOR_STYLE: EditorOption<&str> = EditorOption { key: "editor.cursorStyle", validate: |value| string_set(value, "line", CURSOR_STYLES) };
+pub(super) const CURSOR_SURROUNDING_LINES: EditorOption<usize> = EditorOption { key: "editor.cursorSurroundingLines", validate: |value| clamped_int(value, 0, 0, MAX_SAFE_SMALL_INTEGER) };
+pub(super) const CURSOR_SURROUNDING_LINES_STYLE: EditorOption<&str> = EditorOption { key: "editor.cursorSurroundingLinesStyle", validate: |value| string_set(value, "default", &["default", "all"]) };
 pub(super) const DEFINITION_LINK_OPENS_IN_PEEK: EditorOption<bool> = EditorOption { key: "editor.definitionLinkOpensInPeek", validate: |value| boolean(value, false) };
 pub(super) const DOUBLE_CLICK_SELECTS_BLOCK: EditorOption<bool> = EditorOption { key: "editor.doubleClickSelectsBlock", validate: |value| boolean(value, true) };
 pub(super) const DRAG_AND_DROP: EditorOption<bool> = EditorOption { key: "editor.dragAndDrop", validate: |value| boolean(value, true) };
+/// `EditorFloatOption` with `x <= 0 ? 5 : x`.
+pub(super) const FAST_SCROLL_SENSITIVITY: EditorOption<f32> = EditorOption { key: "editor.fastScrollSensitivity", validate: |value| match float(value, 5.) { sensitivity if sensitivity <= 0. => 5., sensitivity => sensitivity as f32 } };
 pub(super) const FIND_ADD_EXTRA_SPACE_ON_TOP: EditorOption<bool> = EditorOption { key: "editor.find.addExtraSpaceOnTop", validate: |value| boolean(value, true) };
 /// `EditorFind.validate`: a boolean is `always` or `never`.
 pub(super) const FIND_AUTO_FIND_IN_SELECTION: EditorOption<&str> = EditorOption { key: "editor.find.autoFindInSelection", validate: |value| find_string_set(value, "never", &["never", "always", "multiline"]) };
@@ -139,15 +143,21 @@ pub(super) const MINIMAP_SHOW_SLIDER: EditorOption<&str> = EditorOption { key: "
 pub(super) const MINIMAP_SIDE: EditorOption<&str> = EditorOption { key: "editor.minimap.side", validate: |value| string_set(value, "right", &["right", "left"]) };
 pub(super) const MINIMAP_SIZE: EditorOption<&str> = EditorOption { key: "editor.minimap.size", validate: |value| string_set(value, "proportional", &["proportional", "fill", "fit"]) };
 pub(super) const MOUSE_MIDDLE_CLICK_ACTION: EditorOption<&str> = EditorOption { key: "editor.mouseMiddleClickAction", validate: |value| string_set(value, "default", &["default", "openLink", "ctrlLeftClick"]) };
+/// `EditorFloatOption` with `x === 0 ? 1 : x`: a negative sensitivity turns the wheel around.
+pub(super) const MOUSE_WHEEL_SCROLL_SENSITIVITY: EditorOption<f32> = EditorOption { key: "editor.mouseWheelScrollSensitivity", validate: |value| match float(value, 1.) { 0. => 1., sensitivity => sensitivity as f32 } };
 pub(super) const MOUSE_WHEEL_ZOOM: EditorOption<bool> = EditorOption { key: "editor.mouseWheelZoom", validate: |value| boolean(value, false) };
 pub(super) const MULTI_CURSOR_MODIFIER: EditorOption<&str> = EditorOption { key: "editor.multiCursorModifier", validate: |value| string_set(value, "alt", &["ctrlCmd", "alt"]) };
+pub(super) const OCCURRENCES_HIGHLIGHT: EditorOption<&str> = EditorOption { key: "editor.occurrencesHighlight", validate: |value| string_set(value, "singleFile", &["off", "singleFile", "multiFile"]) };
 pub(super) const OCCURRENCES_HIGHLIGHT_FROM_ALL_PROVIDERS: EditorOption<bool> = EditorOption { key: "editor.occurrencesHighlightFromAllProviders", validate: |value| boolean(value, false) };
 pub(super) const OVERTYPE_CURSOR_STYLE: EditorOption<&str> = EditorOption { key: "editor.overtypeCursorStyle", validate: |value| string_set(value, "block", CURSOR_STYLES) };
 /// rename.ts, not an editor option: the schema's default.
 pub(super) const RENAME_ENABLE_PREVIEW: EditorOption<bool> = EditorOption { key: "editor.rename.enablePreview", validate: |value| boolean(value, true) };
 pub(super) const RENDER_CONTROL_CHARACTERS: EditorOption<bool> = EditorOption { key: "editor.renderControlCharacters", validate: |value| boolean(value, true) };
+pub(super) const RENDER_LINE_HIGHLIGHT: EditorOption<&str> = EditorOption { key: "editor.renderLineHighlight", validate: |value| string_set(value, "line", &["none", "gutter", "line", "all"]) };
+pub(super) const RENDER_LINE_HIGHLIGHT_ONLY_WHEN_FOCUS: EditorOption<bool> = EditorOption { key: "editor.renderLineHighlightOnlyWhenFocus", validate: |value| boolean(value, false) };
 pub(super) const RENDER_WHITESPACE: EditorOption<&str> = EditorOption { key: "editor.renderWhitespace", validate: |value| string_set(value, "selection", &["none", "boundary", "selection", "trailing", "all"]) };
 pub(super) const ROUNDED_SELECTION: EditorOption<bool> = EditorOption { key: "editor.roundedSelection", validate: |value| boolean(value, true) };
+pub(super) const RULERS: EditorOption<Vec<Ruler>> = EditorOption { key: "editor.rulers", validate: rulers };
 pub(crate) const SCROLL_BEYOND_LAST_LINE: EditorOption<bool> = EditorOption { key: "editor.scrollBeyondLastLine", validate: |value| boolean(value, true) };
 pub(super) const SCROLL_ON_MIDDLE_CLICK: EditorOption<bool> = EditorOption { key: "editor.scrollOnMiddleClick", validate: |value| boolean(value, false) };
 /// `EditorScrollbar.validate`: clamped to 0 to 1000.
@@ -205,6 +215,27 @@ fn boolean(value: &Value, default: bool) -> bool {
         Value::String(text) => !text.is_empty() && text != "false",
         Value::Array(_) | Value::Object(_) => true,
     }
+}
+
+/// editorOptions.ts `IRulerOption`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Ruler {
+    pub column: usize,
+    /// Any CSS color; without one the ruler is `editorRuler.foreground`.
+    pub color: Option<String>,
+}
+
+/// `EditorRulers.validate`: columns or `{ column, color }`, sorted by column.
+fn rulers(value: &Value) -> Vec<Ruler> {
+    let column = |value: &Value| clamped_int(value, 0, 0, 10000);
+    let ruler = |value: &Value| match value {
+        Value::Number(_) => Some(Ruler { column: column(value), color: None }),
+        Value::Object(ruler) => Some(Ruler { column: column(ruler.get("column").unwrap_or(&Value::Null)), color: ruler.get("color").and_then(Value::as_str).map(str::to_owned) }),
+        _ => None,
+    };
+    let mut rulers: Vec<Ruler> = value.as_array().map_or_else(Vec::new, |values| values.iter().filter_map(ruler).collect());
+    rulers.sort_by_key(|ruler| ruler.column);
+    rulers
 }
 
 /// editorOptions.ts `clampedInt`: a string is `parseInt`, a number is clamped then truncated.

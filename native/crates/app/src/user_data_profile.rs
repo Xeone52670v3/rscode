@@ -46,8 +46,18 @@ impl UserDataProfilesService {
     /// `--profile <name>` opens (or creates) that profile, `--profile-temp` a new transient one, else the profile
     /// associated with the workspace or the default. The choice is associated with the workspace unless the window
     /// develops an extension.
-    pub fn resolve(&mut self, workspace: Option<&Workspace>, force_profile: Option<&str>, force_temp: bool, extension_development: bool) -> ProfileState {
+    pub fn resolve(&mut self, workspace: Option<&Workspace>, force_profile: Option<&str>, force_temp: bool, extension_development: bool) -> Result<ProfileState, String> {
         let mut state = FileStorage::open(&self.state_file);
+        if let Err(error) = self.profiles.ensure_loaded(&state) {
+            let default = self.profiles.default_profile();
+            // Never scan the persistent default profile's extensions or write its settings
+            // when the caller requested an isolated temporary or a different named profile.
+            if (force_profile.is_some() || force_temp) && force_profile != Some(default.name.as_str()) {
+                return Err(error);
+            }
+            eprintln!("[profiles] {error}");
+            return Ok(ProfileState { current: default.clone(), workspace: workspace.map(workspace_id) });
+        }
         let user_home = self.profiles.default_profile().location.clone();
         let profiles = &mut self.profiles;
         let workspace = workspace.map(workspace_id);
@@ -59,12 +69,8 @@ impl UserDataProfilesService {
             (None, true) => Some(profiles.create_transient_profile(None, &mut state).map(|(profile, _)| profile)),
             (None, false) => None,
         };
-        let current = match forced {
-            Some(Ok(profile)) => profile,
-            Some(Err(error)) => {
-                eprintln!("[profiles] {error}");
-                profiles.default_profile().clone()
-            }
+        let current = match forced.transpose()? {
+            Some(profile) => profile,
             None => {
                 // windowsMainService.ts: a window with no associated profile opens in `window.newWindowProfile`.
                 let new_window = new_window_profile(&user_home).and_then(|name| profiles.profiles().into_iter().find(|profile| profile.name == name));
@@ -77,7 +83,7 @@ impl UserDataProfilesService {
         {
             eprintln!("[profiles] {error}");
         }
-        ProfileState { current, workspace }
+        Ok(ProfileState { current, workspace })
     }
 
     /// Runs a change of the profiles against `storage.json` as it is on disk now.

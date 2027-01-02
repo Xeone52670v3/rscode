@@ -19,6 +19,8 @@ use ids::BracketIds;
 use length::Length;
 use tree::Node;
 
+use crate::editor::edit_batch::{LineChange, splice_lines};
+
 /// The brackets of one language: `LanguageBracketsConfiguration` turned into `BracketTokens`.
 pub struct LanguageBrackets {
     tokens: HashMap<String, Arc<BracketToken>>,
@@ -306,11 +308,14 @@ impl BracketCache {
         !self.edits.is_empty()
     }
 
-    /// `handleContentChanged` after lines `start..=end` were replaced by `new_line_count` lines.
-    pub fn accept_edit(&mut self, start: usize, end: usize, new_line_count: usize) {
-        self.lines.splice(start..=end, (0..new_line_count).map(|_| None));
-        let edit = TextEditInfo { start: Length::new(start, 0), end: Length::new(end + 1, 0), new_length: Length::new(new_line_count, 0) };
-        self.edits = combine_text_edit_infos(&self.edits, &[edit]);
+    /// `handleContentChanged` after the lines of `changes` were replaced.
+    pub(crate) fn accept_edits(&mut self, changes: &[LineChange]) {
+        splice_lines(&mut self.lines, changes, |_| None);
+        let edits: Vec<_> = changes
+            .iter()
+            .map(|change| TextEditInfo { start: Length::new(change.old.start, 0), end: Length::new(change.old.end, 0), new_length: Length::new(change.new.len(), 0) })
+            .collect();
+        self.edits = combine_text_edit_infos(&self.edits, &edits);
     }
 
     /// The tree over the brackets of `lines`, `read_line` reading those of a line whose text or tokens changed.
@@ -358,7 +363,7 @@ pub fn line_brackets(text: &str, spans: &[Span], languages: &HashMap<String, Lan
         while index + 1 < spans.len() && spans[index + 1].same_metadata(&span) {
             index += 1;
         }
-        let end = spans[index].end.min(text.len());
+        let end = text.ceil_char_boundary(spans[index].end);
         let mut bracket = None;
         if span.token_type == StandardTokenType::Other && span.balanced_brackets && position < end
             && let Some(brackets) = languages.get(span.language)
@@ -375,7 +380,7 @@ pub fn line_brackets(text: &str, spans: &[Span], languages: &HashMap<String, Lan
             }
             None => {
                 index += 1;
-                position = end;
+                position = position.max(end);
             }
         }
     }
@@ -798,7 +803,7 @@ mod tests {
         let mut cache = BracketCache::new(lines.len());
         let before = cached_document(&mut cache, &lines, &languages);
         lines[2] = "(z))".to_string();
-        cache.accept_edit(2, 2, 1);
+        cache.accept_edits(&[LineChange { old: 2..3, new: 2..3 }]);
         let after = cached_document(&mut cache, &lines, &languages);
         assert!(Arc::ptr_eq(first_pair(&before.root).unwrap(), first_pair(&after.root).unwrap()));
         assert_eq!(after.line(2).len(), 3);
@@ -820,11 +825,22 @@ mod tests {
         let mut lines: Vec<String> = (0..40).map(|_| random_line(&mut next)).collect();
         let mut cache = BracketCache::new(lines.len());
         for _ in 0..300 {
-            let start = next(lines.len());
-            let end = start + next((lines.len() - start).min(3));
-            let new_lines: Vec<String> = (0..1 + next(3)).map(|_| random_line(&mut next)).collect();
-            cache.accept_edit(start, end, new_lines.len());
-            lines.splice(start..=end, new_lines);
+            let mut changes: Vec<LineChange> = Vec::new();
+            let mut new_lines = Vec::new();
+            for _ in 0..1 + next(4) {
+                let (read, written) = changes.last().map_or((0, 0), |change| (change.old.end, change.new.end));
+                if read == lines.len() {
+                    break;
+                }
+                let start = read + next(lines.len() - read);
+                let new_start = written + start - read;
+                let change = LineChange { old: start..start + 1 + next((lines.len() - start).min(3)), new: new_start..new_start + 1 + next(3) };
+                new_lines.extend(change.new.clone().map(|_| random_line(&mut next)));
+                changes.push(change);
+            }
+            cache.accept_edits(&changes);
+            let mut new_lines = new_lines.into_iter();
+            splice_lines(&mut lines, &changes, |_| new_lines.next().unwrap());
             let edited = cached_document(&mut cache, &lines, &languages);
             let style = Style { font_style: 0, foreground: 1, background: 2 };
             let spans: Vec<_> = lines.iter().map(|text| (text.as_str(), vec![Span { end: text.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style }])).collect();
@@ -836,5 +852,20 @@ mod tests {
                 assert_eq!(edited.line(line), fresh.line(line), "line {line} of {lines:?}");
             }
         }
+    }
+
+    #[test]
+    fn line_brackets_handles_non_char_boundary_span_ends() {
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &colorized_config()))]);
+        let style_a = Style { font_style: 0, foreground: 1, background: 2 };
+        let style_b = Style { font_style: 0, foreground: 3, background: 2 };
+        let span = |end, style| Span { end, language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style };
+        // Distinct styles prevent merging adjacent spans so `line_brackets` actually stops at the mid-char offset.
+        // "é()" has 'é' in bytes 0..2, '(' at 2..3, ')' at 3..4; span end 1 is inside 'é'.
+        let brackets = line_brackets("é()", &[span(1, style_a), span(4, style_b)], &languages);
+        assert_eq!(brackets.iter().map(|b| b.range.clone()).collect::<Vec<_>>(), [2..3, 3..4]);
+        // "😀()" has '😀' in bytes 0..4; span end 2 is inside '😀'.
+        let brackets = line_brackets("😀()", &[span(2, style_a), span(6, style_b)], &languages);
+        assert_eq!(brackets.iter().map(|b| b.range.clone()).collect::<Vec<_>>(), [4..5, 5..6]);
     }
 }

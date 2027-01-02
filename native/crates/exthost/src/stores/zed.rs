@@ -4,15 +4,14 @@
 //! An extension is `zed.<id>` by the GitHub owner of its repository; the registry lists only what this host can run.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde_json::Value;
 
-use super::vscode::{filter, take_query_filters};
-use super::{Asset, ExtensionInfo, GalleryExtension, GalleryVersion, QueryOptions, SortBy, StoreKind, UNDEFINED, download_location};
+use super::vscode::{InstallError, filter, take_query_filters};
+use super::{Asset, ExtensionInfo, GalleryExtension, GalleryVersion, QueryOptions, SortBy, StoreKind, UNDEFINED, download_location, replace};
 use crate::request::{Request, Response, request};
-use crate::targz::Package;
+use crate::targz::holds_file;
 use crate::zed_manifest;
 
 mod catalog;
@@ -45,7 +44,7 @@ impl ZedStore {
     fn get(&self, url: &str) -> anyhow::Result<Response> {
         let agent = format!("VSCode {} (Code - OSS)", self.product_version);
         let headers = [("Accept", "*/*"), ("User-Agent", agent.as_str())];
-        request(&Request { url, method: "GET", headers: &headers, body: None, timeout: Duration::from_secs(60) })
+        request(&Request { url, method: "GET", headers: &headers, body: None, timeout: super::request_timeout() })
     }
 
     /// The `data` rows of a registry answer.
@@ -117,8 +116,8 @@ impl ZedStore {
         let info = ExtensionInfo { id: id.into(), uuid: None, version: version.map(Into::into), pre_release: false };
         match (self.get_extensions(&[info])?.into_iter().next(), version) {
             (Some(extension), _) => Ok(extension),
-            (None, Some(version)) => bail!("The extension '{id}' cannot be installed because the requested version '{version}' was not found."),
-            (None, None) => bail!("The extension '{id}' cannot be installed because it was not found."),
+            (None, Some(version)) => bail!(InstallError::NotFound(id.into(), Some(version.into()))),
+            (None, None) => bail!(InstallError::NotFound(id.into(), None)),
         }
     }
 
@@ -200,12 +199,14 @@ impl ZedStore {
                 if response.status != 200 {
                     bail!("Expected 200, got back {} instead.", response.status);
                 }
-                Package::open(&response.body)?.file(zed_manifest::FILE_NAME).context("extension.toml not found in the package")?;
+                if !holds_file(&response.body, zed_manifest::FILE_NAME)? {
+                    bail!("extension.toml not found in the package");
+                }
                 Ok(response.body)
             });
             match attempt {
                 Ok(package) => {
-                    std::fs::write(&location, package)?;
+                    replace(&location, &package)?;
                     return Ok(location);
                 }
                 Err(error) => last_error = Some(error),
@@ -216,7 +217,7 @@ impl ZedStore {
 }
 
 fn is_package(bytes: &[u8]) -> bool {
-    Package::open(bytes).is_ok_and(|package| package.file(zed_manifest::FILE_NAME).is_some())
+    holds_file(bytes, zed_manifest::FILE_NAME).unwrap_or(false)
 }
 
 /// The registry id of `zed.<id>`.
@@ -265,7 +266,7 @@ pub fn readme(repository: Option<&str>, id: &str, description: &str, product_ver
     let Some(url) = repository.and_then(|repository| readme_url(repository, id)) else { return description.to_owned() };
     let agent = format!("VSCode {product_version} (Code - OSS)");
     let headers = [("Accept", "text/plain"), ("User-Agent", agent.as_str())];
-    match request(&Request { url: &url, method: "GET", headers: &headers, body: None, timeout: Duration::from_secs(60) }) {
+    match request(&Request { url: &url, method: "GET", headers: &headers, body: None, timeout: super::request_timeout() }) {
         Ok(response) if response.status == 200 => String::from_utf8_lossy(&response.body).into_owned(),
         _ => description.to_owned(),
     }

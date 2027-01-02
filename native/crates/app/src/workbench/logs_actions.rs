@@ -28,7 +28,7 @@ impl Workbench {
             let extension_id = args.get(1).and_then(Value::as_str).map(str::to_owned);
             match workbench.set_default_log_level(level as u8, extension_id.as_deref()) {
                 Ok(()) => Outcome::done(),
-                Err(error) => Outcome::error(&format!("cannot write {}: {error}", workbench.output.argv_file.display())),
+                Err(error) => Outcome::error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[&workbench.output.argv_file.to_string_lossy(), &error.to_string()])),
             }
         });
         self.commands.register("workbench.action.output.activeOutputLogLevelDefault", |workbench, _, _, _| {
@@ -37,14 +37,14 @@ impl Workbench {
             let Some(level) = workbench.output.channel_log_level(&id) else { return Outcome::done() };
             match workbench.set_default_log_level(level, extension_id.as_deref()) {
                 Ok(()) => Outcome::done(),
-                Err(error) => Outcome::error(&format!("cannot write {}: {error}", workbench.output.argv_file.display())),
+                Err(error) => Outcome::error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[&workbench.output.argv_file.to_string_lossy(), &error.to_string()])),
             }
         });
         // developerActions.ts ConfigureRuntimeArgumentsAction.
         self.commands.register("workbench.action.configureRuntimeArguments", |workbench, _, window, cx| {
             let argv_file = workbench.output.argv_file.clone();
             if let Err(error) = log_levels::create_default_argv(&argv_file) {
-                return Outcome::error(&format!("cannot create {}: {error}", argv_file.display()));
+                return Outcome::error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[&argv_file.to_string_lossy(), &error.to_string()]));
             }
             workbench.open_file(argv_file, true, window, cx);
             Outcome::done()

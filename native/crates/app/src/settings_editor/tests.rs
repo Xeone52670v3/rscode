@@ -163,7 +163,7 @@ fn local_search_ranks_key_matches_and_falls_back_to_descriptions() {
     let (matches, exact) = local_search("sample.flag", &model, &groups, |_| None).unwrap();
     assert!(exact);
     let mut matches = matches;
-    sort_results(&mut matches, &toc_order(&model), true);
+    sort_results(&mut matches, &model, &toc_order(&model), true);
     assert_eq!(model.settings[matches[0].index].key, "sample.flag");
     let (matches, _) = local_search("mode", &model, &groups, |_| None).unwrap();
     assert_eq!(matches.iter().map(|found| model.settings[found.index].key.as_str()).collect::<Vec<_>>(), ["sample.mode"]);
@@ -314,4 +314,195 @@ fn search_uses_translated_core_descriptions_and_keeps_extension_text_and_values(
     assert_eq!(lines[1], "- `${cwd}`: bieżący katalog.");
     assert_eq!(setting("sample.size").description, ["Controls the font size in pixels."]);
     assert_eq!(setting("sample.size").value, "Czcionka");
+}
+
+fn nl_setting(key: &str, description: &str) -> Setting {
+    nl_setting_lines(key, vec![description.to_string()])
+}
+
+fn nl_setting_lines(key: &str, description: Vec<String>) -> Setting {
+    Setting { key: key.into(), description, schema: json!({ "type": "string", "default": "" }), ..Setting::default() }
+}
+
+fn nl_groups_with(settings: Vec<Setting>) -> Vec<SettingsGroup> {
+    let mut items = settings;
+    for index in 0..200 {
+        items.push(nl_setting(&format!("filler.setting{index}"), "Filler"));
+    }
+    vec![SettingsGroup {
+        id: "Natural Language".into(),
+        title: "Natural Language".into(),
+        order: None,
+        extension_id: Some("pub.nl".into()),
+        section_title: None,
+        settings: items,
+    }]
+}
+
+fn nl_groups(settings: &[(&str, &str)]) -> Vec<SettingsGroup> {
+    nl_groups_with(settings.iter().map(|(key, description)| nl_setting(key, description)).collect())
+}
+
+fn alphas(count: usize) -> String {
+    vec!["alpha"; count].join(" ")
+}
+
+fn nl_search_keys(query: &str, model: &Model, groups: &[SettingsGroup], provider: &mut TfIdfSearchProvider, enabled: bool) -> Option<Vec<String>> {
+    let parsed = parse_query(query);
+    let inspections = vec![Inspection::default(); model.settings.len()];
+    let filters = Filters { parsed: &parsed, raw_query: query, target: Target::UserLocal, inspections: &inspections, always_show_advanced: false };
+    search(model, groups, &filters, |_| None, |_| true, provider, enabled).map(|indices| indices.into_iter().map(|index| model.settings[index].key.clone()).collect())
+}
+
+/// preferencesSearch.test.ts `TF-IDF search builds its index once per settings model`.
+#[test]
+fn tfidf_search_builds_its_index_once_per_settings_model() {
+    let animals_groups = nl_groups(&[("zebra.stripes", "Paint the zebra stripes"), ("giraffe.neck", "Stretch the giraffe neck")]);
+    let animals = Model::new(&animals_groups, true, str::to_owned);
+    let zebras_groups = nl_groups(&[("zebra.mane", "Comb the zebra mane")]);
+    let zebras = Model::new(&zebras_groups, true, str::to_owned);
+    let mut provider = TfIdfSearchProvider::new();
+    let search = |provider: &mut TfIdfSearchProvider, model: &Model, groups: &[SettingsGroup], query: &str| provider.search(query, model, groups).into_iter().map(|found| model.settings[found.index].key.clone()).collect::<Vec<_>>();
+
+    let results = [search(&mut provider, &animals, &animals_groups, "zebra"), search(&mut provider, &animals, &animals_groups, "giraffe"), search(&mut provider, &zebras, &zebras_groups, "zebra")];
+    assert_eq!(results, [vec!["zebra.stripes".to_string()], vec!["giraffe.neck".to_string()], vec!["zebra.mane".to_string()]]);
+    assert_eq!(provider.index_builds(), 2);
+}
+
+#[test]
+fn tfidf_search_prepared_reuses_index_until_synced_model_changes() {
+    let animals_groups = nl_groups(&[("zebra.stripes", "Paint the zebra stripes"), ("giraffe.neck", "Stretch the giraffe neck")]);
+    let animals = Model::new(&animals_groups, true, str::to_owned);
+    let zebras_groups = nl_groups(&[("zebra.mane", "Comb the zebra mane")]);
+    let zebras = Model::new(&zebras_groups, true, str::to_owned);
+    let mut provider = TfIdfSearchProvider::new();
+    provider.sync(&animals_groups);
+    let found: Vec<String> = provider.search_indexed("zebra", &animals, &animals_groups).into_iter().map(|pick| animals.settings[pick.index].key.clone()).collect();
+    assert_eq!(found, ["zebra.stripes"]);
+    let found: Vec<String> = provider.search_indexed("giraffe", &animals, &animals_groups).into_iter().map(|pick| animals.settings[pick.index].key.clone()).collect();
+    assert_eq!(found, ["giraffe.neck"]);
+    assert_eq!(provider.index_builds(), 1);
+    provider.sync(&animals_groups);
+    let _ = provider.search_indexed("zebra", &animals, &animals_groups);
+    assert_eq!(provider.index_builds(), 1, "a query-only search and a same-corpus sync keep the index");
+    provider.sync(&zebras_groups);
+    let found: Vec<String> = provider.search_indexed("zebra", &zebras, &zebras_groups).into_iter().map(|pick| zebras.settings[pick.index].key.clone()).collect();
+    assert_eq!(found, ["zebra.mane"]);
+    assert_eq!(provider.index_builds(), 2);
+}
+
+#[test]
+fn natural_language_search_returns_description_matches_up_to_limit_and_ratio() {
+    let mut provider = TfIdfSearchProvider::new();
+    let single_groups = nl_groups(&[("nl.plain", "Unique pineapple")]);
+    let single = Model::new(&single_groups, true, str::to_owned);
+    assert!(provider.search("pineapple", &single, &single_groups).is_empty(), "a score below 50 rejects every match");
+
+    let mut settings = Vec::new();
+    for (key, count) in [("nl.one", 20), ("nl.two", 19), ("nl.three", 18), ("nl.four", 17), ("nl.five", 16), ("nl.six", 15), ("nl.seven", 10), ("nl.eight", 19)] {
+        settings.push(nl_setting(key, &alphas(count)));
+    }
+    let groups = nl_groups_with(settings);
+    let model = Model::new(&groups, true, str::to_owned);
+    let found: Vec<String> = provider.search("alpha", &model, &groups).into_iter().map(|pick| model.settings[pick.index].key.clone()).collect();
+    assert_eq!(found, ["nl.one", "nl.two", "nl.eight", "nl.three", "nl.four"], "top five by score, stable on ties");
+    let picks = provider.search("alpha", &model, &groups);
+    assert_eq!(picks.len(), 5);
+    assert!(picks.iter().all(|pick| pick.match_type == match_type::REMOTE_MATCH && pick.key_match_score == 0));
+    assert!(picks[0].score > 50.0);
+
+    let ratio_groups = nl_groups_with([("nl.ten", 10), ("nl.seven", 7), ("nl.six", 6)].map(|(key, count)| nl_setting(key, &alphas(count))).to_vec());
+    let ratio_model = Model::new(&ratio_groups, true, str::to_owned);
+    let found: Vec<String> = TfIdfSearchProvider::new().search("alpha", &ratio_model, &ratio_groups).into_iter().map(|pick| ratio_model.settings[pick.index].key.clone()).collect();
+    assert_eq!(found, ["nl.ten", "nl.seven"], "a ratio of exactly 0.7 enters; below it is rejected");
+}
+
+#[test]
+fn natural_language_search_is_skipped_for_exact_local_match_and_when_disabled() {
+    let groups = nl_groups(&[("zebra.stripes", "Paint the zebra stripes"), ("giraffe.neck", "Stretch the giraffe neck")]);
+    let model = Model::new(&groups, true, str::to_owned);
+    let mut provider = TfIdfSearchProvider::new();
+    assert_eq!(nl_search_keys("zebra.stripes", &model, &groups, &mut provider, true), Some(strings(&["zebra.stripes"])));
+    assert_eq!(provider.index_builds(), 0, "a local exact match skips the TF-IDF provider");
+    assert_eq!(nl_search_keys("zebra animal", &model, &groups, &mut provider, false), Some(Vec::new()));
+    assert_eq!(provider.index_builds(), 0, "the disabled setting never touches the index");
+    assert_eq!(nl_search_keys("zebra animal", &model, &groups, &mut provider, true), Some(strings(&["zebra.stripes"])));
+    assert_eq!(provider.index_builds(), 1);
+}
+
+#[test]
+fn natural_language_search_merges_dedupes_and_orders_after_local_matches() {
+    let tag = Setting { overrides: vec![Setting::default()], ..nl_setting("nl.language.zebra.stripes", "Tag") };
+    let groups = nl_groups_with(vec![
+        nl_setting("nl.zebra.stripes", "Pattern"),
+        nl_setting("nl.pattern", "Zebra stripes"),
+        tag,
+        nl_setting("nl.zebra.low", "Zebra zebra"),
+        nl_setting("nl.zebra.high", "Zebra zebra zebra"),
+    ]);
+    let model = Model::new(&groups, true, str::to_owned);
+    let mut provider = TfIdfSearchProvider::new();
+    let found = nl_search_keys("zebra stripes", &model, &groups, &mut provider, true).unwrap();
+    assert_eq!(found, ["nl.zebra.stripes", "nl.pattern", "nl.zebra.high", "nl.zebra.low", "nl.language.zebra.stripes"]);
+    assert_eq!(found.iter().filter(|key| *key == "nl.zebra.stripes").count(), 1, "the local result wins over the duplicate remote result");
+}
+
+#[test]
+fn sort_results_orders_remote_matches_by_score_and_dedupes_by_key() {
+    let groups = nl_groups(&[("nl.low", "Low"), ("nl.high", "High")]);
+    let model = Model::new(&groups, true, str::to_owned);
+    let low = model.index_of("nl.low").unwrap();
+    let high = model.index_of("nl.high").unwrap();
+    let mut matches = vec![
+        SettingMatch { index: low, match_type: match_type::REMOTE_MATCH, key_match_score: 0, score: 10.0 },
+        SettingMatch { index: high, match_type: match_type::REMOTE_MATCH, key_match_score: 0, score: 20.0 },
+        SettingMatch { index: high, match_type: match_type::REMOTE_MATCH, key_match_score: 0, score: 5.0 },
+    ];
+    sort_results(&mut matches, &model, &toc_order(&model), true);
+    assert_eq!(matches.iter().map(|found| model.settings[found.index].key.as_str()).collect::<Vec<_>>(), ["nl.high", "nl.low"]);
+    assert_eq!(matches[0].score, 20.0);
+}
+
+#[test]
+fn natural_language_search_corpus_uses_key_label_and_comma_joined_description() {
+    let setting = Setting { key: "editor.fontSize".into(), description: vec!["Controls the".into(), "font size.".into()], ..Setting::default() };
+    assert_eq!(TfIdfSearchProvider::setting_item_to_embedding_string(&setting), "Setting Id: editor.fontSize\nLabel: editor font size\nDescription: Controls the,font size.\n");
+    let common = SettingsGroup {
+        id: "mostCommonlyUsed".into(),
+        title: "Commonly Used".into(),
+        order: None,
+        extension_id: None,
+        section_title: None,
+        settings: vec![nl_setting("nl.common.zebra", "Zebra zebra zebra")],
+    };
+    let mut groups = nl_groups(&[("nl.zebra.stripes", "Paint the zebra stripes")]);
+    groups.insert(0, common);
+    let (documents, record) = TfIdfSearchProvider::build_documents(&groups);
+    assert!(documents.iter().all(|document| document.key != "nl.common.zebra"));
+    assert_eq!(record["nl.zebra.stripes"], 1, "indices count the skipped Commonly Used settings");
+    let document = documents.iter().find(|document| document.key == "nl.zebra.stripes").unwrap();
+    assert_eq!(document.text_chunks, ["Setting Id: nl.zebra.stripes\nLabel: nl zebra stripes\nDescription: Paint the zebra stripes\n"]);
+}
+
+#[test]
+fn natural_language_search_drops_empty_scores_without_panicking() {
+    let groups = nl_groups(&[("zebra.stripes", "Paint the zebra stripes")]);
+    let model = Model::new(&groups, true, str::to_owned);
+    let mut provider = TfIdfSearchProvider::new();
+    assert!(provider.search("zzzznothing", &model, &groups).is_empty());
+    assert!(provider.search("  \"  ", &model, &groups).is_empty());
+    let empty_groups: Vec<SettingsGroup> = Vec::new();
+    let empty_model = Model::default();
+    assert!(provider.search("zebra", &empty_model, &empty_groups).is_empty());
+}
+
+#[test]
+fn natural_language_search_applies_the_result_filters() {
+    let advanced = Setting { schema: json!({ "type": "string", "default": "", "tags": ["advanced"] }), ..nl_setting("nl.advanced", "Zebra zebra zebra") };
+    let groups = nl_groups_with(vec![advanced]);
+    let model = Model::new(&groups, true, str::to_owned);
+    let mut provider = TfIdfSearchProvider::new();
+    assert_eq!(nl_search_keys("zebra stripes", &model, &groups, &mut provider, true), Some(Vec::new()), "an advanced setting stays hidden without @tag:advanced");
+    assert_eq!(nl_search_keys("zebra stripes @tag:advanced", &model, &groups, &mut provider, true), Some(strings(&["nl.advanced"])));
+    assert_eq!(nl_search_keys("@modified", &model, &groups, &mut provider, true), Some(Vec::new()), "a filter-only query never runs TF-IDF");
 }

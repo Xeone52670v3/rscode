@@ -133,10 +133,18 @@ impl<'a> KeyEvent<'a> {
         if let Some(character) = self.keystroke.key_char.as_deref().and_then(single) {
             return Some(character);
         }
+        if key == "space" {
+            return Some(' ');
+        }
+        // XKB leaves the key name in place but clears key_char during a Compose sequence.
+        // On key up, the protocol still needs the name even when the OS supplies no text.
+        let m = &self.keystroke.modifiers;
+        if crate::keybindings::OS == crate::keybindings::Os::Linux && !self.release && self.keystroke.key_char.is_none() && !m.control && !m.alt && !m.platform {
+            return None;
+        }
         match single(key) {
-            Some(character) if self.keystroke.modifiers.shift && character.is_ascii_lowercase() => Some(character.to_ascii_uppercase()),
-            Some(character) if self.keystroke.modifiers.shift => Some(keys::shifted(character)),
-            None if key == "space" => Some(' '),
+            Some(character) if m.shift && character.is_ascii_lowercase() => Some(character.to_ascii_uppercase()),
+            Some(character) if m.shift => Some(keys::shifted(character)),
             character => character,
         }
     }

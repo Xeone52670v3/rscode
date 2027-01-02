@@ -101,6 +101,8 @@ pub fn evaluate(keystroke: &Keystroke, application_cursor: bool, mac_option_is_m
         "f10" => tilde(21),
         "f11" => tilde(23),
         "f12" => tilde(24),
+        // GPUI preserves the keypad key for bindings. xterm.js sees NumpadDivide's character, including with Ctrl.
+        "divide" => evaluate_character(keystroke, "/", mac_option_is_meta),
         key => evaluate_character(keystroke, key, mac_option_is_meta),
     }
 }
@@ -177,6 +179,14 @@ mod tests {
 
     fn send(text: &str) -> KeyResult {
         KeyResult::Send(text.into())
+    }
+
+    #[test]
+    fn ctrl_numpad_divide_sends_the_same_control_byte_as_slash() {
+        assert_eq!(key("ctrl-divide"), send("\x1f"));
+        assert_eq!(key("ctrl-divide"), key("ctrl-/"));
+        let divide = Keystroke { key: "divide".into(), key_char: Some("/".into()), modifiers: Default::default() };
+        assert_eq!(evaluate(&divide, false, false), send("/"));
     }
 
     #[test]

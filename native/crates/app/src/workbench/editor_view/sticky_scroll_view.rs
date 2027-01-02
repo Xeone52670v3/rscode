@@ -7,7 +7,7 @@ use gpui::{BoxShadow, ClickEvent, Context, Div, FocusHandle, HighlightStyle, Mod
 use serde_json::json;
 
 use super::{DECORATIONS_WIDTH, EditorMetrics, FoldControls, Workbench};
-use crate::workbench::editor_options::{STICKY_SCROLL_ENABLED, STICKY_SCROLL_MAX_LINE_COUNT, STICKY_SCROLL_SCROLL_WITH_EDITOR};
+use crate::workbench::editor_options::{CURSOR_SURROUNDING_LINES, CURSOR_SURROUNDING_LINES_STYLE, STICKY_SCROLL_ENABLED, STICKY_SCROLL_MAX_LINE_COUNT, STICKY_SCROLL_SCROLL_WITH_EDITOR};
 use crate::workbench::model_events::Cursor;
 use crate::commands::Outcome;
 use super::super::goto_symbol::DEFINITION;
@@ -57,10 +57,30 @@ struct StickyLine {
 impl Workbench {
     /// `editor.stickyScroll.maxLineCount` (1 to 20) with sticky scroll on, else 0.
     pub(in crate::workbench) fn sticky_scroll_lines(&self, editor: &OpenEditor) -> usize {
-        if !self.editor_option(editor, &STICKY_SCROLL_ENABLED) {
+        let settings = self.settings.lock().unwrap();
+        if !STICKY_SCROLL_ENABLED.read(&settings, editor) {
             return 0;
         }
-        self.editor_option(editor, &STICKY_SCROLL_MAX_LINE_COUNT)
+        STICKY_SCROLL_MAX_LINE_COUNT.read(&settings, editor)
+    }
+
+    /// `editor.cursorSurroundingLines`, and whether `editor.cursorSurroundingLinesStyle` is `all`.
+    pub(in crate::workbench) fn surrounding_lines(&self, editor: &OpenEditor) -> (usize, bool) {
+        let model = editor.text_model();
+        if let Some(lines) = model.surrounding_lines.get() {
+            return lines;
+        }
+        let settings = self.settings.lock().unwrap();
+        let lines = (CURSOR_SURROUNDING_LINES.read(&settings, editor), CURSOR_SURROUNDING_LINES_STYLE.read(&settings, editor) == "all");
+        model.surrounding_lines.set(Some(lines));
+        lines
+    }
+
+    /// The host can reveal a range between a settings or language change and the next layout.
+    pub(in crate::workbench) fn refresh_surrounding_lines(&mut self) {
+        if let Some(editor) = self.editors.active() {
+            self.editors.viewport.surrounding_lines = self.surrounding_lines(editor);
+        }
     }
 
     /// `_findRenderingData`: the lines the widget shows, with the one under Shift showing its scope's end, and
@@ -403,7 +423,7 @@ impl Workbench {
             match settings.update_value_derived(ENABLED, Some(&json!(!enabled))) {
                 Ok(change) if !change.is_empty() => workbench.host.send_configuration_change(&settings, &change),
                 Ok(_) => {}
-                Err(error) => return Outcome::error(format!("writing {ENABLED}: {error}")),
+                Err(error) => return Outcome::error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[ENABLED, &error.to_string()])),
             }
             drop(settings);
             if focused {

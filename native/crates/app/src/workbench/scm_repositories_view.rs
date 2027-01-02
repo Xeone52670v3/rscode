@@ -210,8 +210,8 @@ impl Workbench {
             if workbench.open_moved_view(SCM_REPOSITORIES_VIEW, cx) {
                 return Outcome::done();
             }
-            workbench.side_bar_view = super::search_view::SideBarView::Scm;
-            workbench.set_part_hidden(super::layout::Part::SideBar, false, cx);
+            // `openView`: the Source Control container opens where it is, also when it moved as a whole.
+            workbench.show_view_container(super::view_locations::SCM_CONTAINER, cx);
             workbench.expand_pane(PaneContainer::Scm, SCM_REPOSITORIES_VIEW, cx);
             window.focus(&workbench.scm.repositories.focus.clone(), cx);
             Outcome::done()
@@ -273,7 +273,7 @@ impl Workbench {
         let guides = self.tree_guides_in_group(group.clone(), depths.collect(), &active);
         let inset = self.pane_row_inset();
         let scroll_top = -f32::from(self.scm.repositories.scroll.offset().y);
-        let view = scroll_top - 110.0..scroll_top + f32::from(window.viewport_size().height);
+        let view = scroll_top - 110.0..scroll_top + self.pane_body_height(SCM_REPOSITORIES_VIEW, window);
         let space = |height: f32| div().h(px(height)).flex_none().into_any_element();
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
         let mut out_of_view = 0.;

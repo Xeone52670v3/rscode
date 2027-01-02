@@ -422,7 +422,7 @@ impl Workbench {
         let fetched = self.fetch_tasks(task.definition["type"].as_str().map(str::to_owned), cx);
         cx.spawn_in(window, async move |workbench, cx| {
             let tasks = fetched.await.unwrap_or_default();
-            let resolved = tasks.into_iter().find(|candidate| candidate.definition["_key"] == task.definition["_key"]);
+            let resolved = tasks.into_iter().find(|candidate| task.configures_task(candidate));
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
                 Some(resolved) => workbench.run_attaching_problem_matcher(resolved, window, cx),
                 None => workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/tasks/browser/taskQuickPick#noProviderForTask", "There is no task provider registered for tasks of type \"{0}\".", &[task.definition["type"].as_str().unwrap_or_default()])),
@@ -432,7 +432,7 @@ impl Workbench {
     }
 
     /// `_runTaskGroupCommand` for build or test: the single default task runs, else a picker of the group.
-    fn run_group_command(&mut self, group: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    pub(super) fn run_group_command(&mut self, group: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let defaults: Vec<Task> = self.configured_tasks().into_iter().filter(|task| in_group(task, group) && task_is_default(task)).collect();
         if defaults.len() == 1 {
             self.run_picked_task(defaults[0].clone(), window, cx);

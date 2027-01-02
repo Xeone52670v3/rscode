@@ -1,7 +1,7 @@
 //! mainThreadDiagnostics.ts, the marker decorations of open models (markerDecorationsService.ts) and the
 //! Problems status bar entry (markers.contribution.ts `MarkersStatusBarContributions`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui::{AnyElement, Bounds, Context, Div, HighlightStyle, PathBuilder, Rgba, StrikethroughStyle, Window, canvas, div, fill, point, prelude::*, px, size};
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::hover::{HoverContent, HoverOptions};
 use super::host_requests::uri_parts;
+use crate::editor::injected_text::LineLayout;
 use crate::editor::marker_decorations::{MAX_MARKER_DECORATIONS, MarkerDecoration};
 use crate::editor::{OpenEditor, expand_tabs};
 use crate::markers::{DEPRECATED, ERROR, HINT, INFO, MarkerService, MarkerStatistics, ReadOptions, UNNECESSARY, WARNING};
@@ -62,9 +63,10 @@ impl Workbench {
     /// The files that have markers of `owner` (`IMarkerService.read({ owner })`).
     pub(super) fn marker_resources_of(&self, owner: &str) -> Vec<std::path::PathBuf> {
         let mut paths = Vec::new();
+        let mut seen = HashSet::new();
         for marker in self.diagnostics.service.read(ReadOptions { owner: Some(owner), ..Default::default() }) {
             let path = self.diagnostics.uris.get(&marker.resource).filter(|uri| uri["path"].is_string()).map(|uri| std::path::PathBuf::from(crate::uri::json_fs_path(uri)));
-            if let Some(path) = path.filter(|path| !paths.contains(path)) {
+            if let Some(path) = path.filter(|path| seen.insert(path.clone())) {
                 paths.push(path);
             }
         }
@@ -84,20 +86,24 @@ impl Workbench {
         if resources.is_empty() {
             return;
         }
+        // Frees the replaced markers when the view is hidden and builds no new list.
+        self.problems.list.take();
         let mut data = Vec::new();
         for resource in &resources {
             let markers = self.diagnostics.service.read(ReadOptions { resource: Some(resource), ..Default::default() });
             let others: Vec<Value> = markers.iter().filter(|marker| marker.origin.as_deref() != Some(EXT_HOST_ID)).map(|marker| marker.to_data()).collect();
-            if let Some(Ok(("file", path))) = self.diagnostics.uris.get(resource).map(uri_parts) {
-                self.markers_file_decoration_changed(resource, &path);
-            }
             let uri = match markers.is_empty() {
                 true => self.diagnostics.uris.remove(resource),
                 false => self.diagnostics.uris.get(resource).cloned(),
             };
-            data.extend(uri.map(|uri| json!([uri, others])));
+            let Some(uri) = uri else { continue };
+            if let Ok(("file", path)) = uri_parts(&uri) {
+                self.markers_file_decoration_changed(resource, &path);
+            }
+            // Not `json!`, which copies the values it is given.
+            data.push(Value::Array(vec![uri, Value::Array(others)]));
         }
-        self.host.send("ExtHostDiagnostics", "$acceptMarkersChange", vec![json!(data)]);
+        self.host.send("ExtHostDiagnostics", "$acceptMarkersChange", vec![Value::Array(data)]);
         self.update_marker_decorations(Some(&resources));
         self.refresh_language_status(cx);
         self.marker_navigation_markers_changed();
@@ -130,8 +136,8 @@ impl Workbench {
     }
 
     /// The marker decorations' `className`s on model line `line`, lowest z-index first: the squiggles of
-    /// codeEditorWidget.ts and editor.css; `x` maps a char column to its left edge.
-    pub(super) fn marker_line_decorations(&self, editor: &OpenEditor, line: usize, char_width: f32, x: impl Fn(usize) -> f32) -> Vec<AnyElement> {
+    /// codeEditorWidget.ts and editor.css.
+    pub(super) fn marker_line_decorations(&self, editor: &OpenEditor, line: usize, char_width: f32, layout: &LineLayout) -> Vec<AnyElement> {
         let model = editor.text_model();
         let mut decorations: Vec<&MarkerDecoration> = model.markers.iter().filter(|decoration| decoration.start.line <= line && line <= decoration.end.line).collect();
         decorations.sort_by_key(|decoration| decoration.marker.severity);
@@ -141,9 +147,10 @@ impl Workbench {
         for decoration in decorations {
             let from = if line == decoration.start.line { decoration.start.column } else { 0 };
             let to = if line == decoration.end.line { decoration.end.column } else { line_length };
-            let left = x(from);
+            let (start, end) = layout.range(from, to);
+            let left = start * char_width;
             // `showIfCollapsed`: an empty range is 1ch wide.
-            let width = if decoration.start == decoration.end { char_width } else { x(to) - left };
+            let width = if decoration.start == decoration.end { char_width } else { (end - start) * char_width };
             let squiggle = |key: &str| (self.theme.color(&format!("{key}.foreground")), self.theme.color(&format!("{key}.background")), self.theme.color(&format!("{key}.border")));
             let marker = &decoration.marker;
             let element = match marker.severity {
@@ -234,7 +241,7 @@ impl Workbench {
         let (margin, padding) = self.status_item_spacing();
         // floatingPanels.css: the `first-visible-item` label has no margin and 6px padding, 4px in compact density.
         let (margin_left, padding_left) = match first_visible {
-            true => (0., if self.compact_density() { 4. } else { 6. }),
+            true => self.status_label_spacing(false, true),
             false => (margin, padding),
         };
         let mut item = div()
@@ -243,9 +250,9 @@ impl Workbench {
             .h_full()
             .cursor_pointer()
             .ml(px(margin_left))
-            .mr(px(margin))
+            .mr(px(if first_visible && !self.modern_ui() { 0. } else { margin }))
             .pl(px(padding_left))
-            .pr(px(padding))
+            .pr(px(if first_visible && !self.modern_ui() { padding_left } else { padding }))
             .flex()
             .items_center()
             .on_click(cx.listener(|workbench, _, window, cx| drop(workbench.execute_command("workbench.actions.view.toggleProblems", Vec::new(), window, cx))));
@@ -345,9 +352,50 @@ fn markers_tooltip(stats: MarkerStatistics) -> String {
 /// `packNumber`.
 fn pack_number(count: usize) -> String {
     match count {
-        10000.. => "10K+".into(),
+        10000.. => crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markers.contribution#manyProblems"), "10K+").into_owned(),
         1000.. => format!("{}K", count.to_string().chars().next().unwrap_or('0')),
         _ => count.to_string(),
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::workbench::goto_symbol::tests::open;
+
+    fn uri(name: &str) -> Value {
+        json!({ "$mid": 1, "scheme": "file", "authority": "", "path": format!("/w/{name}"), "query": "", "fragment": "" })
+    }
+
+    fn marker(line: usize) -> Value {
+        json!({ "severity": ERROR, "message": "m", "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 2 })
+    }
+
+    #[gpui::test]
+    fn the_host_hears_of_each_changed_file_with_the_markers_it_did_not_report(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, receiver, _) = open(cx, "diagnostics-forward", "one\n");
+        let mut other = marker(2);
+        other["origin"] = json!("extHost2");
+        let sent = || -> Vec<Value> { receiver.try_iter().filter(|message| message.method == "$acceptMarkersChange").map(|mut message| message.args.remove(0)).collect() };
+        workbench.update(cx, |workbench, cx| workbench.change_many_markers("ts", &json!([[uri("a.ts"), [marker(1)], false], [uri("b.ts"), [marker(1), other], false]]), cx));
+        assert_eq!(sent(), [json!([[uri("a.ts"), []], [uri("b.ts"), [other]]])]);
+        workbench.update(cx, |workbench, cx| {
+            workbench.clear_markers("ts", cx);
+            assert!(workbench.diagnostics.uris.is_empty(), "no resource has markers");
+        });
+        assert_eq!(sent(), [json!([[uri("a.ts"), []], [uri("b.ts"), []]])]);
+    }
+
+    #[gpui::test]
+    fn the_resources_of_an_owner_are_each_listed_once_in_order(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, _, _) = open(cx, "diagnostics-owner", "one\n");
+        let resources = workbench.update(cx, |workbench, cx| {
+            workbench.change_many_markers("tsc", &json!([[uri("b.ts"), [marker(1), marker(2)], false], [uri("a.ts"), [marker(1)], false]]), cx);
+            workbench.change_many_markers("ts", &json!([[uri("a.ts"), [marker(1)], false], [uri("c.ts"), [marker(1)], false]]), cx);
+            workbench.marker_resources_of("tsc")
+        });
+        assert_eq!(resources, ["b.ts", "a.ts"].map(|name| PathBuf::from(crate::uri::json_fs_path(&uri(name)))));
+    }
+}

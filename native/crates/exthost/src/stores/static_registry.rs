@@ -2,7 +2,6 @@
 //! Only the signed payload supplies package URLs. Store settings supply the trust anchor.
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, SystemTime};
 
@@ -227,18 +226,6 @@ fn verify(bytes: &[u8], key: &VerifyingKey) -> Result<Snapshot> {
         entry.versions.sort_by(|a, b| b.parsed.cmp(&a.parsed).then_with(|| (b.target_platform == CURRENT_TARGET_PLATFORM).cmp(&(a.target_platform == CURRENT_TARGET_PLATFORM))));
     }
     Ok(Snapshot { catalog, hash: digest(&payload), expires, etag: None, modified: None })
-}
-
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_added_extension(format!("{}.tmp", getrandom::u64()?));
-    let mut file = File::create_new(&tmp)?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(error) = result.and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(tmp);
-        return Err(error.into());
-    }
-    Ok(())
 }
 
 // The lease covers the read, comparison and atomic rename across windows and CLI processes.

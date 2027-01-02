@@ -9,6 +9,7 @@ use exthost::scan::{file_uri, scan_extension};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
+use crate::editor::{Position, Selection};
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -140,6 +141,28 @@ fn a_click_in_the_output_view_locks_its_scroll(cx: &mut TestAppContext) {
     workbench.read_with(cx, |workbench, _| assert!(!workbench.output_view.scroll_lock));
     workbench.update(cx, |workbench, cx| workbench.click_text(0, 0., gpui::Modifiers::default(), false, 1, cx));
     workbench.read_with(cx, |workbench, _| assert!(workbench.output_view.scroll_lock));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// modelService.ts `updateModel` pushes the EOL before the text edit. Both events of a reload stay clean.
+#[gpui::test]
+fn find_in_selection_and_the_host_follow_a_reload_with_new_eol_and_text(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = open("x\r\nxxx", json!({}), &[], cx);
+    workbench.update(cx, |workbench, _| {
+        workbench.editors.active_mut().unwrap().set_selections(vec![Selection { anchor: Position::new(1, 1), head: Position::new(1, 3) }]);
+    });
+    run(&workbench, "editor.actions.findWithArgs", vec![json!({ "searchString": "x", "replaceString": "y", "findInSelection": true })], cx);
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.update_model("file", &dir.join("a.ts"), "abcdefgh\nx\nxxx", true, cx));
+    });
+    let changes: Vec<_> = receiver.try_iter().filter(|message| message.method == "$acceptModelChanged").collect();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].args[1]["isEolChange"], json!(true));
+    assert_eq!(changes[0].args[1]["eol"], "\n");
+    assert_eq!(changes[1].args[1]["changes"][0]["text"], "abcdefgh\n");
+    assert!(changes.iter().all(|message| message.args[2] == json!(false)));
+    run(&workbench, "editor.action.replaceAll", vec![], cx);
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.active().unwrap().document().lines, ["abcdefgh", "x", "xyy"]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

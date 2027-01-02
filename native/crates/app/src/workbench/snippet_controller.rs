@@ -69,12 +69,13 @@ impl Workbench {
     /// Inside a running session the snippet is merged into the current placeholders (`SnippetSession.merge`); a
     /// trivial one, or one that does not match them, leaves the cursors at the end of the inserted text.
     pub(super) fn insert_snippets(&mut self, insert: SnippetInsert, cx: &mut Context<Self>) {
+        let workspace = self.folder.as_ref().map(|tree| &tree.workspace);
         let Some(editor) = self.editors.active_mut() else { return };
         if insert.undo_stop_before {
             editor.push_undo_stop();
         }
         let version = editor.alternative_version_id();
-        let (edits, selections, texts) = snippet_edits(editor, &self.languages, insert.snippets, insert.clipboard);
+        let (edits, selections, texts) = snippet_edits(editor, &self.languages, workspace, insert.snippets, insert.clipboard);
         let trivial = texts.iter().all(|text| text.stops.iter().all(|(index, _)| *index == 0));
         let merging = editor.snippet_session.is_some();
         let pairs = self.languages.rules(&editor.document().language_id).map(|rules| rules.auto_closing_pairs.as_slice()).unwrap_or_default();
@@ -145,17 +146,7 @@ impl Workbench {
     /// `_updateState`, after every cursor change: undoing the insert, reaching the last placeholder or leaving the
     /// placeholders ends the session; an active choice shows its options.
     pub(super) fn snippet_state_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editors.active_mut() else { return };
-        let Some(session) = editor.snippet_session.as_ref() else { return };
-        if editor.alternative_version_id() == session.version || !session.has_placeholder() {
-            editor.snippet_session = None;
-            return;
-        }
-        if session.is_at_last() || !session.selections_within(&editor.selections) {
-            editor.push_undo_stop();
-            editor.snippet_session = None;
-            return;
-        }
+        let Some(session) = self.update_snippet_session() else { return };
         let choice = session.active_choice().map(|(_, start, end)| (start, end));
         if choice.is_some() && choice != self.snippet_choice_shown {
             self.snippet_choice_shown = choice;
@@ -170,6 +161,23 @@ impl Workbench {
         if choice.is_none() {
             self.snippet_choice_shown = None;
         }
+    }
+
+    /// The editor's own part of `_updateState`. A background selection can end its session without showing
+    /// choices in the active editor's suggest widget.
+    pub(super) fn update_snippet_session(&mut self) -> Option<&SnippetSession> {
+        let editor = self.editors.active_mut()?;
+        let session = editor.snippet_session.as_ref()?;
+        if editor.alternative_version_id() == session.version || !session.has_placeholder() {
+            editor.snippet_session = None;
+            return None;
+        }
+        if session.is_at_last() || !session.selections_within(&editor.selections) {
+            editor.push_undo_stop();
+            editor.snippet_session = None;
+            return None;
+        }
+        editor.snippet_session.as_ref()
     }
 
     /// The choice provider of `_doInsert`: each option replaces the choice's range, sorted as given, then Tab moves on.

@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Action, AnyWindowHandle, App, Bounds, Context, Div, InteractiveElement, IntoElement, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, MouseButton, OsAction, ParentElement, Pixels, Rgba, SharedString, Styled, SystemMenuType, Window, WindowControlArea, actions, div, px,
+    Action, AnyWindowHandle, App, Bounds, Context, Div, InteractiveElement, IntoElement, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, MouseButton, OsAction, ParentElement, Pixels, Rgba, SharedString, Stateful, Styled, SystemMenuType, Window, WindowControlArea, actions, div, px,
 };
 use gpui::prelude::{FluentBuilder, StatefulInteractiveElement};
 #[cfg(target_os = "macos")]
@@ -33,8 +33,13 @@ use crate::recently_opened;
 use crate::update::State;
 
 /// GTK 3 Adwaita's `menubar > menuitem`: a 16px minimum height and 4px of padding above and below.
-const NATIVE_MENU_BAR_HEIGHT: f32 = 24.;
+pub(super) const NATIVE_MENU_BAR_HEIGHT: f32 = 24.;
 const APP_ICON_WIDTH: f32 = 35.;
+/// The glass button's room after the menu bar: its 4px margin, 2×5px padding and 16px icon.
+const GLASS_BUTTON_WIDTH: f32 = 30.;
+/// The action bar of the glass button: it has no toolbar container (the button sits beside the menu bar), so the
+/// button is its only item and Tab reaches it as a tab stop of its own.
+pub(super) const GLASS_BUTTON_BAR: &str = "title-bar-glass";
 const MENU_TITLE_FONT_SIZE: f32 = 13.;
 const MENU_TITLE_PADDING: f32 = 8.;
 
@@ -192,6 +197,9 @@ impl Workbench {
     /// `updateMenubar`: `menuUpdater` updates the menu 200 ms later. Every render asks, so a frame does not build the
     /// menus again; the first menu, and the menu of a window come to the front, install at once.
     pub(super) fn schedule_menubar_update(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !cfg!(any(target_os = "macos", test)) {
+            return;
+        }
         if self.installed_menubar.is_none() {
             return self.update_menubar(window, cx);
         }
@@ -209,6 +217,9 @@ impl Workbench {
 
     /// Sets the application menu when what it shows changed, as `updateMenubar` does on menu changes.
     pub(super) fn update_menubar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !cfg!(any(target_os = "macos", test)) {
+            return;
+        }
         // The application menu is the focused window's (menubar.ts `onDidChangeWindowFocus`); a window in the
         // background installs its menu again once it comes to the front.
         if !window.is_window_active() && cx.windows().len() > 1 {
@@ -321,6 +332,13 @@ impl Workbench {
         let anchor = bounds.clone();
         let open = move |workbench: &mut Self, window: &mut Window, cx: &mut Context<Self>| workbench.show_custom_menu(None, anchor.get(), true, window, cx);
         let foreground = self.color("activityBar.inactiveForeground");
+        let height = self.activity_bar_menu_height();
+        let icon = if self.modern_ui() {
+            self.inactive_view_icon("menu", foreground)
+        } else {
+            let hover = self.foreground_or("activityBar.foreground");
+            self.styled_icon("menu", height, 16., |icon| icon.text_color(foreground).group_hover(super::ACTIVITY_ITEM_GROUP, move |icon| icon.text_color(hover)))
+        };
         let label = crate::nls::localize_key(Some("vs/base/browser/ui/menu/menubar#mAppMenu"), "Application Menu").into_owned();
         let button = div()
             .id("activitybar-menubar")
@@ -329,11 +347,12 @@ impl Workbench {
             .role(gpui::Role::Button)
             .aria_label(label)
             .w_full()
+            .h(px(height))
             .flex()
             .justify_center()
             .cursor_pointer()
             .child(output_view::bounds_tracker(bounds))
-            .child(self.inactive_view_icon("menu", foreground))
+            .child(icon)
             .on_mouse_down(MouseButton::Left, {
                 let open = open.clone();
                 cx.listener(move |workbench, _, window, cx| {
@@ -361,7 +380,7 @@ impl Workbench {
                 workbench.show_activity_bar_context_menu_on(true, event.position, window, cx)
             }));
         let item = self.action_bar_item("activity-menubar", "menu", button, cx);
-        Some(self.action_bar("activity-menubar", true, div().w_full().child(item), cx))
+        Some(self.action_bar("activity-menubar", true, div().w_full().flex_none().child(item), cx))
     }
 
     /// `runActionInRenderer` of a menu click: the command gets `{ from: 'menu' }` (window.ts `vscode:runAction`).
@@ -380,7 +399,10 @@ impl Workbench {
             "compact" => px(APP_ICON_WIDTH),
             _ => px(16. + 2. * MENU_TITLE_PADDING),
         };
-        icon + menu
+        // The glass button (`glass_button`) follows the menu bar under the custom title bar: its room is part of the
+        // floor too, or the left area's minimum would leave the button no room beside the folded menu.
+        let glass_button = if self.shows_glass_button() { px(GLASS_BUTTON_WIDTH) } else { px(0.) };
+        icon + menu + glass_button
     }
 
     /// titlebarPart.ts `.titlebar-left` of a custom title bar on Windows and Linux: the app icon, 35px wide with the
@@ -409,11 +431,57 @@ impl Workbench {
         // titlebarPart.ts: the app icon only under the custom title bar, the menu bar only without the native menu.
         let native_title_bar = cfg!(target_os = "linux") && self.native_title_bar;
         let show_icon = !crate::full_screen::is_full_screen(window) && !native_title_bar;
-        let menu_width = width.map(|width| if show_icon { width - px(APP_ICON_WIDTH) } else { width });
+        // The glass button (`glass_button`) follows the menu bar and takes its own width off the room the titles fold
+        // into, so a folded title never runs under it.
+        let glass_button = !auxiliary && self.shows_glass_button();
+        let menu_width = width.map(|width| {
+            let width = if show_icon { width - px(APP_ICON_WIDTH) } else { width };
+            if glass_button { width - px(GLASS_BUTTON_WIDTH) } else { width }
+        });
         div()
             .flex()
             .when(show_icon, |left| left.child(icon))
             .children((!auxiliary && !self.has_native_menu()).then(|| self.custom_menubar(foreground, context, menu_width, window, cx)).flatten())
+            .when(glass_button, |left| left.child(self.glass_button(foreground, cx)))
+    }
+
+    /// Only a glass theme gets the button: under any other theme the title bar stays VS Code's.
+    fn shows_glass_button(&self) -> bool {
+        self.theme.glass() && !(cfg!(target_os = "linux") && self.native_title_bar) && !self.has_native_menu()
+    }
+
+    /// The title bar's Liquid Glass button: the `settings` sliders icon after the menu bar, opening `show_glass_menu`
+    /// at its bounds. It is a title bar action like the layout and manage buttons: an action bar item of its own
+    /// (`GLASS_BUTTON_BAR`), so Tab focuses it, Enter and Space press it, and the `glass.showMenu` command opens the
+    /// same menu from the keyboard.
+    fn glass_button(&self, foreground: Rgba, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = crate::nls::localize_args("rscode/workbench/glass#button", "Glass Transparency and Blur", &[]);
+        let button = div()
+            .id("glass-settings")
+            .debug_selector(|| "glass-settings".into())
+            .ml(px(4.))
+            .px(px(5.))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .occlude()
+            .cursor_pointer()
+            .hover(|button| button.bg(self.color("toolbar.hoverBackground")))
+            .child(output_view::bounds_tracker(self.glass_button_bounds.clone()))
+            .child(self.icon("settings", 16., 16., foreground))
+            .aria_label(label)
+            .on_mouse_down(MouseButton::Left, cx.listener(|workbench, _, window, cx| {
+                cx.stop_propagation();
+                workbench.show_glass_menu(workbench.glass_button_bounds.get(), window, cx);
+            }))
+            .on_click(cx.listener(|workbench, event: &gpui::ClickEvent, window, cx| {
+                if event.is_keyboard() {
+                    workbench.show_glass_menu(workbench.glass_button_bounds.get(), window, cx);
+                }
+            }));
+        self.action_bar_item(GLASS_BUTTON_BAR, super::themes::GLASS_SHOW_MENU, button, cx)
     }
 
     /// The menu bar Electron puts under the desktop's title bar on Linux (window.ts `hasNativeMenu`, GTK's menu bar):
@@ -569,6 +637,8 @@ impl Workbench {
     /// Opens the menu bar's menu `index` below `anchor`, or under `compact` (`None`) a menu of the menus. `beside`:
     /// the activity bar's compact menu opens beside its button (menubar.ts `compactMode` with a horizontal direction).
     pub(super) fn show_custom_menu(&mut self, index: Option<usize>, anchor: Bounds<Pixels>, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        let paste = self.focused_webview_paste(window);
         let menubar = self.menubar(window);
         let actions = match index {
             Some(index) => custom_menu_actions(&menubar, &menubar.menus[index].1),
@@ -576,9 +646,16 @@ impl Workbench {
         };
         self.menubar_focus.recent = menubar.recent.iter().map(|(_, entry)| entry.clone()).collect();
         let context = self.key_context(window);
+        #[cfg(windows)]
+        super::webview_panels::normalize_webview_menu_focus(paste.is_some(), window, cx);
         match beside {
             true => self.show_context_menu_beside(actions, &context, anchor, window, cx),
             false => self.show_context_menu_actions(actions, &context, anchor, Vec::new(), window, cx),
+        }
+        #[cfg(windows)]
+        if let (Some(menu), Some((owner, paste))) = (&mut self.context_menu, paste) {
+            menu.webview_to_return = owner;
+            menu.item_runs.insert("editor.action.clipboardPasteAction".into(), paste);
         }
     }
 
@@ -603,6 +680,12 @@ impl Workbench {
     /// from their hit test areas; a frameless Linux window from their clicks (electron-browser titlebarPart.ts
     /// `minimizeWindow`, `maximizeWindow` or `unmaximizeWindow`, `closeWindow`, which asks the lifecycle first).
     pub(super) fn window_controls(&self, foreground: Rgba, background: Option<Rgba>, window: &Window, cx: &mut Context<Self>) -> Div {
+        self.window_controls_with_close(foreground, background, window, cx.listener(|workbench, _, window, cx| {
+            drop(workbench.execute_command("workbench.action.closeWindow", Vec::new(), window, cx))
+        }))
+    }
+
+    pub(super) fn window_controls_with_close(&self, foreground: Rgba, background: Option<Rgba>, window: &Window, close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static) -> Div {
         let linux = cfg!(target_os = "linux");
         // titlebarpart.css `.window-icon:hover`: dark on a `.light` bar. On Linux titlebarPart.ts `updateStyles` sets
         // `.light` when the bar's background `isLighter` (YIQ brightness of 128 or more); Windows keeps the theme's kind.
@@ -611,10 +694,11 @@ impl Workbench {
             false => self.theme.kind.is_light(),
         };
         let hover = if light { gpui::rgba(0x0000001a) } else { gpui::rgba(0xffffff1a) };
-        let control = |id: &'static str, icon: &str, area: WindowControlArea, hover: Rgba| {
+        let control = |id: &'static str, icon: &str, label: &str, area: WindowControlArea, hover: Rgba| {
             div()
                 .id(id)
                 .debug_selector(move || id.to_owned())
+                .when(linux && window.is_a11y_active(), |button| button.role(gpui::Role::Button).aria_label(crate::nls::localize_key(None, label).into_owned()))
                 .h_full()
                 .w(px(46.))
                 .flex()
@@ -624,18 +708,16 @@ impl Workbench {
                 .window_control_area(area)
                 .hover(move |control| control.bg(hover))
                 .child(self.styled_icon(icon, 16., 16., |svg| {
-                    svg.text_color(foreground).when(linux && id == "window-close", |svg| svg.group_hover(id, |svg| svg.text_color(gpui::white())))
+                    svg.text_color(foreground).when(id == "window-close", |svg| svg.group_hover(id, |svg| svg.text_color(gpui::white())))
                 }))
         };
-        let maximize = if window.is_maximized() { "chrome-restore" } else { "chrome-maximize" };
+        let (maximize, label) = if window.is_maximized() { ("chrome-restore", "Restore") } else { ("chrome-maximize", "Maximize") };
         div()
             .h_full()
             .flex()
-            .child(control("window-minimize", "chrome-minimize", WindowControlArea::Min, hover).when(linux, |control| control.on_click(|_, window, _| window.minimize_window())))
-            .child(control("window-maximize", maximize, WindowControlArea::Max, hover).when(linux, |control| control.on_click(|_, window, _| window.zoom_window())))
-            .child(control("window-close", "chrome-close", WindowControlArea::Close, gpui::rgba(0xe81123e6)).when(linux, |control| {
-                control.group("window-close").on_click(cx.listener(|workbench, _, window, cx| drop(workbench.execute_command("workbench.action.closeWindow", Vec::new(), window, cx))))
-            }))
+            .child(control("window-minimize", "chrome-minimize", "Minimize", WindowControlArea::Min, hover).when(linux, |control| control.on_click(|_, window, _| window.minimize_window())))
+            .child(control("window-maximize", maximize, label, WindowControlArea::Max, hover).when(linux, |control| control.on_click(|_, window, _| window.zoom_window())))
+            .child(control("window-close", "chrome-close", "Close Window", WindowControlArea::Close, gpui::rgba(0xe81123e6)).group("window-close").when(linux, |control| control.on_click(close)))
     }
 }
 

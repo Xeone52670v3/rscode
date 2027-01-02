@@ -15,6 +15,7 @@ test('the Bun desktop host does not select the web-worker path of an extension',
 		for (const [path, source] of Object.entries({
 			'vs/base/node/uncFsGuard.js': '',
 			'vs/base/node/bunRequestTimeout.js': '',
+			'vs/base/node/bunServerConnectionKey.js': '',
 			'bootstrap-meta.js': 'export const product = {}, pkg = {};',
 			'bootstrap-node.js': 'export function removeGlobalNodeJsModuleLookupPaths() {}',
 			'vs/workbench/api/node/extensionHostProcess.js': "console.log(typeof self, typeof process.kill);",

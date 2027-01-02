@@ -11,7 +11,7 @@ Static publication is an RSCode addition. Upstream `src/vs/platform/extensionMan
 
 ## Release storage
 
-The first candidate is **RSCode Themes** (`rscode.theme`) in optional mode. The repository owner holds the signing key and manages rotation. The public store remains disabled until approval and a successful live install. The owner provisions a new public pin independently of the registry before a rotation, retains the previous signed history for auditing and authenticates a replacement identity separately. Never silently change a pin on existing installations.
+The first candidate is **RSCode Themes** (`rscode.theme`), which every package also ships as a built-in. The repository owner holds the signing key and manages rotation. The public store remains disabled until approval and a successful live install. The owner provisions a new public pin independently of the registry before a rotation, retains the previous signed history for auditing and authenticates a replacement identity separately. Never silently change a pin on existing installations.
 
 GitHub Releases in the project repository is the durable source. Each `registry-<revision>` release contains the signed index and any new VSIX assets named by SHA-256. Mark it as a prerelease with `--latest=false` so editor downloads keep using the editor release. No editor version tag is created. Enable immutable releases or equivalent protections against asset replacement and tag deletion. The deployment job downloads each new asset from GitHub and compares its digest before serving the verified bytes on rscode.app. Clients use the website directly, without GitHub API calls or redirects.
 

@@ -2,6 +2,7 @@
 //! extensions contribute to the Explorer, their items fetched from `ExtHostTreeViews`, drawn as panes.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
 
 use futures::FutureExt;
@@ -11,18 +12,66 @@ use gpui::{AnyElement, AppContext, ClickEvent, Context, Div, FocusHandle, Intera
 use serde_json::{Value, json};
 
 use super::Workbench;
+use super::context_menu::MenuItemArgs;
 use super::hover::{HoverContent, HoverOptions};
 use super::markdown_view::MarkdownStyle;
 use super::opener::{OpenOptions, Target};
+use super::scm_view::ROW_HEIGHT;
 use crate::commands::Outcome;
-use crate::contextkey::Expr;
+use crate::contextkey::{Expr, KeyContext};
 use crate::custom_tree::{Collapsible, CustomTree, DragAndDrop, TreeItem};
 use crate::markdown::MarkdownString;
-use crate::menus::MenuId;
+use crate::menus::{Entry, MenuAction, MenuId, menu_item_actions};
 use crate::notifications::{Node, Severity, parse_linked_text};
 
 #[cfg(test)]
 mod tests;
+
+/// `TreeMenus.filterNonUniversalActions` compares action ids, so two contributions for different `viewItem`
+/// values can supply the same command. Submenus have their own ids, independent of their labels.
+#[derive(PartialEq, Eq, Hash)]
+enum TreeActionId<'a> {
+    Command(&'a str),
+    Submenu(MenuId),
+}
+
+fn tree_action_id(entry: &Entry) -> TreeActionId<'_> {
+    match entry {
+        Entry::Command { id, .. } => TreeActionId::Command(id),
+        Entry::Submenu { submenu, .. } => TreeActionId::Submenu(*submenu),
+    }
+}
+
+/// abstractTree.ts `_onDidChangeActiveNodes`: one active row per guide that can be drawn. A selected
+/// sibling outside the viewport still lights the guide, but a long range need not look up the same
+/// parent in the flat list once per selected child.
+fn active_tree_rows(tree: &CustomTree, rows: &[(&TreeItem, usize)], shown: std::ops::Range<usize>, selected: impl Fn(&TreeItem) -> bool) -> Vec<usize> {
+    let mut guides = HashSet::new();
+    for (item, _) in rows.iter().take(shown.end).skip(shown.start) {
+        let mut parent = item.parent.as_deref();
+        while let Some(handle) = parent {
+            if !guides.insert(handle) {
+                break;
+            }
+            parent = tree.items.get(handle).and_then(|item| item.parent.as_deref());
+        }
+    }
+    let mut active = Vec::new();
+    for (index, &(item, depth)) in rows.iter().enumerate() {
+        if guides.is_empty() {
+            break;
+        }
+        if !selected(item) && tree.focus.as_ref() != Some(&item.handle) {
+            continue;
+        }
+        let shows_children = rows.get(index + 1).is_some_and(|(_, next)| *next > depth);
+        let owner = if shows_children { Some(item.handle.as_str()) } else { item.parent.as_deref() };
+        if owner.is_some_and(|handle| guides.remove(handle)) {
+            active.push(index);
+        }
+    }
+    active
+}
 
 /// A tree or webview view of `contributes.views`.
 pub(super) struct ContributedView {
@@ -68,7 +117,7 @@ pub(super) struct TreeViews {
 #[derive(Clone)]
 pub(super) struct DraggedTreeItems {
     view: &'static str,
-    handles: Vec<String>,
+    handles: Rc<Vec<String>>,
     /// The source controller's `dragMimeTypes`, set empty on the drag (`addExtensionProvidedTransferTypes`).
     drag_mime_types: Vec<String>,
     uuid: String,
@@ -329,19 +378,17 @@ impl Workbench {
                     Some(items) => tree.refresh(items),
                     None => vec![None],
                 };
-                // treeView.ts `refresh`: the tree is created when its view is visible; before that nothing is fetched.
+                if parents.contains(&None) {
+                    tree.to_refresh = vec![None];
+                } else if tree.to_refresh.is_empty() {
+                    tree.to_refresh = parents;
+                } else if !tree.to_refresh.contains(&None) {
+                    tree.to_refresh.extend(parents);
+                    tree.to_refresh.sort_unstable();
+                    tree.to_refresh.dedup();
+                }
                 if self.tree_views.visible.contains(&id) {
-                    self.invalidate_tree_children(&id, parents);
                     self.fetch_missing_children(cx);
-                } else {
-                    // treeView.ts `refresh` on a hidden view: the parents wait in `elementsToRefresh` and are fetched
-                    // when the tree shows again (`sync_tree_views`).
-                    let tree = self.tree_views.trees.get_mut(&id).expect("the tree was found at the top of this arm");
-                    for parent in parents {
-                        if !tree.to_refresh.contains(&parent) {
-                            tree.to_refresh.push(parent);
-                        }
-                    }
                 }
                 cx.notify();
             }
@@ -404,7 +451,7 @@ impl Workbench {
                         to_expand.iter().flat_map(|parent| tree.children.get(parent).cloned().unwrap_or_default()).collect::<Vec<String>>()
                     });
                     let Ok(next) = next else { break };
-                    if level == 0 {
+                    if level == 0 && !next.is_empty() {
                         let _ = workbench.update_in(cx, |workbench, window, cx| workbench.select_tree_item(&id, &handle, select, focus, window, cx));
                     }
                     level += 1;
@@ -443,7 +490,7 @@ impl Workbench {
     fn select_tree_item(&mut self, id: &str, handle: &str, select: bool, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let tree = self.tree_views.trees.get_mut(id).expect("revealed in a known tree");
         if select {
-            tree.selection = vec![handle.to_owned()];
+            tree.selection = Rc::new(vec![handle.to_owned()]);
         }
         tree.focus = Some(handle.to_owned());
         self.host.send("ExtHostTreeViews", "$setSelectionAndFocus", vec![json!(id), json!(tree.selection), json!(handle)]);
@@ -462,8 +509,9 @@ impl Workbench {
         };
         for key in &keys {
             tree.fetch_failed.remove(key);
+            // A reveal can request this parent while an expansion is already in flight.
+            *tree.fetching.entry(key.clone()).or_default() += 1;
         }
-        tree.fetching.extend(keys.iter().cloned());
         let reply = self.host.call("ExtHostTreeViews", "$getChildren", vec![json!(id), json!(parents)]);
         cx.spawn(async move |workbench, cx| {
             let groups = match reply.await {
@@ -483,7 +531,10 @@ impl Workbench {
                 }
                 let Some(tree) = workbench.tree_views.trees.get_mut(&id) else { return };
                 for key in &keys {
-                    tree.fetching.remove(key);
+                    if let Some(pending) = tree.fetching.get_mut(key) {
+                        *pending -= 1;
+                        if *pending == 0 { tree.fetching.remove(key); }
+                    }
                 }
                 // treeView.ts `TreeDataSource.getChildren`: a rejected fetch leaves the element unresolved, with no
                 // children of its own, and the next refresh or show of the view asks for them again.
@@ -508,6 +559,9 @@ impl Workbench {
                 }
                 let mut checked = Vec::new();
                 for (key, items) in keys.iter().zip(children) {
+                    if key.as_ref().is_some_and(|handle| !tree.items.contains_key(handle)) {
+                        continue; // A refresh removed this parent while the batch was in flight.
+                    }
                     checked.extend(tree.set_children(key.as_deref(), items));
                 }
                 for message in errors {
@@ -534,14 +588,10 @@ impl Workbench {
     /// treeView.ts `refresh`: drops what the parents hold, so the next `fetch_missing_children` asks for it again.
     /// `has_roots` stays as it is until the new roots arrive, so a tree that has items does not flash its welcome
     /// content while it refreshes.
-    fn invalidate_tree_children(&mut self, id: &str, parents: Vec<Option<String>>) {
-        let Some(tree) = self.tree_views.trees.get_mut(id) else { return };
-        for parent in parents {
+    fn invalidate_tree_children(tree: &mut CustomTree) {
+        for parent in std::mem::take(&mut tree.to_refresh) {
             tree.fetch_failed.remove(&parent);
-            match parent {
-                None => tree.roots = None,
-                Some(parent) => drop(tree.children.remove(&parent)),
-            }
+            tree.invalidate_children(parent.as_deref());
         }
     }
 
@@ -549,16 +599,24 @@ impl Workbench {
     fn fetch_missing_children(&mut self, cx: &mut Context<Self>) {
         let visible: Vec<String> = self.tree_views.visible.iter().cloned().collect();
         for id in visible {
-            let Some(tree) = self.tree_views.trees.get(&id).filter(|tree| tree.has_provider) else { continue };
-            if tree.roots.is_none() {
-                if !tree.fetch_failed.contains(&None) {
-                    drop(self.fetch_roots(&id, cx));
+            let Some(tree) = self.tree_views.trees.get_mut(&id).filter(|tree| tree.has_provider) else { continue };
+            // treeView.ts `refresh` waits for the previous refresh. An older batch for a reused parent
+            // handle must finish before we ask for its replacement.
+            if !tree.to_refresh.is_empty() {
+                if !tree.fetching.is_empty() {
+                    continue;
                 }
+                Self::invalidate_tree_children(tree);
+            }
+            if tree.roots.is_none() && !tree.fetch_failed.contains(&None) {
+                drop(self.fetch_roots(&id, cx));
                 continue;
             }
-            let missing: Vec<String> = tree.missing_children().into_iter().map(Some).filter(|handle| !tree.fetching.contains(handle) && !tree.fetch_failed.contains(handle)).flatten().collect();
+            let missing: Vec<String> = tree.missing_children().into_iter().map(Some).filter(|handle| !tree.fetching.contains_key(handle) && !tree.fetch_failed.contains(handle)).flatten().collect();
             if !missing.is_empty() {
                 self.fetch_tree_children(id, Some(missing), cx).detach();
+            } else if let Some(last_active) = tree.finish_refresh() {
+                self.host.send("ExtHostTreeViews", "$setSelectionAndFocus", vec![json!(id), json!(tree.selection), json!(last_active)]);
             }
         }
     }
@@ -582,10 +640,6 @@ impl Workbench {
                     tree.fetch_failed.clear();
                 }
                 drop(self.host.activate_by_event(&format!("onView:{id}")));
-                // treeView.ts: the shown tree runs the refreshes `elementsToRefresh` held while it was hidden, which
-                // `fetch_missing_children` below fetches.
-                let waiting = self.tree_views.trees.get_mut(id).map(|tree| std::mem::take(&mut tree.to_refresh)).unwrap_or_default();
-                self.invalidate_tree_children(id, waiting);
             } else {
                 self.tree_views.visible.remove(id);
             }
@@ -594,6 +648,24 @@ impl Workbench {
             }
         }
         self.fetch_missing_children(cx);
+    }
+
+    /// The most height the list of view `id` has in this frame. Only the side bar always lays out its panes first: a panel
+    /// draws a lone view without (`panel_container_content`), whose last pane layout may be smaller than the list.
+    pub(super) fn view_list_height(&self, id: &str, window: &Window) -> f32 {
+        let part = self.movable_view(id).map(|view| self.container_location(self.view_container(&view)));
+        if part == Some(super::layout::Part::SideBar) { self.pane_body_height(id, window) } else { f32::from(window.viewport_size().height) }
+    }
+
+    /// listView.ts `getRenderRange`: which of the `count` rows of `ROW_HEIGHT` to build in list `list` of view `id`, with
+    /// `above` of other content over them.
+    pub(super) fn rows_in_view(&self, list: &'static str, id: &str, above: f32, count: usize, window: &Window) -> std::ops::Range<usize> {
+        let height = self.view_list_height(id, window);
+        let view = self.list_view_range(list, height);
+        // A list that lost rows stays scrolled past its end until it is laid out, so its last page is built too.
+        let start = (view.start - above).min(count as f32 * ROW_HEIGHT - height);
+        let first = (start / ROW_HEIGHT).max(0.) as usize;
+        first.min(count)..((view.end / ROW_HEIGHT).ceil() as usize).min(count)
     }
 
     /// The pane of a contributed view: its title (the view's `name`, or `TreeView.title`), title actions, message
@@ -605,8 +677,14 @@ impl Workbench {
             return self.webview_view_pane(id, name, window, cx);
         }
         let focus = self.tree_views.focus[id].clone();
-        let empty = CustomTree::default();
-        let tree = self.tree_views.trees.get(id).unwrap_or(&empty);
+        let empty;
+        let tree = match self.tree_views.trees.get(id) {
+            Some(tree) => tree,
+            None => {
+                empty = CustomTree::default();
+                &empty
+            }
+        };
         let title = tree.title.clone().unwrap_or(name);
         let foreground = self.foreground_or("sideBar.foreground");
         let mut context = self.key_context(window);
@@ -631,13 +709,27 @@ impl Workbench {
         let controller = tree.drag_and_drop.clone();
         let tree_rows = tree.rows();
         let depths: Vec<usize> = tree_rows.iter().map(|(_, depth)| depth + 1).collect();
-        let active: Vec<usize> = tree_rows.iter().enumerate().filter(|(_, (item, _))| tree.selection.contains(&item.handle) || tree.focus.as_ref() == Some(&item.handle)).map(|(index, _)| index).collect();
+        // The message scrolls with the rows. When its height changes, `list_scroll_layer` draws again.
+        let message_height = message.as_ref().and_then(|_| self.scrollable_handle(id).bounds_for_item(0)).map_or(0., |bounds| f32::from(bounds.size.height));
+        let count = tree_rows.len();
+        let shown = self.rows_in_view(id, id, message_height, count, window);
+        let selected = (tree.selection.len() > 1).then(|| tree.selection.iter().map(String::as_str).collect::<HashSet<_>>());
+        let is_selected = |item: &TreeItem| match &selected {
+            Some(handles) => handles.contains(item.handle.as_str()),
+            None => tree.selection.first() == Some(&item.handle),
+        };
+        let active = if tree.selection.is_empty() && tree.focus.is_none() {
+            Vec::new()
+        } else {
+            active_tree_rows(tree, &tree_rows, shown.clone(), is_selected)
+        };
         let group = gpui::SharedString::from(format!("tree-body-{id}"));
         let guides = self.tree_guides_in_group(group.clone(), depths, &active);
+        let space = |rows: usize| (rows > 0).then(|| div().h(px(rows as f32 * ROW_HEIGHT)).flex_none());
         // `.monaco-tl-row` starts at the 4px row margin, its guides 16px further (TreeGuides adds 3px to the inset).
-        let rows: Vec<AnyElement> = tree_rows.into_iter().enumerate().map(|(index, (item, depth))| div().relative().child(self.tree_row(id, tree, item, depth, index, focused, window, cx)).children(guides.row(index, 4.)).into_any_element()).collect();
+        let rows: Vec<AnyElement> = tree_rows.into_iter().enumerate().take(shown.end).skip(shown.start).map(|(index, (item, depth))| div().relative().child(self.tree_row(id, tree, item, depth, index, focused, is_selected(item), &context, cx)).children(guides.row(index, 4.)).into_any_element()).collect();
         // treeView.ts `updateContentAreas`: a message over an empty tree makes the view's node the focus target, outlined.
-        let outlined = focused && message.is_some() && rows.is_empty();
+        let outlined = focused && message.is_some() && count == 0;
         let body = div()
             .id(id)
             .group(group)
@@ -646,7 +738,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .children(message)
+            .children(space(shown.start))
             .children(rows)
+            .children(space(count - shown.end))
             .when(outlined, |body| body.child(self.focus_outline().debug_selector(move || format!("tree-view-outline-{id}"))))
             .can_drop(move |dragged, _, _| dragged.downcast_ref::<DraggedTreeItems>().is_some_and(|dragged| accepts_drop(id, controller.as_ref(), dragged)))
             .on_drop(cx.listener(move |workbench, dragged: &DraggedTreeItems, _, cx| workbench.drop_tree_items(id, None, dragged, cx)));
@@ -722,18 +816,14 @@ impl Workbench {
             })
     }
 
-    fn tree_row(&self, id: &'static str, tree: &CustomTree, item: &TreeItem, depth: usize, index: usize, focused: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn tree_row(&self, id: &'static str, tree: &CustomTree, item: &TreeItem, depth: usize, index: usize, focused: bool, selected: bool, context: &crate::contextkey::KeyContext, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let foreground = self.foreground_or("sideBar.foreground");
         let handle = item.handle.clone();
-        let selected = tree.selection.contains(&handle);
         let is_focus = focused && tree.focus.as_ref() == Some(&handle);
         let expanded = tree.expanded.contains(&handle);
-        let mut context = self.key_context(window);
-        context.insert("view".into(), json!(id));
+        let mut context = context.clone();
         context.insert("viewItem".into(), item.dto["contextValue"].clone());
-        // treeView.ts `TreeViewItemHandleArg`, revived by the host into the extension's element.
-        let args = vec![json!({ "$treeViewId": id, "$treeItemHandle": handle })];
-        let actions = self.inline_actions(MenuId::ViewItemContext, None, &context, args.clone(), foreground, cx);
+        let actions = self.inline_actions(MenuId::ViewItemContext, None, &context, Self::tree_item_args(id, &handle), foreground, cx);
         let row_id = gpui::SharedString::from(format!("tree-{id}-{handle}"));
         let twistie = match (item.collapsible, expanded) {
             (Collapsible::None, _) => div().size(px(16.)).flex_none(),
@@ -754,13 +844,11 @@ impl Workbench {
         let label = self.tree_item_label(item);
         // `description: true`: the resource's folder as the label service shows it, relative to the workspace.
         let description = match item.dto["description"] {
-            Value::Bool(true) => super::host_requests::uri_parts(&item.dto["resourceUri"]).ok().and_then(|(_, path)| path.parent().map(|folder| crate::quick_input::path_label(folder, self.workspace()))),
+            Value::Bool(true) => resource_path(&item.dto["resourceUri"]).and_then(|path| path.parent().map(|folder| crate::quick_input::path_label(folder, self.workspace()))),
             _ => item.description(),
         };
         let clicked = handle.clone();
-        let context_menu = context.clone();
-        let menu_args = args.clone();
-        let dragged = self.tree_items_drag(id, tree, item);
+        let dragged = self.tree_items_drag(id, tree, item, selected);
         let workbench = cx.entity().downgrade();
         let controller = tree.drag_and_drop.clone();
         let can_drop = controller.clone();
@@ -784,7 +872,7 @@ impl Workbench {
             }))
             .group(row_id.clone())
             .relative()
-            .h(px(22.))
+            .h(px(ROW_HEIGHT))
             .mx(px(self.pane_row_inset()))
             .pl(px(11. + self.tree_indent() * depth as f32))
             .pr(px(12.))
@@ -804,9 +892,10 @@ impl Workbench {
             .child(div().min_w_0().truncate().when(item.strikethrough(), |label| label.line_through()).child(label))
             .children(description.map(|description| super::icon_label::label_description().flex_1().min_w_0().truncate().opacity(0.7).child(description)))
             .child(div().flex_none().ml_auto().invisible().group_hover(row_id, |actions| actions.visible()).when(selected || is_focus, |actions| actions.visible()).child(actions))
-            .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| workbench.tree_item_clicked(id, &clicked, window, cx)))
+            .on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.tree_item_clicked(id, &clicked, event.modifiers(), window, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
-                workbench.show_context_menu(MenuId::ViewItemContext, &context_menu, gpui::Bounds::new(event.position, Default::default()), menu_args.clone(), window, cx);
+                cx.stop_propagation();
+                workbench.show_tree_item_menu(id, &handle, gpui::Bounds::new(event.position, Default::default()), window, cx);
             }))
     }
 
@@ -829,7 +918,7 @@ impl Workbench {
     }
 
     fn tree_item_icon(&self, item: &TreeItem, foreground: gpui::Rgba) -> Option<Div> {
-        let resource = super::host_requests::uri_parts(&item.dto["resourceUri"]).ok().map(|(_, path)| path);
+        let resource = resource_path(&item.dto["resourceUri"]);
         match item.theme_icon() {
             Some("file" | "folder") | None if item.dto["icon"].is_null() => {
                 // a `folder` or `file` theme icon without a resource (a group of servers) is the codicon.
@@ -848,7 +937,15 @@ impl Workbench {
 
     /// treeView.ts: a click selects the item, then runs its command (`resolveCommand` asks the host first when the
     /// item has none); an item without a command or a checkbox toggles (`expandOnlyOnTwistieClick`).
-    fn tree_item_clicked(&mut self, id: &'static str, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn tree_item_clicked(&mut self, id: &'static str, handle: &str, modifiers: gpui::Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+        // A refresh may have invalidated this row since the previous frame.
+        let Some(tree) = self.tree_views.trees.get(id).filter(|tree| tree.items.contains_key(handle)) else { return };
+        // listWidget.ts `isSelectionChangeEvent`: with `canSelectMany`, a modified click only changes the selection.
+        if tree.can_select_many && (modifiers.shift || self.list_click_mode().multi_select(modifiers)) {
+            self.tree_views.trees.get_mut(id).expect("a drawn row's tree").change_selection(handle, modifiers.shift);
+            self.select_tree_item(id, handle, false, true, window, cx);
+            return;
+        }
         self.select_clicked_tree_item(id, handle, window, cx);
         let tree = &self.tree_views.trees[id];
         let item = &tree.items[handle];
@@ -871,14 +968,74 @@ impl Workbench {
     }
 
     fn select_clicked_tree_item(&mut self, id: &'static str, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.tree_views.focus.get(id).cloned() {
-            window.focus(&focus, cx);
+        self.tree_views.trees.get_mut(id).expect("a drawn row's tree").anchor = Some(handle.to_owned());
+        self.select_tree_item(id, handle, true, true, window, cx);
+    }
+
+    /// treeView.ts `onContextMenu`: focus the clicked row without replacing the selection.
+    fn show_tree_item_menu(&mut self, id: &str, handle: &str, anchor: gpui::Bounds<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree_views.trees.get(id).filter(|tree| tree.items.contains_key(handle)) else { return };
+        if tree.focus.as_deref() != Some(handle) {
+            self.select_tree_item(id, handle, false, true, window, cx);
         }
-        let tree = self.tree_views.trees.get_mut(id).expect("a drawn row's tree");
-        tree.selection = vec![handle.to_owned()];
-        tree.focus = Some(handle.to_owned());
-        self.host.send("ExtHostTreeViews", "$setSelectionAndFocus", vec![json!(id), json!([handle]), json!(handle)]);
-        cx.notify();
+        let tree = &self.tree_views.trees[id];
+        let mut context = self.key_context(window);
+        context.insert("view".into(), json!(id));
+        let actions = self.tree_item_context_actions(tree, &tree.items[handle], &mut context);
+        self.show_menu_item_actions(actions, &context, anchor, Self::tree_item_args(id, handle), window, cx);
+    }
+
+    /// treeView.ts `TreeMenus.getResourceContextActions`: intersect secondary action ids, keeping the first
+    /// item's order and groups. Only `viewItem` varies, so each distinct context value needs one pass.
+    fn tree_item_context_actions(&self, tree: &CustomTree, item: &TreeItem, context: &mut KeyContext) -> Vec<MenuAction> {
+        let mut items = tree.action_items(item);
+        let first = items.next().expect("a drawn item belongs to the tree");
+        let mut seen = HashSet::new();
+        let mut common: Option<HashSet<TreeActionId<'_>>> = None;
+        let menu = MenuId::ViewItemContext;
+        let inline = super::menu_hide::primary_group(menu);
+        let secondary = self.menus.iter().filter(|entry| entry.menu == menu && entry.group != inline);
+        for item in items {
+            let value = &item.dto["contextValue"];
+            if value == &first.dto["contextValue"] || !seen.insert(value.as_str()) {
+                continue;
+            }
+            context.insert("viewItem".into(), value.clone());
+            let ids: HashSet<_> = secondary.clone()
+                .filter(|entry| entry.when.as_ref().is_none_or(|when| when.evaluate(context)))
+                .filter(|entry| match &entry.entry {
+                    Entry::Command { .. } => true,
+                    Entry::Submenu { submenu, .. } => !crate::menus::menu_actions(&self.menus, *submenu, context).is_empty(),
+                })
+                .map(|entry| tree_action_id(&entry.entry))
+                .collect();
+            match &mut common {
+                Some(common) => common.retain(|id| ids.contains(id)),
+                None => common = Some(ids),
+            }
+            if common.as_ref().is_some_and(HashSet::is_empty) {
+                return Vec::new();
+            }
+        }
+        context.insert("viewItem".into(), first.dto["contextValue"].clone());
+        menu_item_actions(&self.menus, menu, context, |entry| entry.group != inline && common.as_ref().is_none_or(|ids| ids.contains(&tree_action_id(&entry.entry))))
+    }
+
+    /// `TreeViewItemHandleArg`, revived by the host into the extension's element.
+    fn tree_item_args(id: &str, handle: &str) -> MenuItemArgs {
+        MenuItemArgs { values: vec![json!({ "$treeViewId": id, "$treeItemHandle": handle })], expand: Some(Self::append_tree_selection) }
+    }
+
+    /// treeView.ts `MultipleSelectionActionRunner.runAction`: read the selection when a menu action runs.
+    fn append_tree_selection(&self, args: &mut Vec<Value>) {
+        let [arg] = args.as_slice() else { return };
+        let (Some(id), Some(handle)) = (arg["$treeViewId"].as_str(), arg["$treeItemHandle"].as_str()) else { return };
+        let Some(tree) = self.tree_views.trees.get(id).filter(|tree| tree.selection.len() > 1) else { return };
+        let Some(item) = tree.items.get(handle) else { return };
+        let selected: Vec<_> = tree.action_items(item).map(|item| json!({ "$treeViewId": id, "$treeItemHandle": item.handle })).collect();
+        if selected.len() > 1 {
+            args.push(Value::Array(selected));
+        }
     }
 
     fn run_tree_item_command(&mut self, id: &'static str, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -974,9 +1131,9 @@ impl Workbench {
     /// checkbox.ts `setCheckbox` then mainThreadTreeViews.ts `$changeCheckboxState`; the list still selects the row,
     /// while `onDidOpen` skips the command of a click on the checkbox.
     fn tree_checkbox_clicked(&mut self, id: &'static str, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let tree = self.tree_views.trees.get_mut(id).expect("a drawn checkbox's tree");
-        let checked = tree.items[handle].checked() != Some(true);
-        let changed = tree.set_checked(handle, checked);
+        let Some(tree) = self.tree_views.trees.get_mut(id) else { return };
+        let Some(checked) = tree.items.get(handle).and_then(TreeItem::checked) else { return };
+        let changed = tree.set_checked(handle, !checked);
         self.send_checkbox_states(id, &changed);
         self.select_clicked_tree_item(id, handle, window, cx);
     }
@@ -989,11 +1146,11 @@ impl Workbench {
 
     /// `onDragStart`: the selection when it holds the item, else the item, from a view whose extension handles drags
     /// or drops (`getDragURI`); the drag image shows `getDragLabel`.
-    fn tree_items_drag(&self, id: &'static str, tree: &CustomTree, item: &TreeItem) -> Option<DraggedTreeItems> {
+    fn tree_items_drag(&self, id: &'static str, tree: &CustomTree, item: &TreeItem, selected: bool) -> Option<DraggedTreeItems> {
         let controller = tree.drag_and_drop.as_ref()?;
-        let handles = match tree.selection.contains(&item.handle) {
+        let handles = match selected {
             true => tree.selection.clone(),
-            false => vec![item.handle.clone()],
+            false => Rc::new(vec![item.handle.clone()]),
         };
         let label = match handles.len() {
             1 => item.label(),
@@ -1054,7 +1211,7 @@ impl Workbench {
     }
 
     fn toggle_tree_item(&mut self, id: &'static str, handle: &str, cx: &mut Context<Self>) {
-        let tree = self.tree_views.trees.get_mut(id).expect("a drawn row's tree");
+        let Some(tree) = self.tree_views.trees.get_mut(id).filter(|tree| tree.items.contains_key(handle)) else { return };
         let expanded = !tree.expanded.remove(handle);
         if expanded {
             tree.expanded.insert(handle.to_owned());
@@ -1063,6 +1220,20 @@ impl Workbench {
         self.fetch_missing_children(cx);
         cx.notify();
     }
+}
+
+/// The path of an item's resource as its icon and its folder read it (getIconClasses.ts, resources.ts `dirname`): the
+/// URI's path, without the query and the fragment a model's path keeps (`uri_parts`).
+fn resource_path(uri: &Value) -> Option<std::path::PathBuf> {
+    let (scheme, path) = super::host_requests::uri_parts(uri).ok()?;
+    if scheme == "file" {
+        return Some(path);
+    }
+    let part = |key: &str| uri[key].as_str().unwrap_or_default();
+    Some(match (part("authority"), part("path")) {
+        ("", path) => path.into(),
+        (authority, path) => format!("//{authority}{path}").into(),
+    })
 }
 
 /// The file an icon URI (`UriComponents`) names: a file URI's `path` is `/c:/dir/icon.svg` on Windows, not a path the

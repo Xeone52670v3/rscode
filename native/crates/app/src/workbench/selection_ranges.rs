@@ -19,7 +19,7 @@ const REGISTER: &str = "$registerSelectionRangeProvider";
 
 impl Workbench {
     pub(super) fn register_selection_ranges(&mut self) {
-        self.commands.register("_executeSelectionRangeProvider", |workbench, args, _, cx| workbench.execute_selection_range_provider(&args, cx));
+        self.register_model_command("_executeSelectionRangeProvider", |workbench, args, cx| workbench.execute_selection_range_provider(&args, cx));
     }
 
     /// `run` with providers: `None` when the model has none, so the bracket ranges apply at once.

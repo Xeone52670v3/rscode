@@ -324,6 +324,19 @@ pub struct InputLook {
     pub focused: bool,
 }
 
+/// Reading the clipboard can block on another application. Only Paste needs its contents.
+fn input_paste_text(id: InputId, command: &str, read: impl FnOnce() -> Option<gpui::ClipboardItem>) -> Option<String> {
+    if command != "editor.action.clipboardPasteAction" {
+        return None;
+    }
+    let text = read().and_then(|item| item.text()).unwrap_or_default();
+    // The find widget's textareas and the SCM input editor keep line breaks.
+    Some(match id {
+        InputId::Find | InputId::Replace | InputId::ScmInput => super::find_widget::textarea_value(&text),
+        _ => text.replace(['\r', '\n'], ""),
+    })
+}
+
 /// What Chromium does with Ctrl and a caret or delete key in an `<input>` off macOS: by words, and Home and End to the
 /// value's ends. macOS has these on Option and Cmd, which `input_key_down` takes.
 fn ctrl_edit(key: &str, modifiers: Modifiers) -> Option<Box<dyn FnOnce(&mut InputBox)>> {
@@ -716,16 +729,14 @@ impl Workbench {
             "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" => cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected)),
             _ => {}
         }
-        let pasted = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        if let Some(text) = input_paste_text(id, command, || cx.read_from_clipboard()) {
+            return Some(self.edit_input_box(id, window, cx, |input| input.insert(None, &text)));
+        }
         Some(self.edit_input_box(id, window, cx, |input| match command {
             "undo" => input.undo(false),
             "redo" => input.undo(true),
             "editor.action.selectAll" => input.select_all(),
             "editor.action.clipboardCutAction" => input.insert(None, ""),
-            // The find widget's textareas and the SCM input editor keep the line breaks of what is pasted, a
-            // single-line input drops them.
-            "editor.action.clipboardPasteAction" if matches!(id, InputId::Find | InputId::Replace | InputId::ScmInput) => input.insert(None, &super::find_widget::textarea_value(&pasted)),
-            "editor.action.clipboardPasteAction" => input.insert(None, &pasted.replace(['\r', '\n'], "")),
             _ => {}
         }))
     }
@@ -893,7 +904,11 @@ impl Workbench {
 
     /// A press in the input text puts the caret there; a double press selects the word, a triple one all.
     fn input_mouse_down(&mut self, id: InputId, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.input_focus(id).clone(), cx);
+        if id == InputId::QuickInput {
+            self.focus_quick_input(window, cx);
+        } else {
+            window.focus(&self.input_focus(id).clone(), cx);
+        }
         // A click in the quick input box moves the DOM focus there from the list.
         if let (InputId::QuickInput, Some(input)) = (id, self.quick_inputs.current_mut()) {
             input.list_focused = false;
@@ -1401,6 +1416,18 @@ pub fn utf16_to_chars(text: &str, offset: usize) -> usize {
 
 pub fn chars_to_utf16(text: &str, chars: usize) -> usize {
     text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+#[test]
+fn only_paste_reads_the_input_clipboard() {
+    for command in ["editor.action.selectAll", "undo", "redo", "editor.action.clipboardCopyAction", "editor.action.clipboardCutAction"] {
+        assert_eq!(input_paste_text(InputId::QuickInput, command, || panic!("{command} read the clipboard")), None);
+    }
+    let paste = |id| input_paste_text(id, "editor.action.clipboardPasteAction", || Some(gpui::ClipboardItem::new_string("a\r\nb\rc\nd".into())));
+    assert_eq!(paste(InputId::QuickInput).as_deref(), Some("abcd"));
+    for id in [InputId::Find, InputId::Replace, InputId::ScmInput] {
+        assert_eq!(paste(id).as_deref(), Some("a\nb\nc\nd"));
+    }
 }
 
 #[cfg(test)]

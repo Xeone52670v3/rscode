@@ -96,6 +96,21 @@ fn writes_into_the_profile_keeping_what_it_has() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn a_settings_json_without_an_object_is_an_error_and_stays_as_it_is() {
+    let root = std::env::temp_dir().join(format!("app-settings-import-not-an-object-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("settings.json"), "[]").unwrap();
+    let configuration = config::service::Settings::load(config::registry::Registry::core(), root.join("User"), None).configuration;
+    let target = Target { settings: &root.join("settings.json"), keybindings: &root.join("keybindings.json"), snippets_home: &root.join("snippets") };
+
+    let import = Import { settings: Map::from_iter([("editor.fontSize".to_string(), json!(12))]), ..Import::default() };
+    assert_eq!(write(&import, &target, &configuration), Err("Can not add index to parent of type array".into()));
+    assert_eq!(std::fs::read_to_string(root.join("settings.json")).unwrap(), "[]");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A profile without keybindings gets `keybindings.json` as the user wrote it: its comments stay.
 #[test]
 fn an_empty_profile_takes_keybindings_json_with_its_comments() {

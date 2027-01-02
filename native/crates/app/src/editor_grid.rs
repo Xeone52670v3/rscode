@@ -319,6 +319,18 @@ impl EditorGrid {
         self.maximized.is_some()
     }
 
+    /// editorPart.ts `doRestoreGroup`: reveal a hidden group and expand one at its minimum size.
+    /// Showing the maximized group itself keeps it maximized.
+    pub fn restore_group(&mut self, group: u32) {
+        if self.maximized == Some(group) {
+            return;
+        }
+        self.restore();
+        if self.bounds().iter().any(|(id, rect)| *id == group && (rect.width == MIN_WIDTH || rect.height == MIN_HEIGHT)) {
+            self.expand(group);
+        }
+    }
+
     /// arrangeGroups EXPAND (gridview.ts `expandView`): each ancestor gives the group's side all it can.
     pub fn expand(&mut self, group: u32) {
         self.restore();
@@ -925,6 +937,29 @@ mod tests {
         grid.add_group(2, Direction::Right, 5, SplitSizing::Split);
         assert!(!grid.is_maximized());
         assert_eq!(grid.groups(), [1, 2, 5, 3, 4]);
+    }
+
+    #[test]
+    fn restore_group_reveals_only_hidden_or_minimized_groups() {
+        let mut grid = three_columns();
+        drag_first_sash_to(&mut grid, 700.);
+        let before = grid.bounds();
+        grid.maximize(1);
+        grid.restore_group(1);
+        assert!(grid.is_maximized());
+        grid.restore_group(2);
+        assert!(!grid.is_maximized());
+        assert_eq!(grid.bounds(), before);
+        grid.restore_group(3);
+        assert_eq!(grid.bounds(), before);
+
+        grid.expand(1);
+        grid.restore_group(2);
+        assert!(grid.is_expanded(2));
+        grid.add_group(2, Direction::Down, 4, SplitSizing::Distribute);
+        grid.expand(2);
+        grid.restore_group(4);
+        assert!(grid.is_expanded(4));
     }
 
     #[test]

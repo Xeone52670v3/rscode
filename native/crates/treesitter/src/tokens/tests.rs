@@ -303,3 +303,131 @@ fn a_range_marked_for_refresh_is_stale_until_tokens_replace_it() {
     assert!(!tokens.range_has_tokens(8, 9, TokenQuality::Accurate));
     assert!(tokens.range_has_tokens(10, 14, TokenQuality::Accurate));
 }
+
+#[test]
+fn multi_byte_replacements_leave_only_char_boundary_tokens() {
+    let assert_char_boundaries = |tokens: &TreeSitterTokens, text: &str, label: &str| {
+        let raw = tokens.get_tokens(0, text.len());
+        let mut last = 0;
+        for pair in raw.chunks_exact(2) {
+            let end = pair[0] as usize;
+            assert!(
+                text.is_char_boundary(end),
+                "{label}: token end {end} is not a char boundary in {text:?} (raw: {raw:?})"
+            );
+            assert!(end >= last && end <= text.len(), "{label}: invalid end {end}");
+            last = end;
+        }
+        assert_eq!(last, text.len(), "{label}: tokens must cover the whole text");
+    };
+
+    let init = |lens: &[usize]| {
+        let total: usize = lens.iter().sum();
+        let mut tokens = TreeSitterTokens::new(total, 1, 0);
+        let mut offset = 0;
+        let updates: Vec<_> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &length)| {
+                let u = TokenUpdate {
+                    start_offset_inclusive: offset,
+                    length,
+                    token: (i + 1) as u32,
+                };
+                offset += length;
+                u
+            })
+            .collect();
+        tokens.update_tokens_in_store(
+            1,
+            &[TokensUpdate {
+                old_range_length: None,
+                new_tokens: updates,
+            }],
+            TokenQuality::Accurate,
+        );
+        tokens
+    };
+
+    // Equal-length replacement: "f(" (2 bytes, tokens [0..1, 1..2]) -> "é" (2 bytes, 1 char).
+    let mut equal = init(&[1, 1]);
+    equal.handle_content_changed(
+        &[ContentChange {
+            range: TextRange::new(Point::new(0, 0), Point::new(0, 2)),
+            range_offset: 0,
+            range_length: 2,
+            text: "é".to_owned(),
+        }],
+        2,
+        "é".len(),
+    );
+    assert_char_boundaries(&equal, "é", "equal-length f( -> é");
+    assert!(!equal.has_tokens(Some((0, "é".len()))));
+
+    // Grow replacement: "f(" (2 bytes, [0..1, 1..2]) -> "😀" (4 bytes, 1 char).
+    let mut grow = init(&[1, 1]);
+    grow.handle_content_changed(
+        &[ContentChange {
+            range: TextRange::new(Point::new(0, 0), Point::new(0, 2)),
+            range_offset: 0,
+            range_length: 2,
+            text: "😀".to_owned(),
+        }],
+        2,
+        "😀".len(),
+    );
+    assert_char_boundaries(&grow, "😀", "grow f( -> 😀");
+
+    // Shrink replacement: "f((" (3 bytes, [0..1, 1..2, 2..3]) -> "é" (2 bytes, 1 char).
+    let mut shrink = init(&[1, 1, 1]);
+    shrink.handle_content_changed(
+        &[ContentChange {
+            range: TextRange::new(Point::new(0, 0), Point::new(0, 3)),
+            range_offset: 0,
+            range_length: 3,
+            text: "é".to_owned(),
+        }],
+        2,
+        "é".len(),
+    );
+    assert_char_boundaries(&shrink, "é", "shrink f(( -> é");
+
+    // Multi-line replacement: "f(\ng)" (5 bytes, [0..1, 1..2, 2..3, 3..4, 4..5]) -> "fé)" (4 bytes).
+    let mut multiline = init(&[1, 1, 1, 1, 1]);
+    multiline.handle_content_changed(
+        &[ContentChange {
+            range: TextRange::new(Point::new(0, 1), Point::new(1, 1)),
+            range_offset: 1,
+            range_length: 3,
+            text: "é".to_owned(),
+        }],
+        2,
+        "fé)".len(),
+    );
+    assert_char_boundaries(&multiline, "fé)", "multiline f(\\ng) -> fé)");
+
+    // Pure multi-byte insert and delete on "f(" -> "f😀(" -> "f(".
+    let mut insert_delete = init(&[1, 1]);
+    insert_delete.handle_content_changed(
+        &[ContentChange {
+            range: TextRange::new(Point::new(0, 1), Point::new(0, 1)),
+            range_offset: 1,
+            range_length: 0,
+            text: "😀".to_owned(),
+        }],
+        2,
+        "f😀(".len(),
+    );
+    assert_char_boundaries(&insert_delete, "f😀(", "insert 😀");
+    insert_delete.handle_content_changed(
+        &[ContentChange {
+            range: TextRange::new(Point::new(0, 1), Point::new(0, 5)),
+            range_offset: 1,
+            range_length: 4,
+            text: String::new(),
+        }],
+        3,
+        "f(".len(),
+    );
+    assert_char_boundaries(&insert_delete, "f(", "delete 😀");
+}

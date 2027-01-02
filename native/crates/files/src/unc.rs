@@ -114,11 +114,34 @@ pub fn provider_message(error: &std::io::Error) -> String {
     format!("{error}. Please update the 'security.allowedUNCHosts' setting if you want to allow this host.")
 }
 
+/// Extended-length local Windows paths (`\\?\C:\...`, `\\?\Volume{...}`) produced by `std::fs::canonicalize`
+/// or `fs.realpathSync.native`: local disk paths, not network UNC shares, and without `..` traversal components.
+fn is_extended_local_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return false;
+    };
+    if rest.split('\\').any(|segment| segment == "..") {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes.len() == 2 || bytes[2] == b'\\') {
+        return true;
+    }
+    if let Some(after_volume) = rest.get(..7).filter(|prefix| prefix.eq_ignore_ascii_case("Volume{")).map(|_| &rest[7..])
+        && let Some(close) = after_volume.find('}')
+        && close > 0
+        && !after_volume[..close].contains('\\')
+    {
+        return after_volume.len() == close + 1 || after_volume.as_bytes()[close + 1] == b'\\';
+    }
+    false
+}
+
 /// Electron's `ERR_UNC_HOST_NOT_ALLOWED` message for a path its allowlist refuses. Node checks the namespaced path
 /// (`path.toNamespacedPath`), in which `/` is a separator, so `//host/share` is a UNC path too.
 pub fn unc_access_error(path: &str, allowed_hosts: &[String]) -> Option<String> {
     let path = path.replace('/', "\\");
-    if is_path_allowed_by_unc_host_allowlist(&path, allowed_hosts) {
+    if is_extended_local_path(&path) || is_path_allowed_by_unc_host_allowlist(&path, allowed_hosts) {
         return None;
     }
     Some(format!("UNC host '{}' access is not allowed", unc_host(&path).unwrap_or_default()))

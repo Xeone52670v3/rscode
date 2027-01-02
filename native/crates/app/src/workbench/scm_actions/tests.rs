@@ -99,6 +99,42 @@ fn up_and_down_cycle_the_input_history_and_it_persists(cx: &mut TestAppContext) 
     assert!(receiver.try_iter().any(|message| message.method == "$onInputBoxValueChange" && message.args == [json!(1), json!("draft")]));
 }
 
+/// scmService.ts `onWillSaveHistory`: a message cleared by typing does not come back after a restart (rscode#1946).
+#[gpui::test]
+fn a_cleared_input_stays_empty_after_a_restart(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-cleared-input", cx);
+    request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
+    request(&workbench, cx, "$setInputBoxValue", vec![json!(0), json!("generated message")]);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.focus_scm_input(window, cx);
+        workbench.edit_scm_input(|input| input.set_value(String::new()), window, cx);
+        workbench.will_save_state();
+        // A restart reads the history from storage again.
+        workbench.scm.input_histories = Default::default();
+    });
+    request(&workbench, cx, "$unregisterSourceControl", vec![json!(0)]);
+    request(&workbench, cx, "$registerSourceControl", register(1, "/w/repo"));
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.scm.model.provider(1).unwrap().input.value, ""));
+}
+
+/// scmService.ts `onWillSaveHistory`: Quit saves the input too, not only closing the window (rscode#1956).
+#[gpui::test]
+fn quitting_saves_a_cleared_input(cx: &mut TestAppContext) {
+    let app_cx = cx.clone();
+    let (workbench, _receiver, cx) = workbench_in("scm-quit-input", cx);
+    request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
+    request(&workbench, cx, "$setInputBoxValue", vec![json!(0), json!("generated message")]);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.focus_scm_input(window, cx);
+        workbench.edit_scm_input(|input| input.set_value(String::new()), window, cx);
+    });
+    let storage = workbench.read_with(cx, |workbench, _| workbench.workspace_storage.clone());
+    let stored = || storage.lock().unwrap().get("scm.history").map(str::to_string).unwrap_or_default();
+    assert!(stored().contains("generated message"), "the extension's message is saved at once");
+    app_cx.quit();
+    assert!(!stored().contains("generated message"), "the cleared input is saved at quit");
+}
+
 #[gpui::test]
 fn focus_next_input_and_resource_group_cycle(cx: &mut TestAppContext) {
     let (workbench, _receiver, cx) = workbench_in("scm-focus-next", cx);
@@ -387,11 +423,103 @@ fn the_graph_loads_only_while_source_control_shows(cx: &mut TestAppContext) {
     assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.loaded_for.is_some()), "Source Control shows the Graph");
 }
 
+/// GitHistoryProvider sends the current refs before the change event that tells the Graph a fetch was silent.
+#[gpui::test]
+fn auto_fetch_preserves_the_scrolled_graph_until_refresh(cx: &mut TestAppContext) {
+    let (workbench, receiver, cx) = workbench_in("scm-graph-auto-fetch", cx);
+    let current_refs = "$onDidChangeHistoryProviderCurrentHistoryItemRefs";
+    let remote = |revision: &str| json!({ "id": "refs/remotes/origin/main", "name": "origin/main", "revision": revision });
+    let refs = |revision: &str| vec![json!(0), json!({ "id": "refs/heads/main", "name": "main", "revision": "c0" }), remote(revision), Value::Null];
+    let graph_calls = || receiver.try_iter().filter(|message| matches!(message.method, "$provideHistoryItems" | "$resolveHistoryItemRefsCommonAncestor"));
+    request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
+    request(&workbench, cx, "$updateSourceControl", vec![json!(0), json!({ "hasHistoryProvider": true })]);
+    request(&workbench, cx, current_refs, refs("c0"));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    for call in graph_calls() {
+        let answer = match call.method {
+            "$provideHistoryItems" => Value::Array((0..50).map(|i| json!({ "id": format!("c{i}"), "parentIds": [format!("c{}", i + 1)] })).collect()),
+            _ => json!("c0"),
+        };
+        call.reply.unwrap().send(Ok(answer)).unwrap();
+    }
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("scm-graph-list"), gpui::point(0., 260.), cx);
+    });
+    cx.run_until_parked();
+    let offset = workbench.read_with(cx, |workbench, _| workbench.scm_graph.scroll.offset().y);
+    assert!(offset < gpui::px(0.));
+
+    request(&workbench, cx, current_refs, refs("incoming"));
+    cx.run_until_parked();
+    request(&workbench, cx, "$onDidChangeHistoryProviderHistoryItemRefs", vec![json!(0), json!({ "added": [], "modified": [remote("incoming")], "removed": [], "silent": true })]);
+    cx.run_until_parked();
+    assert_eq!(graph_calls().count(), 0, "a render between the notifications must not reload history");
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.scm_graph.outdated);
+        assert_eq!(workbench.scm_graph.scroll.offset().y, offset);
+        assert_eq!(workbench.scm_graph.view_models.len(), 50);
+    });
+
+    workbench.update(cx, |workbench, cx| workbench.refresh_scm_graph(cx));
+    let page = graph_calls().find(|call| call.method == "$provideHistoryItems").unwrap();
+    assert_eq!(page.args[1]["historyItemRefs"], json!(["c0", "incoming"]));
+    workbench.read_with(cx, |workbench, _| {
+        assert!(!workbench.scm_graph.outdated);
+        assert_eq!(workbench.scm_graph.scroll.offset().y, gpui::px(0.));
+    });
+}
+
+#[gpui::test]
+fn the_graph_reloads_on_checkout_and_foreground_ref_changes(cx: &mut TestAppContext) {
+    let (workbench, receiver, cx) = workbench_in("scm-graph-checkout", cx);
+    let current_refs = "$onDidChangeHistoryProviderCurrentHistoryItemRefs";
+    let refs = |name: &str, revision: &str| vec![json!(0), json!({ "id": format!("refs/heads/{name}"), "name": name, "revision": revision }), Value::Null, Value::Null];
+    let pages = || receiver.try_iter().filter(|message| message.method == "$provideHistoryItems").map(|message| message.args[1]["historyItemRefs"].clone()).collect::<Vec<_>>();
+    request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
+    request(&workbench, cx, "$updateSourceControl", vec![json!(0), json!({ "hasHistoryProvider": true })]);
+    request(&workbench, cx, current_refs, refs("main", "c0"));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    assert_eq!(pages(), [json!(["c0"])]);
+
+    request(&workbench, cx, current_refs, refs("feature", "c0"));
+    cx.run_until_parked();
+    assert_eq!(pages(), [json!(["c0"])], "a checkout at the same commit still changes the branch");
+
+    let pulled = refs("feature", "c1");
+    request(&workbench, cx, current_refs, pulled.clone());
+    cx.run_until_parked();
+    request(&workbench, cx, "$onDidChangeHistoryProviderHistoryItemRefs", vec![json!(0), json!({ "added": [], "modified": [pulled[1]], "removed": [], "silent": false })]);
+    cx.run_until_parked();
+    assert_eq!(pages(), [json!(["c1"])], "a pull loads the new revision once");
+
+    request(&workbench, cx, "$updateSourceControl", vec![json!(0), json!({ "count": 2 })]);
+    cx.run_until_parked();
+    assert!(pages().is_empty(), "a count update leaves the Graph alone");
+
+    // extHostSCM.ts sends hasHistoryProvider on every assignment, before the new provider reports its refs.
+    request(&workbench, cx, "$updateSourceControl", vec![json!(0), json!({ "hasHistoryProvider": true })]);
+    cx.run_until_parked();
+    assert!(pages().iter().all(|refs| refs == &json!([])), "the replacement must not receive the old provider's refs");
+    request(&workbench, cx, current_refs, refs("feature", "c2"));
+    cx.run_until_parked();
+    assert_eq!(pages(), [json!(["c2"])], "a replacement on the same branch can report only its current refs");
+
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$updateSourceControl", &[json!(0), json!({ "hasHistoryProvider": true })], window, cx));
+        drop(workbench.handle_scm_request(current_refs, &refs("feature", "c3"), window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(pages(), [json!(["c3"])], "both notifications can also arrive before the next render");
+}
+
 #[gpui::test]
 fn ref_changes_refresh_the_graph_or_mark_it_outdated_when_scrolled(cx: &mut TestAppContext) {
     let (workbench, _receiver, cx) = workbench_in("scm-graph-ref-changes", cx);
     request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
-    let stale = Some((0, [Some(json!("stale")), None, None]));
+    let stale = Some((0, Some("stale".to_string())));
     let graph = |workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.scm_graph.outdated, workbench.scm_graph.loaded_for.clone(), workbench.scm_graph_outdated_badge().is_some()));
     let refs_changed = |silent: bool| vec![json!(0), json!({ "added": [], "modified": [], "removed": [], "silent": silent })];
     request(&workbench, cx, "$updateSourceControl", vec![json!(0), json!({ "hasHistoryProvider": true })]);
@@ -417,6 +545,47 @@ fn ref_changes_refresh_the_graph_or_mark_it_outdated_when_scrolled(cx: &mut Test
     request(&workbench, cx, "$onDidChangeHistoryProviderHistoryItemRefs", refs_changed(true));
     assert_eq!(graph(&workbench, cx).0, false, "at the top a background change refreshes too");
     assert_ne!(graph(&workbench, cx).1, stale);
+}
+
+#[gpui::test]
+fn replacing_the_graph_cancels_pending_history_requests(cx: &mut TestAppContext) {
+    use crate::workbench::scm_graph_view::RefsFilter;
+
+    let (workbench, receiver, cx) = workbench_in("scm-graph-cancel", cx);
+    let reply = |method: &str| {
+        let call = receiver.try_iter().find(|call| call.method == method).unwrap_or_else(|| panic!("missing {method}"));
+        assert!(call.cancellable);
+        call.reply.unwrap()
+    };
+    request(&workbench, cx, "$registerSourceControl", register(0, "/w/repo"));
+    request(&workbench, cx, "$updateSourceControl", vec![json!(0), json!({ "hasHistoryProvider": true })]);
+    let current = json!({ "id": "refs/heads/main", "name": "main", "revision": "c0" });
+    let remote = json!({ "id": "refs/remotes/origin/main", "name": "origin/main", "revision": "c0" });
+    request(&workbench, cx, "$onDidChangeHistoryProviderCurrentHistoryItemRefs", vec![json!(0), current.clone(), remote, Value::Null]);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    let page = reply("$provideHistoryItems");
+    let merge_base = reply("$resolveHistoryItemRefsCommonAncestor");
+    assert!(!page.is_canceled() && !merge_base.is_canceled());
+
+    workbench.update(cx, |workbench, cx| workbench.set_scm_graph_filter(RefsFilter::All, cx));
+    cx.run_until_parked();
+    assert!(page.is_canceled() && merge_base.is_canceled(), "the filter replaced the page and merge-base requests");
+    let refs = reply("$provideHistoryItemRefs");
+    assert!(!refs.is_canceled());
+    workbench.update(cx, |workbench, cx| workbench.refresh_scm_graph(cx));
+    cx.run_until_parked();
+    assert!(refs.is_canceled(), "refresh replaced the filter lookup");
+
+    reply("$provideHistoryItemRefs").send(Ok(json!([current]))).unwrap();
+    cx.run_until_parked();
+    reply("$provideHistoryItems").send(Ok(json!([{ "id": "c0", "parentIds": [] }]))).unwrap();
+    reply("$resolveHistoryItemRefsCommonAncestor").send(Ok(json!("c0"))).unwrap();
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.scm_graph.view_models.len(), 1);
+        assert_eq!(workbench.scm_graph.view_models[0].history_item.id, "c0");
+    });
 }
 
 /// scmViewPane.ts `ResourceRenderer` and `onListContextMenu`: a tree mode folder shows
@@ -709,6 +878,7 @@ fn the_active_resource_has_changes_while_a_group_lists_it(cx: &mut TestAppContex
     let dir = std::env::temp_dir().join(format!("code-gpui-scm-active-resource-repo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
     let root = dir.to_string_lossy().to_string();
     request(&workbench, cx, "$registerSourceControl", register(3, &root));
     workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.txt"), true, window, cx));
@@ -723,6 +893,14 @@ fn the_active_resource_has_changes_while_a_group_lists_it(cx: &mut TestAppContex
     let raw = json!([1, { "scheme": "file", "path": format!("{root}/a.txt") }, [null, null], "Modified", false, false, "", null, null, null]);
     request(&workbench, cx, "$registerGroups", vec![json!(3), json!([[2, "workingTree", "Changes", {}, false]]), json!([[2, [[0, 0, [raw]]]]])]);
     assert_eq!(keys(cx), (Some(json!(true)), Some(json!("scm3"))));
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.txt"), true, window, cx));
+    cx.run_until_parked();
+    assert_eq!(keys(cx), (Some(json!(false)), Some(json!("scm3"))), "another file is open");
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.txt"), true, window, cx));
+    cx.run_until_parked();
+    assert_eq!(keys(cx), (Some(json!(true)), Some(json!("scm3"))));
+    request(&workbench, cx, "$spliceResourceStates", vec![json!(3), json!([[2, [[0, 1, []]]]])]);
+    assert_eq!(keys(cx), (Some(json!(false)), Some(json!("scm3"))), "the group lists it no more");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

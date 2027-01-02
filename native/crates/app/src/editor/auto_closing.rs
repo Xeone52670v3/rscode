@@ -9,6 +9,7 @@ use super::OpenEditor;
 use super::auto_indent::{AutoIndent, parse_regex};
 use super::cursor::{Position, Selection};
 use super::edit::{ContentChanged, CursorEdit, EditKind, EditReason, Replace, TYPED};
+use super::edit_batch::EditBatch;
 use super::word_operations::{CharClass, DEFAULT_WORD_SEPARATORS, WordClassifier};
 
 /// characterPair.ts `DEFAULT_AUTOCLOSE_BEFORE_LANGUAGE_DEFINED_QUOTES` and `..._BRACKETS`.
@@ -167,11 +168,11 @@ impl AutoClosedAction {
         selections.iter().enumerate().all(|(i, &(start, end))| enclosing.get(i).is_some_and(|&(open, close)| open < start && end < close))
     }
 
-    /// The ranges move with the edit of `start..end` into text ending at `new_end`, never growing at their edges.
-    pub(super) fn track(&mut self, start: Position, end: Position, new_end: Position) {
+    /// The ranges move with the edits, never growing at their edges.
+    pub(super) fn track(&mut self, batch: &EditBatch) {
         for range in self.characters.iter_mut().chain(&mut self.enclosing) {
-            range.0 = super::folding::tracked(range.0, start, end, new_end, false);
-            range.1 = super::folding::tracked(range.1, start, end, new_end, true);
+            range.0 = batch.tracked(range.0, false);
+            range.1 = batch.tracked(range.1, true);
         }
     }
 }

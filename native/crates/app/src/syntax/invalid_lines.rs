@@ -50,11 +50,13 @@ impl InvalidLines {
 
     /// `addRangeAndResize`: `range` becomes `new_length` long, shifting the ranges after it, and is added.
     pub fn add_range_and_resize(&mut self, range: Range<usize>, new_length: usize) {
-        let first = self.ranges.iter().take_while(|existing| range.start > existing.end).count();
-        let after = first + self.ranges[first..].iter().take_while(|existing| range.end >= existing.start).count();
+        let first = self.ranges.partition_point(|existing| range.start > existing.end);
+        let after = first + self.ranges[first..].partition_point(|existing| range.end >= existing.start);
         let shift = |value: usize| value + new_length - range.len();
-        for existing in &mut self.ranges[after..] {
-            *existing = shift(existing.start)..shift(existing.end);
+        if new_length != range.len() {
+            for existing in &mut self.ranges[after..] {
+                *existing = shift(existing.start)..shift(existing.end);
+            }
         }
         if first == after {
             if new_length > 0 {
@@ -71,7 +73,7 @@ impl InvalidLines {
     }
 
     #[cfg(test)]
-    fn ranges(&self) -> &[Range<usize>] {
+    pub(super) fn ranges(&self) -> &[Range<usize>] {
         &self.ranges
     }
 }

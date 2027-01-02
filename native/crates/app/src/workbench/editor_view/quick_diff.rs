@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 use super::EditorMetrics;
 use crate::commands::Outcome;
-use crate::diff_editor::Side;
+use crate::diff_editor::{Side, diff_snapshot};
 use crate::editor::folding::tracked;
-use crate::editor::{OpenEditor, Position, TextModel};
+use crate::editor::{OpenEditor, Position, SharedModel, TextModel};
 use crate::workbench::Workbench;
 use crate::workbench::host_requests::uri_parts;
 use crate::workbench::transition::{Transition, next_frame, toggle};
@@ -206,11 +206,11 @@ fn compute_changes(quick_diffs: &[(QuickDiffKind, &[String])], modified: &[Strin
     (diffs, all)
 }
 
-/// One diff's input, taken from the models so the diff runs off the main thread, as upstream's worker does.
-struct DiffTexts {
+/// The models on the foreground thread, then their line snapshots on the diff worker.
+struct DiffInputs<T> {
     versions: Vec<u32>,
-    originals: Vec<(QuickDiffKind, String)>,
-    modified: String,
+    originals: Vec<(QuickDiffKind, T)>,
+    modified: T,
     options: diff::DiffOptions,
 }
 
@@ -221,14 +221,38 @@ struct Diffed {
     ends: Vec<(Position, Position)>,
 }
 
-impl DiffTexts {
+impl DiffInputs<SharedModel> {
+    async fn snapshot(mut self) -> DiffInputs<Vec<String>> {
+        let mut originals = Vec::with_capacity(self.originals.len());
+        for (index, (kind, model)) in self.originals.into_iter().enumerate() {
+            let (version, lines) = diff_snapshot(Some(model)).await;
+            self.versions[index] = version;
+            originals.push((kind, lines));
+        }
+        // Without an original there is nothing to compare the text with.
+        let modified = if originals.is_empty() {
+            Vec::new()
+        } else {
+            let (version, lines) = diff_snapshot(Some(self.modified)).await;
+            *self.versions.last_mut().expect("the modified model's version") = version;
+            lines
+        };
+        DiffInputs { versions: self.versions, originals, modified, options: self.options }
+    }
+
+    /// Format-on-save needs the changes immediately. It can borrow the lines in place.
+    fn changes_now(&self) -> Vec<QuickDiffChange> {
+        let originals: Vec<_> = self.originals.iter().map(|(kind, model)| (*kind, model.borrow())).collect();
+        let inputs: Vec<_> = originals.iter().map(|(kind, model)| (*kind, model.document.lines.as_slice())).collect();
+        compute_changes(&inputs, &self.modified.borrow().document.lines, self.options).0
+    }
+}
+
+impl DiffInputs<Vec<String>> {
     fn diff(self) -> Diffed {
-        let lines = |text: &str| -> Vec<String> { text.split('\n').map(str::to_owned).collect() };
-        let originals: Vec<_> = self.originals.iter().map(|(kind, text)| (*kind, lines(text))).collect();
-        let inputs: Vec<_> = originals.iter().map(|(kind, lines)| (*kind, lines.as_slice())).collect();
-        let modified = lines(&self.modified);
-        let (changes, all_changes) = compute_changes(&inputs, &modified, self.options);
-        let ends = changes.iter().map(|change| decoration_ends(change, &modified)).collect();
+        let inputs: Vec<_> = self.originals.iter().map(|(kind, lines)| (*kind, lines.as_slice())).collect();
+        let (changes, all_changes) = compute_changes(&inputs, &self.modified, self.options);
+        let ends = changes.iter().map(|change| decoration_ends(change, &self.modified)).collect();
         Diffed { versions: self.versions, changes, all_changes, ends }
     }
 }
@@ -417,8 +441,12 @@ impl Workbench {
         self.editors.diffs.values().find(|diff| [&diff.original_editor, &diff.modified_editor].into_iter().flatten().any(|side| side.model_id == editor.model_id))
     }
 
-    /// mainThreadEditors.ts `handleTextEditorAdded`: each text editor's diff information, sent when it changed.
+    /// mainThreadEditors.ts `handleTextEditorAdded`: each text editor's diff information, sent when it changed and to
+    /// every editor the host got as added since the last time: its `TextEditor` is a new one there, without any.
     fn send_editor_diff_information(&mut self) {
+        for id in self.host.take_added_editors() {
+            self.quick_diffs.editor_diff_information.remove(&id);
+        }
         let mut sent = HashMap::new();
         for id in self.host.editor_ids() {
             let information = self.editor_diff_information(id);
@@ -510,14 +538,15 @@ impl Workbench {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let texts = workbench.update(cx, |workbench, _| {
-                let texts = workbench.quick_diff_texts(&key);
+            let models = workbench.update(cx, |workbench, _| {
+                let models = workbench.quick_diff_models(&key);
                 if let Some(entry) = workbench.quick_diffs.entries.get_mut(&key) {
-                    entry.diffing = texts.is_some();
+                    entry.diffing = models.is_some();
                 }
-                texts
+                models
             });
-            let Ok(Some(texts)) = texts else { return };
+            let Ok(Some(models)) = models else { return };
+            let texts = models.snapshot().await;
             let diffed = cx.background_spawn(async move { texts.diff() }).await;
             let _ = workbench.update(cx, |workbench, cx| workbench.quick_diff_computed(&key, diffed, cx));
         });
@@ -535,7 +564,7 @@ impl Workbench {
         (entry.diffing, entry.next) = (false, None);
         self.move_quick_diff_changes(key);
         self.send_diff_information();
-        self.follow_quick_diff_widget(Some(old_changes), cx);
+        self.follow_quick_diff_widget(Some((key, old_changes)), cx);
         let model_id = self.editors.model(&key.0, &key.1).map(|model| model.model_id);
         self.notify_editor_parts(model_id, cx);
     }
@@ -566,13 +595,12 @@ impl Workbench {
         Some(versions)
     }
 
-    fn quick_diff_texts(&self, key: &(String, PathBuf)) -> Option<DiffTexts> {
+    fn quick_diff_models(&self, key: &(String, PathBuf)) -> Option<DiffInputs<SharedModel>> {
         let versions = self.quick_diff_versions(key)?;
-        let text = |side: &Side| Some(self.editors.model(&side.scheme, &side.path)?.document().lines.join("\n"));
-        let originals: Vec<_> = self.quick_diffs.entries[key].quick_diffs.iter().map(|quick_diff| Some((quick_diff.kind, text(&quick_diff.original)?))).collect::<Option<_>>()?;
-        // Without an original there is nothing to compare the text with.
-        let modified = if originals.is_empty() { String::new() } else { text(&Side { scheme: key.0.clone(), path: key.1.clone() })? };
-        Some(DiffTexts { versions, originals, modified, options: quick_diff_options(self.quick_diff_ignores_trim_whitespace()) })
+        let model = |side: &Side| Some(self.editors.model(&side.scheme, &side.path)?.model.clone());
+        let originals = self.quick_diffs.entries[key].quick_diffs.iter().map(|quick_diff| Some((quick_diff.kind, model(&quick_diff.original)?))).collect::<Option<_>>()?;
+        let modified = self.editors.model(&key.0, &key.1)?.model.clone();
+        Some(DiffInputs { versions, originals, modified, options: quick_diff_options(self.quick_diff_ignores_trim_whitespace()) })
     }
 
     fn quick_diff_ignores_trim_whitespace(&self) -> bool {
@@ -644,9 +672,9 @@ impl Workbench {
     /// (`getOriginalResource`): formatting the modified lines on save cannot wait for the delayed diff.
     pub(in crate::workbench) fn quick_diff_line_changes(&self, editor: &OpenEditor) -> Option<Vec<QuickDiffChange>> {
         let entry = self.quick_diff_entry(editor).filter(|entry| !entry.quick_diffs.is_empty())?;
-        let texts = self.quick_diff_texts(&(editor.document().scheme.clone(), editor.document().path.clone()));
-        Some(match texts.filter(|texts| texts.versions != entry.versions) {
-            Some(texts) => texts.diff().changes,
+        let models = self.quick_diff_models(&(editor.document().scheme.clone(), editor.document().path.clone()));
+        Some(match models.filter(|models| models.versions != entry.versions) {
+            Some(models) => models.changes_now(),
             None => entry.changes.clone(),
         })
     }
@@ -739,7 +767,7 @@ impl Workbench {
     /// `scm.diffDecorationsGutterWidth` wide (striped per `scm.diffDecorationsGutterPattern`) for added and modified
     /// lines, a 4px triangle on the line's bottom edge for deleted ones, in the secondary colors for a secondary quick
     /// diff. With `scm.diffDecorationsGutterAction` `diff` a glyph is a pointer that opens the change's peek, and on
-    /// hover its `:before` grows 6px to the left.
+    /// hover its `:before` grows to 6px wide as a deletion's triangle shrinks away.
     pub(super) fn quick_diff_glyph(&self, editor: &OpenEditor, index: usize, metrics: EditorMetrics, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
         let setting = self.setting("scm.diffDecorations");
         if !matches!(setting.as_str(), Some("all" | "gutter") | None) {
@@ -762,19 +790,32 @@ impl Workbench {
         let opacity = if self.setting("scm.diffDecorationsGutterVisibility") == json!("hover") { self.fold_controls.opacity(std::time::Instant::now()) } else { 1. };
         let action = self.setting("scm.diffDecorationsGutterAction") != json!("none");
         let key = (editor.model_id, index);
-        // quickDiffWidget.ts: the hovered glyph's `:before` grows from 0 to 6px wide, `left` from -2px to -6px, 80ms linear.
-        let hover = toggle(&self.quick_diffs.glyph_widths, key, action && self.quick_diffs.hovered_glyph == Some(key), std::time::Duration::from_millis(80), |x| x, !self.is_motion_reduced());
-        let width = self.setting("scm.diffDecorationsGutterWidth").as_f64().filter(|width| *width > 0. && *width <= 5.).unwrap_or(3.) as f32;
+        let hovered = action && self.quick_diffs.hovered_glyph == Some(key);
+        let hover = toggle(&self.quick_diffs.glyph_widths, key, hovered, std::time::Duration::from_millis(80), |x| x, !self.is_motion_reduced());
+        let grown = hover.map_or(0., |(grown, _)| grown);
+        let width = gutter_width(self.setting("scm.diffDecorationsGutterWidth").as_f64());
+        // The browser hit-tests :before as part of the glyph. Include each provider's bar as it grows.
+        let mut hit = 0.0_f32..width;
+        let mut hover_bar = |bounds: Bounds<f32>| {
+            hit.start = hit.start.min(bounds.left());
+            hit.end = hit.end.max(bounds.right());
+            div().absolute().top(px(bounds.top())).h(px(bounds.size.height)).left(px(bounds.left())).w(px(bounds.size.width))
+        };
         let pattern = self.setting("scm.diffDecorationsGutterPattern");
         let gutter_background = self.color("editorGutter.background");
-        let mut lane = div().absolute().top_0().left(px(left)).h(px(metrics.line_height)).w(px(width)).opacity(opacity);
+        let mut lane = div().absolute().top_0().h(px(metrics.line_height)).w(px(width)).opacity(opacity);
         let mut tooltip = std::borrow::Cow::Borrowed("");
         for (change, primary) in decorations {
-            let glyph = match change.kind {
+            match change.kind {
                 ChangeKind::Delete => {
                     tooltip = crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/quickDiffDecorator#diffDeleted"), "Removed lines");
                     let color = self.color(if primary { "editorGutter.deletedBackground" } else { "editorGutter.deletedSecondaryBackground" });
-                    div().absolute().left_0().top(px(deleted_glyph_top(&change, metrics.line_height))).child(deleted_triangle(color))
+                    if let Some(bounds) = deleted_hover_bounds(&change, metrics.line_height, grown, hovered) {
+                        lane = lane.child(hover_bar(bounds).bg(color));
+                    }
+                    if grown < 1. {
+                        lane = lane.child(div().absolute().left_0().top(px(deleted_glyph_top(&change, metrics.line_height))).child(deleted_triangle(color, 1. - grown)));
+                    }
                 }
                 kind => {
                     let added = kind == ChangeKind::Add;
@@ -787,18 +828,34 @@ impl Workbench {
                     };
                     let color = self.color(key);
                     let striped = pattern[if added { "added" } else { "modified" }] == true;
+                    // Clip each fill independently so the base bar cannot clip its wider :before.
                     let bar = |bar: Div| match striped {
-                        true => bar.child(stripes(color, gutter_background, width, primary)),
+                        true => bar.overflow_hidden().child(stripes(color, gutter_background, width, primary)),
                         false => bar.bg(color),
                     };
-                    // `.pattern:before` sits 3px right of where a solid glyph's does.
-                    let hover_left = if striped { -3. } else { -6. };
-                    let hover_bar = hover.map(|(grown, _)| bar(div().absolute().top_0().h_full().left(px(hover_left + 4. * (1. - grown))).w(px(6. * grown)).overflow_hidden()));
-                    bar(div().absolute().inset_0().overflow_hidden()).children(hover_bar)
+                    lane = lane.child(bar(div().absolute().inset_0()));
+                    if grown > 0. {
+                        // quickDiffWidget.ts: left moves from -2px to -6px relative to the border or pattern offset.
+                        let offset = if striped { 3. } else { width };
+                        let bounds = Bounds::new(point(offset - 2. - 4. * grown, 0.), size(6. * grown, metrics.line_height));
+                        let mut expanded = bar(hover_bar(bounds));
+                        if striped {
+                            // stripes paints whole pixel columns. Bound repeats even for subpixel gutter widths.
+                            let stride = width.max(1.);
+                            for tile in 1..(bounds.size.width / stride).ceil() as usize {
+                                expanded = expanded.child(stripes(color, gutter_background, width, primary).left(px(tile as f32 * stride)));
+                            }
+                        }
+                        lane = lane.child(expanded);
+                    }
                 }
-            };
-            lane = lane.child(glyph);
+            }
         }
+        // Keep the artwork at its original position inside the wider mouse target.
+        if hit.start < 0. || hit.end > width {
+            lane = div().absolute().top_0().h(px(metrics.line_height)).w(px(hit.end - hit.start)).child(lane.left(px(-hit.start)));
+        }
+        let lane = lane.left(px(left + hit.start)).debug_selector(move || format!("quick-diff-glyph-{index}"));
         let lane = lane.id(("quick-diff-glyph", index)).when(hover.is_some_and(|(_, moving)| moving), |lane| lane.child(next_frame())).child(self.hover_target(gpui::SharedString::from(format!("quick-diff-glyph-hover-{index}")), crate::workbench::hover::HoverContent::Text(tooltip.into()), crate::workbench::hover::HoverOptions::mouse()));
         if !action {
             return Some(lane);
@@ -853,6 +910,21 @@ impl Workbench {
     }
 }
 
+/// quickDiffDecorator.ts onDidChangeDiffWidthConfiguration accepts positive fractions too.
+fn gutter_width(configured: Option<f64>) -> f32 {
+    configured.filter(|width| *width > 0. && *width <= 5.).unwrap_or(3.) as f32
+}
+
+/// dirtydiffDecorator.css transitions only height on `.dirty-diff-deleted:before`. Width returns to zero on leave.
+fn deleted_hover_bounds(change: &QuickDiffChange, line_height: f32, grown: f32, hovered: bool) -> Option<Bounds<f32>> {
+    if !hovered || grown <= 0. {
+        return None;
+    }
+    let height = line_height * grown;
+    let top = if change.start == 0 { 0. } else { line_height - height };
+    Some(Bounds::new(point(-3., top), size(6., height)))
+}
+
 /// `.dirty-diff-deleted:after` sits on the line's bottom edge; `.top`, for lines deleted at the start of the file,
 /// on the top edge of line 1.
 fn deleted_glyph_top(change: &QuickDiffChange, line_height: f32) -> f32 {
@@ -861,13 +933,13 @@ fn deleted_glyph_top(change: &QuickDiffChange, line_height: f32) -> f32 {
 
 /// `.dirty-diff-deleted:after`: 4px transparent top and bottom borders around a 4px left border, drawn as the
 /// right-pointing triangle they make, one 1px column per step.
-fn deleted_triangle(color: Rgba) -> Div {
-    div().flex().items_center().h(px(8.)).children((0..4).map(move |column| div().w(px(1.)).h(px(8. - 2. * column as f32)).bg(color)))
+fn deleted_triangle(color: Rgba, scale: f32) -> Div {
+    div().flex().items_center().h(px(8.)).children((0..4).map(move |column| div().w(px(1.)).h(px((8. - 2. * column as f32) * scale)).bg(color)))
 }
 
 /// `.dirty-diff-*.pattern`: a `width` square tile of a 45 degree `linear-gradient` (-45deg for a primary quick diff),
 /// the color on its first and third quarters and the gutter background between, repeated down the line.
-pub(in crate::workbench) fn stripes(color: Rgba, background: Rgba, width: f32, primary: bool) -> impl IntoElement {
+pub(in crate::workbench) fn stripes(color: Rgba, background: Rgba, width: f32, primary: bool) -> impl IntoElement + Styled {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -907,6 +979,28 @@ mod tests {
     }
 
     #[test]
+    fn quick_diff_snapshots_keep_the_versions_actually_copied_after_an_edit() {
+        use futures::FutureExt;
+
+        let mut original = crate::editor::test_editor(&"old\n".repeat(4096), "\n");
+        let mut modified = crate::editor::test_editor("x", "\n");
+        let inputs = |original: &OpenEditor, modified: &OpenEditor| DiffInputs {
+            versions: vec![original.text_model().version_id, 0, modified.text_model().version_id],
+            originals: vec![(QuickDiffKind::Primary, original.model.clone())],
+            modified: modified.model.clone(),
+            options: quick_diff_options(false),
+        };
+        let mut snapshot = std::pin::pin!(inputs(&original, &modified).snapshot());
+        assert!(snapshot.as_mut().now_or_never().is_none());
+        original.type_text("new").unwrap();
+        modified.execute_edits(vec![(Position::new(0, 0), Position::new(0, 1), String::new(), false)], None, crate::editor::EditReason::ApplyEdits);
+        let copied = futures::executor::block_on(snapshot).diff();
+        let current = inputs(&original, &modified);
+        assert_eq!(copied.versions, current.versions);
+        assert_eq!(copied.changes, current.changes_now(), "the gutter and format-on-save see the same changes");
+    }
+
+    #[test]
     fn line_changes_follow_to_line_changes() {
         let changes = line_changes(&diff::compute_diff(&lines("a\nb\nc\nd\ne"), &lines("a\nB\nc\nnew\nd"), quick_diff_options(false)), 0);
         assert_eq!(
@@ -917,6 +1011,46 @@ mod tests {
                 change(ChangeKind::Delete, (5, 0), (5, 5), 0, (6, 6)),
             ]
         );
+    }
+
+    #[test]
+    fn quick_diff_gutter_width_preserves_positive_fractions() {
+        assert_eq!(gutter_width(Some(0.5)), 0.5);
+        assert_eq!(gutter_width(Some(5.)), 5.);
+        for width in [None, Some(f64::NAN), Some(-1.), Some(0.), Some(5.1)] {
+            assert_eq!(gutter_width(width), 3.);
+        }
+    }
+
+    #[test]
+    fn quick_diff_deletion_hover_grows_from_the_deleted_edge() {
+        let changes = line_changes(&diff::compute_diff(&lines("x\na\nb\nc"), &lines("a\nb"), quick_diff_options(false)), 0);
+        assert_eq!(deleted_hover_bounds(&changes[0], 20., 0.5, true), Some(Bounds::new(point(-3., 0.), size(6., 10.))));
+        assert_eq!(deleted_hover_bounds(&changes[1], 20., 0.5, true), Some(Bounds::new(point(-3., 10.), size(6., 10.))));
+        assert_eq!(deleted_hover_bounds(&changes[1], 20., 0.5, false), None);
+    }
+
+    /// dirtydiffDecorator.css: halfway through the hover, the triangle is still centered on the top edge of line 1.
+    #[gpui::test]
+    fn quick_diff_deleted_triangle_shrinks_around_the_first_line_edge(cx: &mut gpui::TestAppContext) {
+        struct FirstLine;
+        impl gpui::Render for FirstLine {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                let deletion = change(ChangeKind::Delete, (0, 0), (1, 1), 0, (1, 1));
+                let top = 12. + deleted_glyph_top(&deletion, 20.);
+                div().size_full().child(deleted_triangle(gpui::rgb(0xff0000), 0.5).absolute().top(px(top)))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| FirstLine);
+        cx.simulate_scale_factor_change(2.);
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let red = gpui::Hsla::from(gpui::rgb(0xff0000));
+            let mut columns: Vec<_> = window.painted_quads().into_iter().filter(|q| q.background == red.into()).map(|q| q.bounds).collect();
+            columns.sort_by_key(|bounds| bounds.left());
+            let expected = [4., 3., 2., 1.].map(|h| Bounds::new(point(px(4. - h), px(12. - h / 2.)), size(px(1.), px(h))).scale(window.scale_factor()));
+            assert_eq!(columns, expected);
+        });
     }
 
     /// quickDiffDecorator.ts (#349832): lines deleted at the start of the file show at the top of line 1.
@@ -1169,7 +1303,8 @@ mod tests {
         cx.run_until_parked();
         let has_changes_before_splice = workbench.update_in(cx, |workbench, _, cx| {
             workbench.update_quick_diff(cx);
-            assert_eq!(workbench.quick_diff_texts(&("file".into(), untracked.clone())).unwrap().modified, "", "a file without an original is not copied");
+            let models = workbench.quick_diff_models(&("file".into(), untracked.clone())).unwrap();
+            assert!(futures::FutureExt::now_or_never(models.snapshot()).unwrap().modified.is_empty(), "a file without an original is not copied");
             workbench.quick_diff_line_changes(workbench.editors.active().unwrap()).is_some()
         });
         assert!(!has_changes_before_splice);

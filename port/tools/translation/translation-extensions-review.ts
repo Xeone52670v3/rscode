@@ -24,7 +24,7 @@ export function extensionsInvariant(file: string, symbol: string, english: strin
 			return matches(/^\.vsix$/, 'extension package suffix');
 		case 'extension_host_start.rs#exthost_entry':
 		case 'main.rs#scan_system_extensions':
-			return matches(/^(?:CARGO_MANIFEST_DIR|VSCODE_GPUI_EXTENSIONS|\/\.\.\/\.\.\/\.\.\/(?:port\/extensions|out-exthost\/bootstrap-exthost\.js))$/, 'extension bootstrap path or environment key');
+			return matches(/^(?:CARGO_MANIFEST_DIR|VSCODE_GPUI_EXTENSIONS|\/\.\.\/\.\.\/\.\.\/(?:extensions\/builtin|out-exthost\/bootstrap-exthost\.js))$/, 'extension bootstrap path or environment key');
 		case 'extension_host_start.rs#spawn_extension_host':
 		case 'extension_host_start.rs#run_extension_host':
 			if (english === 'User/globalStorage') return 'extension storage path';

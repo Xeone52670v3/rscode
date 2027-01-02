@@ -1,0 +1,77 @@
+diff --git a/extensions/git/out/ipc/ipcServer.js b/extensions/git/out/ipc/ipcServer.js
+--- a/extensions/git/out/ipc/ipcServer.js
++++ b/extensions/git/out/ipc/ipcServer.js
+@@ -40,6 +40,7 @@
+ exports.IPCServer = void 0;
+ exports.createIPCServer = createIPCServer;
+ const util_1 = require("../util");
++const { listenIPC } = require("./ipcTransport");
+ const path = __importStar(require("path"));
+ const http = __importStar(require("http"));
+ const os = __importStar(require("os"));
+@@ -73,24 +74,16 @@
+             // noop
+         }
+     }
+-    return new Promise((c, e) => {
+-        try {
+-            server.on('error', err => e(err));
+-            server.listen(ipcHandlePath);
+-            c(new IPCServer(server, ipcHandlePath));
+-        }
+-        catch (err) {
+-            e(err);
+-        }
+-    });
++    return new IPCServer(server, ipcHandlePath, await listenIPC(server, ipcHandlePath));
+ }
+ class IPCServer {
+     server;
+     _ipcHandlePath;
+     handlers = new Map();
+     get ipcHandlePath() { return this._ipcHandlePath; }
+-    constructor(server, _ipcHandlePath) {
++    constructor(server, _ipcHandlePath, close = () => server.close()) {
+         this.server = server;
++        this.close = close;
+         this._ipcHandlePath = _ipcHandlePath;
+         this.server.on('request', this.onRequest.bind(this));
+     }
+@@ -129,7 +122,7 @@
+     }
+     dispose() {
+         this.handlers.clear();
+-        this.server.close();
++        this.close();
+         if (this._ipcHandlePath && process.platform !== 'win32') {
+             // eslint-disable-next-line local/code-no-sync-fs -- Disposable.dispose has no awaited cleanup contract; an async unlink could be abandoned at host exit, leaving the socket file behind.
+             fs.unlinkSync(this._ipcHandlePath);
+diff --git a/extensions/git/out/ipc/ipcTransport.js b/extensions/git/out/ipc/ipcTransport.js
+new file mode 100644
+--- /dev/null
++++ b/extensions/git/out/ipc/ipcTransport.js
+@@ -0,0 +1,24 @@
++"use strict";
++const net = require("node:net");
++function listenIPC(server, ipcHandlePath) {
++    // Bun's HTTP listener cannot bind Windows named pipes (oven-sh/bun#15350).
++    // Feed the same HTTP parser the sockets accepted by net.Server instead.
++    const pipe = process.platform === "win32" && process.versions.bun;
++    if (pipe && !server.listenerCount("connection")) {
++        throw new Error("Bun HTTP connection listener is unavailable");
++    }
++    const listener = pipe ? net.createServer(socket => server.emit("connection", socket)) : server;
++    return new Promise((resolve, reject) => {
++        server.on("error", reject);
++        if (pipe) {
++            listener.on("error", reject);
++        }
++        listener.listen(ipcHandlePath, () => resolve(() => {
++            listener.close();
++            if (pipe) {
++                server.closeAllConnections();
++            }
++        }));
++    });
++}
++exports.listenIPC = listenIPC;

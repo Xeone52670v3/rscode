@@ -1,5 +1,7 @@
 //! The problem markers: platform/markers/common/markerService.ts.
 
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -118,7 +120,13 @@ struct OwnerMarkers {
 /// No `installResourceFilter`: only chat editing sessions install one, and the port has no chat.
 #[derive(Default)]
 pub struct MarkerService {
-    by_resource: Vec<(String, Vec<OwnerMarkers>)>,
+    /// Keyed by the revision that added the resource, so in insertion order.
+    by_resource: BTreeMap<u64, (Arc<str>, Vec<OwnerMarkers>)>,
+    /// The key of each resource in `by_resource`.
+    keys: HashMap<Arc<str>, u64>,
+    revision: u64,
+    /// `getStatistics` since the last change.
+    statistics: Cell<Option<MarkerStatistics>>,
 }
 
 impl MarkerService {
@@ -138,13 +146,13 @@ impl MarkerService {
     /// `changeAll`: replaces every marker of `owner` with `data`, `(resource, IMarkerData)` pairs.
     pub fn change_all(&mut self, owner: &str, data: &[(String, Value)]) -> Vec<String> {
         let mut changes = Vec::new();
-        for (resource, owners) in &self.by_resource {
+        for (resource, owners) in self.by_resource.values() {
             if owners.iter().any(|entry| entry.owner == owner && !entry.markers.is_empty()) {
-                changes.push(resource.clone());
+                changes.push(resource.to_string());
             }
         }
-        for resource in changes.clone() {
-            self.delete(&resource, owner);
+        for resource in &changes {
+            self.delete(resource, owner);
         }
         let mut groups: Vec<(String, Vec<Arc<Marker>>)> = Vec::new();
         for (resource, data) in data {
@@ -165,10 +173,14 @@ impl MarkerService {
 
     pub fn read(&self, options: ReadOptions) -> Vec<Arc<Marker>> {
         let mut result = Vec::new();
-        for (resource, owners) in &self.by_resource {
-            if options.resource.is_some_and(|wanted| wanted != resource) {
-                continue;
-            }
+        let keys = match options.resource {
+            Some(resource) => match self.keys.get(resource) {
+                Some(&key) => key..=key,
+                None => return result,
+            },
+            None => 0..=u64::MAX,
+        };
+        for (_, (_, owners)) in self.by_resource.range(keys) {
             for entry in owners {
                 if options.owner.is_some_and(|wanted| wanted != entry.owner) {
                     continue;
@@ -187,13 +199,21 @@ impl MarkerService {
     }
 
     pub fn is_source_truncated(&self, resource: &str) -> bool {
-        self.owners(resource).iter().any(|entry| entry.is_truncated)
+        self.keys.get(resource).is_some_and(|key| self.by_resource[key].1.iter().any(|entry| entry.is_truncated))
+    }
+
+    /// Another number after each change of the markers.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// `getStatistics`; markers of `unsupportedSchemas` do not count.
     pub fn statistics(&self) -> MarkerStatistics {
+        if let Some(stats) = self.statistics.get() {
+            return stats;
+        }
         let mut stats = MarkerStatistics::default();
-        for (resource, owners) in &self.by_resource {
+        for (resource, owners) in self.by_resource.values() {
             let scheme = resource.split(':').next().unwrap_or_default();
             if UNSUPPORTED_SCHEMES.contains(&scheme) {
                 continue;
@@ -207,22 +227,27 @@ impl MarkerService {
                 }
             }
         }
+        self.statistics.set(Some(stats));
         stats
     }
 
-    fn owners(&self, resource: &str) -> &[OwnerMarkers] {
-        self.by_resource.iter().find(|(key, _)| key == resource).map(|(_, owners)| owners.as_slice()).unwrap_or_default()
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.statistics.take();
     }
 
     fn set(&mut self, resource: &str, markers: OwnerMarkers) {
-        let index = match self.by_resource.iter().position(|(key, _)| key == resource) {
-            Some(index) => index,
+        self.changed();
+        let key = match self.keys.get(resource) {
+            Some(&key) => key,
             None => {
-                self.by_resource.push((resource.to_string(), Vec::new()));
-                self.by_resource.len() - 1
+                let resource: Arc<str> = resource.into();
+                self.by_resource.insert(self.revision, (resource.clone(), Vec::new()));
+                self.keys.insert(resource, self.revision);
+                self.revision
             }
         };
-        let owners = &mut self.by_resource[index].1;
+        let (_, owners) = self.by_resource.get_mut(&key).expect("a resource in `keys` has its entry");
         match owners.iter_mut().find(|entry| entry.owner == markers.owner) {
             Some(entry) => *entry = markers,
             None => owners.push(markers),
@@ -231,13 +256,15 @@ impl MarkerService {
 
     /// Removes the markers of `owner` on `resource`, and the resource once no owner is left.
     fn delete(&mut self, resource: &str, owner: &str) -> bool {
-        let Some(index) = self.by_resource.iter().position(|(key, _)| key == resource) else { return false };
-        let owners = &mut self.by_resource[index].1;
+        let Some(&key) = self.keys.get(resource) else { return false };
+        let (_, owners) = self.by_resource.get_mut(&key).expect("a resource in `keys` has its entry");
         let Some(position) = owners.iter().position(|entry| entry.owner == owner) else { return false };
         owners.remove(position);
         if owners.is_empty() {
-            self.by_resource.remove(index);
+            self.by_resource.remove(&key);
+            self.keys.remove(resource);
         }
+        self.changed();
         true
     }
 }
@@ -451,5 +478,132 @@ mod tests {
         let read = service.read(resource("file:///a"));
         assert_eq!((read[0].start_line, read[0].start_column, read[0].end_line, read[0].end_column), (1, 1, 1, 1));
         assert_eq!(service.statistics(), MarkerStatistics { errors: 1, warnings: 1, infos: 1, unknowns: 0 });
+    }
+
+    #[test]
+    fn the_statistics_and_the_revision_follow_each_change() {
+        let mut service = MarkerService::default();
+        let errors = |service: &MarkerService| service.statistics().errors;
+        service.change_one("o", "file:///a", &[data(), data()], false);
+        assert_eq!(errors(&service), 2);
+        service.change_one("o", "file:///a", &[data()], false);
+        assert_eq!(errors(&service), 1);
+        let revision = service.revision();
+        service.change_one("other", "file:///a", &[], false);
+        service.change_all("other", &[]);
+        assert_eq!(service.revision(), revision, "nothing changed");
+        service.change_all("o", &[]);
+        assert_ne!(service.revision(), revision);
+        assert_eq!(errors(&service), 0);
+    }
+
+    /// The service without its index: each call walks the resources.
+    #[derive(Default)]
+    struct ScannedMarkers(Vec<(String, Vec<OwnerMarkers>)>);
+
+    impl ScannedMarkers {
+        fn change_one(&mut self, owner: &str, resource: &str, data: &[Value], is_truncated: bool) -> Vec<String> {
+            if data.is_empty() {
+                return if self.delete(resource, owner) { vec![resource.to_string()] } else { Vec::new() };
+            }
+            let markers = data.iter().filter_map(|data| Marker::new(owner, resource, data)).map(Arc::new).collect();
+            self.set(resource, OwnerMarkers { owner: owner.to_string(), markers, is_truncated });
+            vec![resource.to_string()]
+        }
+
+        fn change_all(&mut self, owner: &str, data: &[(String, Value)]) -> Vec<String> {
+            let mut changes: Vec<String> = self.0.iter().filter(|(_, owners)| owners.iter().any(|entry| entry.owner == owner && !entry.markers.is_empty())).map(|(resource, _)| resource.clone()).collect();
+            for resource in changes.clone() {
+                self.delete(&resource, owner);
+            }
+            let mut groups: Vec<(String, Vec<Arc<Marker>>)> = Vec::new();
+            for (resource, data) in data {
+                let marker = Arc::new(Marker::new(owner, resource, data).unwrap());
+                match groups.iter_mut().find(|(key, _)| key == resource) {
+                    Some((_, markers)) => markers.push(marker),
+                    None => {
+                        groups.push((resource.clone(), vec![marker]));
+                        changes.push(resource.clone());
+                    }
+                }
+            }
+            for (resource, markers) in groups {
+                self.set(&resource, OwnerMarkers { owner: owner.to_string(), markers, is_truncated: false });
+            }
+            changes
+        }
+
+        fn set(&mut self, resource: &str, markers: OwnerMarkers) {
+            let index = self.0.iter().position(|(key, _)| key == resource).unwrap_or_else(|| {
+                self.0.push((resource.to_string(), Vec::new()));
+                self.0.len() - 1
+            });
+            let owners = &mut self.0[index].1;
+            match owners.iter_mut().find(|entry| entry.owner == markers.owner) {
+                Some(entry) => *entry = markers,
+                None => owners.push(markers),
+            }
+        }
+
+        fn delete(&mut self, resource: &str, owner: &str) -> bool {
+            let Some(index) = self.0.iter().position(|(key, _)| key == resource) else { return false };
+            let owners = &mut self.0[index].1;
+            let Some(position) = owners.iter().position(|entry| entry.owner == owner) else { return false };
+            owners.remove(position);
+            if owners.is_empty() {
+                self.0.remove(index);
+            }
+            true
+        }
+
+        fn read(&self, options: ReadOptions) -> Vec<Arc<Marker>> {
+            let entries = self.0.iter().filter(|(resource, _)| options.resource.is_none_or(|wanted| wanted == resource)).flat_map(|(_, owners)| owners);
+            let markers = entries.filter(|entry| options.owner.is_none_or(|wanted| wanted == entry.owner)).flat_map(|entry| &entry.markers);
+            let accepted = markers.filter(|marker| options.severities.is_none_or(|severities| severities & marker.severity == marker.severity));
+            accepted.take(options.take.filter(|take| *take > 0).unwrap_or(usize::MAX)).cloned().collect()
+        }
+    }
+
+    #[test]
+    fn the_index_reads_and_changes_as_a_scan_of_the_resources_does() {
+        const OWNERS: [&str; 3] = ["ts", "eslint", "tsc"];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |end: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % end as u64) as usize
+        };
+        let resources: Vec<String> = (0..12).map(|file| format!("{}:///w/{file}.ts", if file % 5 == 4 { "inmemory" } else { "file" })).collect();
+        let (mut service, mut scanned) = (MarkerService::default(), ScannedMarkers::default());
+        for step in 0..3000 {
+            let owner = OWNERS[random(3)];
+            let count = random(4);
+            let mut data = || (resources[random(12)].clone(), random_marker_data([HINT, INFO, WARNING, ERROR][random(4)]));
+            let markers: Vec<(String, Value)> = (0..count).map(|_| data()).collect();
+            if random(8) == 0 {
+                assert_eq!(service.change_all(owner, &markers), scanned.change_all(owner, &markers), "step {step}");
+            } else {
+                let (resource, is_truncated) = (&resources[random(12)], random(2) == 0);
+                let markers: Vec<Value> = markers.into_iter().map(|(_, data)| data).collect();
+                assert_eq!(service.change_one(owner, resource, &markers, is_truncated), scanned.change_one(owner, resource, &markers, is_truncated), "step {step}");
+            }
+            let (owner, resource, severities, take) = (OWNERS[random(3)], &resources[random(12)], random(16) as u8, random(5));
+            let options = || {
+                [
+                    ReadOptions::default(),
+                    ReadOptions { owner: Some(owner), severities: Some(severities), ..Default::default() },
+                    ReadOptions { resource: Some(resource), take: Some(take), ..Default::default() },
+                    ReadOptions { owner: Some(owner), resource: Some(resource), severities: Some(severities), take: Some(take) },
+                ]
+            };
+            for (indexed, scan) in options().into_iter().zip(options()) {
+                assert_eq!(service.read(indexed), scanned.read(scan), "step {step}");
+            }
+            let counted = |severity: u8| scanned.read(ReadOptions::default()).iter().filter(|marker| marker.severity == severity && marker.resource.starts_with("file:")).count();
+            assert_eq!(service.statistics(), MarkerStatistics { errors: counted(ERROR), warnings: counted(WARNING), infos: counted(INFO), unknowns: counted(HINT) }, "step {step}");
+            let truncated = scanned.0.iter().any(|(key, owners)| key == resource && owners.iter().any(|entry| entry.is_truncated));
+            assert_eq!(service.is_source_truncated(resource), truncated, "step {step}");
+        }
     }
 }

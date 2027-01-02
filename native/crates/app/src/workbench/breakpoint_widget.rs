@@ -268,7 +268,7 @@ impl Workbench {
     }
 
     /// The glyph margin of one line: its breakpoint, the stack frame arrow, or the hint under the pointer.
-    pub(super) fn breakpoint_glyph_margin(&self, editor: &OpenEditor, index: usize, width: f32, line_height: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn breakpoint_glyph_margin(&self, editor: &OpenEditor, index: usize, width: f32, line_height: f32, icon: Option<Div>, cx: &mut Context<Self>) -> AnyElement {
         let line = index as u32 + 1;
         let uri_string = editor.document().uri_string();
         let model = &self.debug.model;
@@ -288,10 +288,15 @@ impl Workbench {
                 cell = cell.child(div().absolute().inset_0().flex().items_center().justify_center().child(self.breakpoint_icon(icon, 16.)));
             }
             // breakpointEditorContribution.ts `onMouseMove`: the hint only where breakpoints can be set.
-            (None, None) if self.debug_view_hint_line() == Some((uri_string.clone(), index)) && self.can_set_breakpoints_in(editor) => {
+            // shortcut: one lane, where glyphMargin.ts puts an extension's icon (center) and a breakpoint (right) side by
+            // side: a breakpoint, a stack frame or a test covers the icon, and the icon the hint; add lanes when both matter.
+            (None, None) if icon.is_none() && self.debug_view_hint_line() == Some((uri_string.clone(), index)) && self.can_set_breakpoints_in(editor) => {
                 cell = cell.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.4).child(self.breakpoint_icon("debug-hint", 16.)));
             }
-            (None, None) => cell = cell.children(self.test_glyph(editor, line, cx)),
+            (None, None) => {
+                let test = self.test_glyph(editor, line, cx);
+                cell = cell.children(test.or_else(|| icon.map(|icon| icon.debug_selector(move || format!("gutter-icon-{index}")).into_any_element())));
+            }
             (None, Some(_)) => {}
         }
         if let Some(icon) = frame {
@@ -338,7 +343,6 @@ impl Workbench {
         if let Some(frame) = self.call_stack_frame(editor) {
             return vec![(frame.line as u32, true, false)];
         }
-        let path = editor.document().path.to_string_lossy().into_owned();
         let mut frames = Vec::new();
         for session in &self.debug.sessions {
             let session_focused = self.debug.focus.session.as_deref() == Some(session.id.as_str());
@@ -346,7 +350,7 @@ impl Workbench {
                 let Some(top) = thread.frames.first() else { continue };
                 let focused = thread.frames.iter().find(|frame| session_focused && Some(frame.id) == self.debug.focus.frame && frame.id != top.id);
                 for (frame, is_top) in focused.map(|frame| (frame, false)).into_iter().chain([(top, true)]) {
-                    if frame.path() == Some(&*path) && editor.document().scheme == "file" {
+                    if frame.is_in(&editor.document()) {
                         frames.push((frame.line, is_top, session_focused));
                     }
                 }
@@ -384,13 +388,9 @@ impl Workbench {
 
     fn stack_frame_columns(&self, editor: &OpenEditor, char_width: f32) -> Vec<InjectedText> {
         let document = editor.document();
-        if document.scheme != "file" {
-            return Vec::new();
-        }
-        let path = document.path.to_string_lossy();
         let mut injections = Vec::new();
         for thread in self.debug.sessions.iter().flat_map(|session| &session.threads).filter(|thread| thread.stopped) {
-            let Some(top) = thread.frames.first().filter(|frame| frame.column > 1 && frame.path() == Some(&*path)) else { continue };
+            let Some(top) = thread.frames.first().filter(|frame| frame.column > 1 && frame.is_in(&document)) else { continue };
             // An adapter's line out of the model (callStackEditorContribution.ts warns and skips it).
             let Some((index, line)) = (top.line as usize).checked_sub(1).and_then(|index| Some((index, document.lines.get(index)?))) else { continue };
             let injection = stack_frame_column(line, index, top.column as usize, char_width);
@@ -749,7 +749,9 @@ mod tests {
         let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
         let dir = std::env::temp_dir().join(format!("rscode-{}", crate::test_name()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.js");
+        // Windows file labels use an upper-case drive, while the adapter's fsPath uses lower case (rscode#1807).
+        let file = crate::quick_input::normalize_drive_letter(&dir.join("a.js").to_string_lossy());
+        let path = crate::uri::Uri::file(&file).fs_path();
         std::fs::write(&file, "let a = f();\n  g();\n").unwrap();
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
         let stop_at = |line: u32, column: u32, workbench: &mut Workbench| {
@@ -757,12 +759,16 @@ mod tests {
             session.set_threads(&[json!({ "id": 1, "name": "main" })]);
             let thread = session.thread_mut(1).unwrap();
             thread.stopped = true;
-            thread.frames = vec![crate::debug::session::StackFrame { id: 3, source: json!({ "path": file.to_string_lossy() }), line, column, ..Default::default() }];
+            thread.frames = vec![crate::debug::session::StackFrame { id: 3, source: json!({ "path": path }), line, column, ..Default::default() }];
             workbench.debug.sessions = vec![session];
+            workbench.debug.focus.session = Some("s".into());
         };
         workbench.update_in(cx, |workbench, window, cx| {
-            workbench.open_file(file.clone(), true, window, cx);
+            workbench.open_file(file.into(), true, window, cx);
             stop_at(1, 9, workbench);
+            let editor = workbench.editors.active().unwrap();
+            assert_eq!(workbench.stack_frame_glyph(editor, 1), Some("debug-stackframe"));
+            assert!(workbench.stack_frame_line(editor, 0).is_some());
         });
         cx.run_until_parked();
         let injected = |workbench: &Workbench| workbench.editors.active().unwrap().injected_text.iter().map(|injection| (injection.position.line, injection.position.column, injection.columns * workbench.editors.viewport.char_width)).collect::<Vec<_>>();

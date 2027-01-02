@@ -1,7 +1,7 @@
 //! decorationsService.ts with mainThreadDecorations.ts: the file decorations extensions provide (git's status
 //! letters and colors), fetched per resource on demand, cached, merged across providers and bubbled to folders.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -47,8 +47,9 @@ pub const EXPLORER_PROVIDER: u64 = u64::MAX - 1;
 pub struct Decorations {
     /// Provider handles, the newest first (`_provider.unshift`).
     providers: Vec<u64>,
-    /// By resource path (case-insensitive, as the TernarySearchTree's `ignorePathCasingKeyFn`), then provider.
-    cache: HashMap<String, HashMap<u64, Entry>>,
+    /// By resource path (case-insensitive, as the TernarySearchTree's `ignorePathCasingKeyFn`), then provider. Sorted,
+    /// so a folder reads its descendants without the rest.
+    cache: BTreeMap<String, HashMap<u64, Entry>>,
     /// Resources a label asked for that are not requested yet, per provider.
     wanted: HashSet<(u64, String)>,
     next_id: u64,
@@ -115,17 +116,17 @@ impl Decorations {
         }
         let mut bubbled = false;
         if include_children {
-            let separators = ['/', std::path::MAIN_SEPARATOR];
             let folder = key(path);
-            let folder = folder.trim_end_matches(separators);
-            for (child, entries) in &self.cache {
-                if !child.strip_prefix(folder).is_some_and(|rest| rest.starts_with(separators)) {
-                    continue;
-                }
-                for (handle, entry) in entries {
-                    if let Some(Some(child_data)) = entry.as_ref().map(Option::as_ref).filter(|data| data.is_some_and(|data| data.bubble)) {
-                        bubbled = true;
-                        data.push((rank(handle), child_data));
+            let folder = folder.trim_end_matches(['/', std::path::MAIN_SEPARATOR]);
+            let separators: &[&str] = if cfg!(windows) { &["/", "\\"] } else { &["/"] };
+            for separator in separators {
+                let prefix = format!("{folder}{separator}");
+                for (_, entries) in self.cache.range(prefix.clone()..).take_while(|(child, _)| child.starts_with(&prefix)) {
+                    for (handle, entry) in entries {
+                        if let Some(Some(child_data)) = entry.as_ref().map(Option::as_ref).filter(|data| data.is_some_and(|data| data.bubble)) {
+                            bubbled = true;
+                            data.push((rank(handle), child_data));
+                        }
                     }
                 }
             }
@@ -214,6 +215,7 @@ mod tests {
         assert!(decorations.take_requests().is_empty(), "cached");
         let folder = decorations.decoration("/w/src", true).unwrap();
         assert!(folder.bubbled);
+        assert_eq!(decorations.decoration("/w/sr", true), None, "a folder whose name only starts the same");
         assert_eq!((folder.letter, folder.tooltip.as_deref(), folder.color.as_deref()), (None, Some("Contains emphasized items"), Some("gitDecoration.modifiedResourceForeground")));
         let _pack = crate::nls::test_pack::set(json!({ "vs/workbench/services/decorations/browser/decorationsService": { "bubbleTitle": "Zawiera wyróżnione elementy" } }));
         assert_eq!(decorations.decoration("/w/src", true).unwrap().tooltip.as_deref(), Some("Zawiera wyróżnione elementy"));

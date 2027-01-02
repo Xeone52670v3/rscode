@@ -15,6 +15,7 @@ const source = join(targetDir, `RSCode-win32-${arch}`);
 const out = process.env.OUT ?? targetDir;
 const productPath = join(source, 'resources/app/product.json');
 const product = JSON.parse(readFileSync(productPath, 'utf8'));
+if (typeof product.urlProtocol !== 'string' || !/^[a-z][a-z0-9+.-]*$/i.test(product.urlProtocol)) throw new Error('Expected a product URL scheme');
 product.target = target;
 if (process.env.RELEASE) {
 	product.release = Number(process.env.RELEASE);
@@ -29,7 +30,7 @@ const temp = mkdtempSync(join(tmpdir(), 'rscode-setup-'));
 try {
 	const manifest = join(temp, 'product.json');
 	writeFileSync(manifest, JSON.stringify(product, null, '\t'));
-	await Bun.$`iscc -Q -DInstallTarget=${target} -DProductFile=${manifest} -DSourceDir=${source} -DOutputDir=${out} -DArch=${arch} -DVersion=${version} -DRawVersion=${rawVersion} -DNameLong=${product.nameLong} -DNameShort=${product.nameShort} -DApplicationName=${product.applicationName} -DRepoDir=${process.cwd()} -DUpstream=${vscodeSrc} port/tools/windows/code.iss`;
+	await Bun.$`iscc -Q -DInstallTarget=${target} -DProductFile=${manifest} -DSourceDir=${source} -DOutputDir=${out} -DArch=${arch} -DVersion=${version} -DRawVersion=${rawVersion} -DNameLong=${product.nameLong} -DNameShort=${product.nameShort} -DApplicationName=${product.applicationName} -DUrlProtocol=${product.urlProtocol} -DRepoDir=${process.cwd()} -DUpstream=${vscodeSrc} port/tools/windows/code.iss`;
 } finally {
 	rmSync(temp, { recursive: true, force: true });
 }

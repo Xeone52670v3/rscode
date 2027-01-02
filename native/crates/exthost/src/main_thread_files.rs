@@ -50,7 +50,7 @@ pub struct MainThreadFiles {
     watcher: Option<Watcher>,
     /// The window's workspace changes (`FileChanges`), forwarded as uncorrelated `file` events.
     workspace_changes: FileChangesSubscription,
-    /// Requests that reused the workspace stream, retained until `$unwatch` across coverage changes.
+    /// Flat requests, which reuse the workspace stream while it covers them, retained until `$unwatch`.
     reused: HashMap<u64, WorkspaceFileWatch>,
     /// Correlated extension watchers and `vscode-userdata` watchers each get their own, so their events carry the
     /// session and the scheme.
@@ -145,13 +145,10 @@ impl MainThreadFiles {
             for (&id, request) in &mut self.reused {
                 let covered = self.workspace_changes.covers_flat(&request.path);
                 if covered && request.has_fallback {
-                    watcher.unwatch(id);
+                    watcher.queue_unwatch(id);
                     request.has_fallback = false;
                 } else if !covered && !request.has_fallback {
-                    // Watcher retains the request even if starting its suspension poller fails.
-                    if let Err(error) = watcher.watch(id, &request.path, false, &[]) {
-                        eprintln!("[File Watcher] {}: {error}", request.path.display());
-                    }
+                    watcher.queue_watch(id, request.path.clone(), false, Vec::new());
                     request.has_fallback = true;
                 }
             }
@@ -251,7 +248,7 @@ fn call(session: &mut Session, method: &str, args: &[Arg]) -> Result<Reply, File
             let watch_session = json(0).as_u64().unwrap_or_default();
             let main_thread = files(fs.session);
             if let Some(watcher) = &mut main_thread.watcher {
-                watcher.unwatch(watch_session);
+                watcher.queue_unwatch(watch_session);
             }
             main_thread.reused.remove(&watch_session);
             main_thread.correlated.remove(&watch_session);
@@ -303,10 +300,10 @@ fn watch(fs: &mut Providers, watch_session: u64, uri: &Value, options: &Value, c
     let main_thread = files(fs.session);
     // FileUserDataProvider.watch: the disk changes reach the watcher as `vscode-userdata` changes.
     let scheme = if resource.scheme == files::user_data::SCHEME { files::user_data::SCHEME } else { "file" };
-    let watched = if (correlate && !recursive) || scheme == files::user_data::SCHEME {
+    if (correlate && !recursive) || scheme == files::user_data::SCHEME {
         let sender = main_thread.sender.clone();
         let session = correlate.then_some(watch_session);
-        Watcher::new(move |changes| {
+        let watched = Watcher::new(move |changes| {
             let _ = sender.send((session, scheme, changes));
         })
         .and_then(|mut watcher| {
@@ -314,19 +311,21 @@ fn watch(fs: &mut Providers, watch_session: u64, uri: &Value, options: &Value, c
             watcher.watch(watch_session, &path, recursive, &excludes)?;
             main_thread.correlated.insert(watch_session, watcher);
             Ok(())
-        })
-    } else if !recursive && excludes.is_empty() && main_thread.workspace_changes.covers_flat(&path) {
+        });
+        if let Err(err) = watched {
+            eprintln!("[File Watcher] {}: {err}", path.display());
+        }
+    } else if !recursive && excludes.is_empty() {
         // nodejsWatcherLib.ts `doWatchWithExistingWatcher` and baseWatcher.ts `doMonitorWithExistingWatcher`:
-        // uncorrelated changes already arrive via `$onFileEvent`.
-        main_thread.reused.insert(watch_session, WorkspaceFileWatch { path, has_fallback: false });
-        return;
+        // uncorrelated changes already arrive via `$onFileEvent`. `take_events` follows the coverage from here on.
+        let has_fallback = !main_thread.workspace_changes.covers_flat(&path);
+        if has_fallback && let Some(watcher) = &mut main_thread.watcher {
+            watcher.queue_watch(watch_session, path.clone(), false, excludes);
+        }
+        main_thread.reused.insert(watch_session, WorkspaceFileWatch { path, has_fallback });
     } else if let Some(watcher) = &mut main_thread.watcher {
-        watcher.watch(watch_session, &path, recursive, &excludes)
-    } else {
-        return;
-    };
-    if let Err(err) = watched {
-        eprintln!("[File Watcher] {}: {err}", path.display());
+        // The session answers every other call of the extension host: a large tree takes seconds (rscode#1643).
+        watcher.queue_watch(watch_session, path, recursive, excludes);
     }
 }
 
@@ -365,6 +364,15 @@ impl Providers<'_> {
 
     fn setting(&mut self, key: &str, resource: Option<&Path>) -> Value {
         let settings = files(self.session).settings.lock().unwrap();
+        // Configuration uses the folder path as opened, while a Windows file URI can differ in case.
+        let resource = if cfg!(windows) {
+            resource.and_then(|path| {
+                let folders = &settings.workspace.as_ref()?.folders;
+                crate::main_thread_workspace::folders_containing(folders, path).max_by_key(|folder| folder.components().count())
+            })
+        } else {
+            resource
+        };
         settings.get_value(Some(key), &Overrides { resource, ..Overrides::default() }).unwrap_or(Value::Null)
     }
 
@@ -646,8 +654,8 @@ impl WorkingCopyFiles for Providers<'_> {
 
     /// `TextFileService.getEncodedReadable` of empty text: the BOM `getWriteEncoding` enforces for the encoding.
     fn empty_file(&mut self, resource: &Resource) -> Vec<u8> {
-        let path = (resource.scheme == "file").then(|| Path::new(&resource.path));
-        match self.setting("files.encoding", path).as_str() {
+        let path = (resource.scheme == "file").then(|| files::disk::fs_path(resource));
+        match self.setting("files.encoding", path.as_deref()).as_str() {
             Some("utf8bom") => vec![0xEF, 0xBB, 0xBF],
             Some("utf16be") => vec![0xFE, 0xFF],
             Some("utf16le") => vec![0xFF, 0xFE],
@@ -766,17 +774,17 @@ mod tests {
         main.take_events();
         assert!(main.watcher.as_ref().unwrap().roots().is_empty(), "fallback survived restored workspace coverage");
 
-        // FSEvents can fold an update into the file's creation. Probe until the restored
-        // watch reports an update, then require a quiet interval before the measured write.
+        // FSEvents can report an update of a new file as its creation, for half a minute. Probe until the restored
+        // watch reports the file at all, then require a quiet interval before the measured write.
         let quiet = Duration::from_millis(400);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut interval = quiet;
         let mut ready = false;
         loop {
-            assert!(deadline.saturating_duration_since(std::time::Instant::now()) >= interval, "restored watch did not settle (updated: {ready})");
+            assert!(deadline.saturating_duration_since(std::time::Instant::now()) >= interval, "restored watch did not settle (reported: {ready})");
             match main.receiver.recv_timeout(interval) {
                 Ok((_, _, batch)) => {
-                    if batch.iter().any(|change| change.path == file && change.kind == ChangeType::Updated) {
+                    if batch.iter().any(|change| change.path == file) {
                         ready = true;
                         interval = quiet;
                     }
@@ -797,7 +805,7 @@ mod tests {
         let mut deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
             for event in main.take_events() {
-                let hits = event["changed"].as_array().unwrap().iter().filter(|uri| **uri == wanted).count();
+                let hits = ["created", "changed"].iter().flat_map(|kind| event[*kind].as_array().unwrap()).filter(|uri| **uri == wanted).count();
                 if hits > 0 && changed == 0 {
                     deadline = std::time::Instant::now() + quiet;
                 }
@@ -812,6 +820,32 @@ mod tests {
         let main = files(&mut session);
         main.take_events();
         assert!(main.watcher.as_ref().unwrap().roots().is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The window reaches a folder that joins the workspace after its walk of the others (rscode#1643): an extension's
+    /// own flat watch in it, made before, would report every change a second time.
+    #[test]
+    fn a_flat_watch_ends_once_the_window_watches_its_folder() {
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None)));
+        let folder = std::env::temp_dir().join(format!("workspace-late-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let changes = FileChanges::default();
+        let mut window = Watcher::new(|_| {}).unwrap();
+        changes.set_workspace_watcher(&window);
+        let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.files = Some(MainThreadFiles::new(&changes, &[], settings, crate::Inbox::default().waker(), Arc::new(|_| {})));
+        let args = [json!("vscode.git"), json!(1), file_uri(&folder), json!({ "recursive": false }), json!(false)].map(Arg::Json);
+        assert!(matches!(serve(&mut session, 1, "$watch", &args), Message::ReplyOk { .. }));
+        let main = files(&mut session);
+        assert_eq!(main.watcher.as_ref().unwrap().roots(), std::slice::from_ref(&folder));
+        window.watch(1, &folder, true, &[]).unwrap();
+        main.take_events();
+        assert!(main.watcher.as_ref().unwrap().roots().is_empty(), "the window and the extension host both watch the folder");
+        window.unwatch(1);
+        main.take_events();
+        assert_eq!(main.watcher.as_ref().unwrap().roots(), std::slice::from_ref(&folder));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -941,5 +975,61 @@ mod tests {
         let args = [json!("ext.id"), json!(3), file_uri(Path::new("/nonexistent/fol\0der")), json!({ "recursive": false }), json!(true)].map(Arg::Json);
         assert!(matches!(serve(&mut session, 1, "$watch", &args), Message::ReplyOk { .. }));
         assert_eq!(reported.try_iter().count(), 1);
+    }
+
+    /// mainThreadFileSystemEventService.ts `$watch` does not wait for the watcher: here it is still busy with the first
+    /// request, whose error handler holds it.
+    #[test]
+    fn a_watch_and_its_end_reply_while_the_watcher_is_busy() {
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None)));
+        let folder = std::env::temp_dir().join(format!("watch-replies-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let (release, released) = channel::<()>();
+        let (freed, free) = channel();
+        let (released, freed) = (Mutex::new(released), Mutex::new(freed));
+        let on_error: OnError = Arc::new(move |_: &_| {
+            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            let _ = freed.lock().unwrap().send(());
+        });
+        let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.files = Some(MainThreadFiles::new(&FileChanges::default(), &[], settings, crate::Inbox::default().waker(), on_error));
+        let failing = Path::new("/nonexistent/fol\0der");
+        for (watch_session, path, recursive) in [(1, failing, false), (2, folder.as_path(), true)] {
+            let args = [json!("ext.id"), json!(watch_session), file_uri(path), json!({ "recursive": recursive }), json!(false)].map(Arg::Json);
+            assert!(matches!(serve(&mut session, 1, "$watch", &args), Message::ReplyOk { .. }));
+        }
+        assert!(matches!(serve(&mut session, 2, "$unwatch", &[Arg::Json(json!(2))]), Message::ReplyOk { .. }));
+        assert!(free.try_recv().is_err(), "a reply waited for the watcher");
+        drop(release);
+        assert_eq!(files(&mut session).watcher.as_ref().unwrap().roots(), [failing], "the ended watch is gone");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn empty_file_reads_folder_encoding_for_file_uri() {
+        let dir = std::env::temp_dir().join(format!("mtf-empty-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("test.code-workspace");
+        std::fs::create_dir_all(dir.join("repo/.vscode")).unwrap();
+        std::fs::create_dir_all(dir.join("other/.vscode")).unwrap();
+        std::fs::write(&workspace, r#"{ "folders": [{ "path": "repo" }, { "path": "other" }], "settings": { "files.encoding": "utf8" } }"#).unwrap();
+        std::fs::write(dir.join("repo/.vscode/settings.json"), r#"{ "files.encoding": "utf8bom" }"#).unwrap();
+        std::fs::write(dir.join("other/.vscode/settings.json"), r#"{ "files.encoding": "utf16le" }"#).unwrap();
+        let workspace = config::workspace::Workspace::from_file(workspace);
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace))));
+        let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.files = Some(MainThreadFiles::new(&FileChanges::default(), &[], settings, crate::Inbox::default().waker(), Arc::new(|_: &_| {})));
+        let mut providers = Providers { session: &mut session };
+        let file = |path: &str| Resource::from_fs_path(&dir.join(path));
+        assert_eq!(providers.empty_file(&file("repo/new.txt")), [0xEF, 0xBB, 0xBF]);
+        assert_eq!(providers.empty_file(&file("other/new.txt")), [0xFF, 0xFE]);
+        assert!(providers.empty_file(&file("new.txt")).is_empty());
+        let mixed = providers.empty_file(&file("Repo/new.txt"));
+        assert_eq!(mixed, if cfg!(windows) { vec![0xEF, 0xBB, 0xBF] } else { vec![] });
+        let virtual_file = Resource { scheme: "memfs".into(), ..file("repo/new.txt") };
+        assert!(providers.empty_file(&virtual_file).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

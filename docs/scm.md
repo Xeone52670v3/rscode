@@ -26,7 +26,7 @@ The app owns the view state, which the host learns of in three calls: the select
 
 Two methods never reach `apply`, because they carry no state, only "ask again": `$onDidChangeHistoryProviderHistoryItemRefs` refreshes the Graph (a silent change of a scrolled Graph only marks it outdated) and `$onDidChangeArtifacts` reloads the artifacts.
 
-The Graph, the artifacts and the quick diff originals are pulled, not pushed: the app asks `ExtHostSCM` (`$provideHistoryItems`, `$provideHistoryItemChanges`, `$provideArtifacts`, `$provideOriginalResource`) and draws the answer. The Graph reloads when `app/src/workbench/scm_graph_view.rs::update_scm_graph` sees another active repository or other current refs, and only while its pane is expanded.
+The app asks `ExtHostSCM` for the Graph, the artifacts and the quick diff originals (`$provideHistoryItems`, `$provideHistoryItemChanges`, `$provideArtifacts`, `$provideOriginalResource`) and draws the answer. While the Graph is visible, `app/src/workbench/scm_graph_view.rs::update_scm_graph` reloads it when the active repository or current ref ID changes. Assigning a history provider clears the previous provider's refs and invalidates the Graph for that repository, even if the new provider reports the same branch. For revision changes within one provider on the same branch, `scm_history_item_refs_changed` uses the provider's silent flag to decide whether to refresh or show the Outdated badge.
 
 **Invariant:** `$spliceResourceStates` carries several splices per group, whose indices all refer to the list before the call. `app/src/scm.rs::splice_resource_states` applies them last first. Applied in order, the second splice lands on the wrong rows.
 

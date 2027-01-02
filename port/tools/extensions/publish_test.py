@@ -46,6 +46,7 @@ class Moderation(unittest.TestCase):
                 base = commit()
                 folder = Path("extensions/community-theme")
                 shutil.copytree(template, folder)
+                shutil.copytree(template, "extensions/builtin/theme")
                 manifest = folder / "package.json"
                 data = json.loads(manifest.read_bytes())
                 data["publisher"] = "community"

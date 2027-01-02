@@ -51,6 +51,12 @@ fn expression_label(variable: &Variable) -> String {
     format!("{}\n{}", variable.name, variable.value)
 }
 
+/// `FindFilter.filter` in filter mode: an element shows when one of its labels matches.
+pub(super) fn repl_find_keeps(query: Option<&FindQuery>, element: &ReplElement) -> bool {
+    let Some(query) = query.filter(|query| query.filter_mode) else { return true };
+    repl_element_labels(element).iter().any(|label| label_matches(&query.pattern, label, query.fuzzy).is_some())
+}
+
 impl Workbench {
     pub(super) fn repl_find_query(&self) -> Option<FindQuery> {
         let find = &self.debug_console.find;
@@ -66,12 +72,6 @@ impl Workbench {
 
     fn repl_find_fuzzy(&self) -> bool {
         self.debug_console.find.fuzzy.unwrap_or_else(|| self.setting("workbench.list.defaultFindMatchType") != json!("contiguous"))
-    }
-
-    /// `FindFilter.filter` in filter mode: an element shows when one of its labels matches.
-    pub(super) fn repl_find_keeps(&self, element: &ReplElement) -> bool {
-        let Some(query) = self.repl_find_query().filter(|query| query.filter_mode) else { return true };
-        repl_element_labels(element).iter().any(|label| label_matches(&query.pattern, label, query.fuzzy).is_some())
     }
 
     /// The matched chars of a label, for its `HighlightedLabel`.

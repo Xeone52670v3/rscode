@@ -208,6 +208,45 @@ mod tests {
         assert_eq!(label_config(Some("long")), (Verbosity::Long, false));
     }
 
+    /// multiEditorTabsControl.ts `redrawTabLabel` and `toEditorIndex`: eight compact tabs count towards the
+    /// second row's “9: ” and “10: ” prefixes without showing a prefix themselves.
+    #[gpui::test]
+    fn show_tab_index_numbers_the_group_tabs(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = workbench_with("tab-index", &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"], cx);
+        workbench.update(cx, |workbench, cx| {
+            std::fs::create_dir_all(dir.join("User")).unwrap();
+            let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+            workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+            workbench.update_setting("workbench.editor.pinnedTabsOnSeparateRow", true.into());
+            workbench.update_setting("workbench.editor.pinnedTabSizing", "compact".into());
+            for index in 0..8 {
+                workbench.editors.stick(index);
+            }
+            workbench.editors_changed(cx);
+        });
+        let widths = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("editor-tab-0").unwrap().top() < cx.debug_bounds("editor-tab-8").unwrap().top());
+            ["tab-name-8", "tab-name-9"].map(|name| cx.debug_bounds(name).unwrap().size.width)
+        };
+        let plain = widths(cx);
+        let compact = cx.debug_bounds("tab-name-0");
+        let set = |enabled: bool, cx: &mut gpui::VisualTestContext| {
+            workbench.update(cx, |workbench, cx| {
+                workbench.update_setting("workbench.editor.showTabIndex", enabled.into());
+                cx.notify();
+            });
+        };
+        set(true, cx);
+        let numbered = widths(cx);
+        assert!(numbered[0] > plain[0]);
+        assert!(numbered[1] - plain[1] > numbered[0] - plain[0]);
+        assert_eq!(cx.debug_bounds("tab-name-0"), compact);
+        set(false, cx);
+        assert_eq!(widths(cx), plain);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Two `Cargo.toml` tabs draw the part of their paths that differs and a lone `main.rs` nothing; `labelFormat: short` gives every file tab its
     /// folder, after the change clears the cached descriptions.
     #[gpui::test]

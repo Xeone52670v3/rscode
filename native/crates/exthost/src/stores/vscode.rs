@@ -3,12 +3,11 @@
 //! (extensionDownloader.ts).
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
-use super::{Asset, CURRENT_TARGET_PLATFORM, ExtensionInfo, GalleryExtension, GalleryVersion, Operation, QueryOptions, SortBy, Store, UNDEFINED, UNIVERSAL, UNKNOWN, Verify, download_location, is_extension_identifier, is_store_url, target_platform_label};
+use super::{Asset, CURRENT_TARGET_PLATFORM, ExtensionInfo, GalleryExtension, GalleryVersion, OVERLAP, Operation, QueryOptions, SortBy, Store, UNDEFINED, UNIVERSAL, UNKNOWN, Verify, download_location, is_extension_identifier, is_store_url, overlapping, replace, request_timeout, target_platform_label};
 use crate::extension_validator::{is_engine_valid, semver_version};
 use crate::request::{Request, Response, request};
 use crate::scan::ScannedExtension;
@@ -52,6 +51,8 @@ mod flag {
     pub const INCLUDE_STATISTICS: u32 = 0x100;
     pub const INCLUDE_LATEST_VERSION_ONLY: u32 = 0x200;
     pub const UNPUBLISHED: u32 = 0x1000;
+    /// What `to_extension` reads.
+    pub const EXTENSION: u32 = INCLUDE_ASSET_URI | INCLUDE_CATEGORY_AND_TAGS | INCLUDE_FILES | INCLUDE_STATISTICS | INCLUDE_VERSION_PROPERTIES;
 }
 
 /// `Query`.
@@ -123,7 +124,16 @@ pub enum InstallError {
     Platform(String, &'static str),
     NoRelease(String),
     Incompatible(String, String),
+    MissingGalleryKey,
     Signature(&'static str),
+    /// An extension and the name of its disabled store.
+    StoreDisabled(String, String),
+    /// An extension and the id of its removed store.
+    StoreRemoved(String, String),
+    /// No store is enabled to ask for the extension.
+    NoStore(String),
+    /// The store of a listed extension changed its kind or key, or was disabled, since the listing.
+    SourceChanged(String),
 }
 
 impl std::error::Error for InstallError {}
@@ -137,7 +147,12 @@ impl std::fmt::Display for InstallError {
             Self::Platform(id, platform) => write!(f, "The '{id}' extension is not available in {} for the {platform} platform.", crate::product_name()),
             Self::NoRelease(name) => write!(f, "Can't install release version of '{name}' extension because it has no release version."),
             Self::Incompatible(id, version) => write!(f, "Can't install '{id}' extension because it is not compatible with the current version of {} (version {version}).", crate::product_name()),
+            Self::MissingGalleryKey => f.write_str("RSCode cannot verify this extension. The store provided a signature without the public key required for Open VSX verification."),
             Self::Signature(code) => write!(f, "Signature verification failed with '{code}' error."),
+            Self::StoreDisabled(id, store) => write!(f, "The extension '{id}' cannot be installed because its store '{store}' is disabled."),
+            Self::StoreRemoved(id, store) => write!(f, "The extension '{id}' cannot be installed because its store '{store}' was removed."),
+            Self::NoStore(id) => write!(f, "The extension '{id}' cannot be installed because no extension store is enabled. Enable one in Extensions: Manage Stores..."),
+            Self::SourceChanged(id) => write!(f, "The source of '{id}' changed or was disabled."),
         }
     }
 }
@@ -167,7 +182,7 @@ impl Gallery {
         anyhow::ensure!(is_store_url(url) && (!plain(url) || plain(&self.store.url)), "The store '{}' sent the URL '{url}', which is not https.", self.store.name);
         let [client, agent] = self.headers();
         let headers = [(client.0, client.1.as_str()), (agent.0, agent.1.as_str()), ("Accept", accept), ("Content-Type", "application/json")];
-        request(&Request { url, method: "GET", headers: &headers, body: None, timeout: Duration::from_secs(60) })
+        request(&Request { url, method: "GET", headers: &headers, body: None, timeout: request_timeout() })
     }
 
     /// `query`: the text's `category:`, `tag:` and `featured` become filters; returns the page and the total.
@@ -199,33 +214,31 @@ impl Gallery {
         self.query_gallery_extensions(query, &criteria)
     }
 
-    /// `getExtensions`: the latest-version resource for ids with a uuid and no version, the query for the rest
-    /// and for what the resource could not answer.
+    /// `getExtensions`: the latest version of ids with a uuid and no version, the query for the rest and for what has no
+    /// fitting latest version.
     pub fn get_extensions(&self, infos: &[ExtensionInfo], compatible: bool) -> anyhow::Result<Vec<GalleryExtension>> {
         self.get_extensions_for_platform(infos, compatible, CURRENT_TARGET_PLATFORM)
     }
 
-    /// `getExtensions` with `options.targetPlatform`.
+    /// `getExtensions` with `options.targetPlatform`. Port decision (port/notes.md, "Updates"): one query comes before
+    /// the resource.
     pub fn get_extensions_for_platform(&self, infos: &[ExtensionInfo], compatible: bool, target_platform: &'static str) -> anyhow::Result<Vec<GalleryExtension>> {
-        let mut result = Vec::new();
-        let mut to_query = Vec::new();
-        for info in infos {
-            if !is_extension_identifier(&info.id) {
-                continue;
-            }
-            if info.version.is_some() || info.uuid.is_none() {
-                to_query.push(info.clone());
-                continue;
-            }
-            match self.latest_gallery_extension(info, compatible, target_platform) {
-                Ok(Some(extension)) => result.push(extension),
-                Ok(None) => to_query.push(info.clone()),
-                Err(error) => {
-                    eprintln!("[gallery] Error while getting the latest version for the extension {}. {error:#}", info.id);
-                    to_query.push(info.clone());
-                }
+        let (latest, mut to_query): (Vec<ExtensionInfo>, Vec<ExtensionInfo>) =
+            infos.iter().filter(|info| is_extension_identifier(&info.id)).cloned().partition(|info| info.version.is_none() && info.uuid.is_some());
+        // Without `compatible` the resource falls back to versions of other platforms, which the query does not tell.
+        let mut answers = if compatible && latest.len() > OVERLAP { self.newest_versions(&latest, target_platform) } else { vec![None; latest.len()] };
+        let open: Vec<usize> = (0..latest.len()).filter(|&index| answers[index].is_none()).collect();
+        let resources = overlapping(&open, |&index| self.latest_gallery_extension(&latest[index], compatible, target_platform));
+        for (index, resource) in open.into_iter().zip(resources) {
+            answers[index] = resource.unwrap_or_else(|error| {
+                eprintln!("[gallery] Error while getting the latest version for the extension {}. {error:#}", latest[index].id);
+                None
+            });
+            if answers[index].is_none() {
+                to_query.push(latest[index].clone());
             }
         }
+        let mut result: Vec<GalleryExtension> = answers.into_iter().flatten().collect();
         if !to_query.is_empty() {
             result.extend(self.get_extensions_using_query_api(&to_query, compatible, target_platform)?);
         }
@@ -236,6 +249,46 @@ impl Gallery {
             result.extend(self.get_extensions_using_query_api(&by_name, compatible, target_platform)?);
         }
         Ok(result)
+    }
+
+    /// One query for the newest compatible version of every extension; None where the latest-version resource must answer.
+    fn newest_versions(&self, infos: &[ExtensionInfo], target_platform: &'static str) -> Vec<Option<GalleryExtension>> {
+        let uuids: Vec<String> = infos.iter().filter_map(|info| info.uuid.clone()).collect();
+        let mut query = Query::new(uuids.len()).with_filter(filter::EXTENSION_ID, &uuids);
+        query.flags = flag::INCLUDE_LATEST_VERSION_ONLY | flag::EXTENSION;
+        let raw_extensions = self.query_raw_gallery_extensions(&query).map_or_else(
+            |error| {
+                eprintln!("[gallery] Error while getting the newest versions of {} extensions. {error:#}", infos.len());
+                Vec::new()
+            },
+            |(raw_extensions, _)| raw_extensions,
+        );
+        let newest = |info: &ExtensionInfo| {
+            let raw = raw_extensions.iter().find(|raw| raw["extensionId"].as_str() == info.uuid.as_deref() && raw_id(raw).eq_ignore_ascii_case(&info.id))?;
+            self.newest_version(raw, info.pre_release, target_platform)
+        };
+        infos.iter().map(newest).collect()
+    }
+
+    /// The version `latest_gallery_extension` would choose, when an answer with the newest version of each platform
+    /// already tells it.
+    fn newest_version(&self, raw: &Value, pre_release: bool, target_platform: &'static str) -> Option<GalleryExtension> {
+        let all_target_platforms = all_target_platforms(raw);
+        let mut versions = raw["versions"].as_array()?.clone();
+        if versions.iter().any(|version| !version["files"].is_array()) {
+            return None;
+        }
+        sort_extension_versions(&mut versions, target_platform);
+        versions.retain(|version| is_target_platform_compatible(target_platform_of(version), &all_target_platforms, target_platform));
+        let wanted = |version: &Value| pre_release || !is_pre_release_version(version);
+        let chosen = versions.iter().position(wanted)?;
+        // A platform listed only with a newer pre-release may have a release the answer leaves out.
+        let has_listed_release = |newer: &Value| versions[chosen..].iter().any(|version| wanted(version) && target_platform_of(version) == target_platform_of(newer));
+        // The resource compares a release with a pre-release by number, which a list that is not newest first defeats.
+        let is_newest_first = !versions[chosen..].iter().any(|version| version_gt(version, &versions[chosen]));
+        let criteria = VersionCriteria { target_platform, compatible: true, version: VersionKind::Latest };
+        let settled = is_newest_first && versions[..chosen].iter().all(has_listed_release) && self.is_valid_version(&versions[chosen], &criteria, &all_target_platforms);
+        settled.then(|| self.to_extension(raw, &versions[chosen], &all_target_platforms))
     }
 
     /// `getCompatibleExtension`: the extension itself when it fits this product, else its latest compatible version.
@@ -430,7 +483,7 @@ impl Gallery {
         if !criteria.versions.is_empty() {
             query.flags = (query.flags & !flag::INCLUDE_LATEST_VERSION_ONLY) | flag::INCLUDE_VERSIONS;
         }
-        query.flags |= flag::INCLUDE_ASSET_URI | flag::INCLUDE_CATEGORY_AND_TAGS | flag::INCLUDE_FILES | flag::INCLUDE_STATISTICS | flag::INCLUDE_VERSION_PROPERTIES;
+        query.flags |= flag::EXTENSION;
         let (raw_extensions, total) = self.query_raw_gallery_extensions(&query)?;
         let has_all_versions = query.flags & flag::INCLUDE_LATEST_VERSION_ONLY == 0;
 
@@ -503,7 +556,7 @@ impl Gallery {
         let [client, agent] = self.headers();
         let headers = [(client.0, client.1.as_str()), (agent.0, agent.1.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json;api-version=3.0-preview.1")];
         let url = format!("{}/extensionquery", self.store.url);
-        request(&Request { url: &url, method: "POST", headers: &headers, body: Some(body.as_bytes()), timeout: Duration::from_secs(60) })
+        request(&Request { url: &url, method: "POST", headers: &headers, body: Some(body.as_bytes()), timeout: request_timeout() })
     }
 
     /// `queryRawGalleryExtensions`: a 4xx answers no extensions.
@@ -667,18 +720,19 @@ impl Gallery {
     pub fn download(&self, extension: &GalleryExtension, operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<PathBuf> {
         let (location, code) = self.download_and_verify(extension, operation, folder, verify_signature)?;
         let required = self.store.signing().is_some_and(|signing| signing.requires(extension.private));
-        check_verification(code, required).inspect_err(|_| drop(std::fs::remove_file(&location)))?;
+        check_verification(code, required, extension.signature.is_some()).inspect_err(|_| drop(std::fs::remove_file(&location)))?;
         Ok(location)
     }
 
     /// `None` is "not verified": `extensions.verifySignature` is off, or the store asks for no signature.
     fn download_and_verify(&self, extension: &GalleryExtension, operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<(PathBuf, Option<VerificationCode>)> {
         let location = download_location(extension, folder)?;
-        let vsix = match std::fs::read(&location) {
-            Ok(vsix) => vsix,
-            Err(_) => {
+        let cached = std::fs::read(&location).ok().and_then(|vsix| Archive::open(vsix).ok()).filter(|archive| archive.entry("extension/package.json").is_some());
+        let vsix = match cached {
+            Some(archive) => archive.into_bytes(),
+            None => {
                 let vsix = self.download_vsix(extension, operation).context("Download")?;
-                std::fs::write(&location, &vsix)?;
+                replace(&location, &vsix)?;
                 vsix
             }
         };
@@ -720,7 +774,7 @@ impl Gallery {
         let mut last_error = None;
         for _ in 0..2 {
             match self.get_asset(&asset).and_then(|response| {
-                Archive::open(response.body.clone())?.entry("extension/package.json").context("extension/package.json not found in zip")?;
+                Archive::open(response.body.as_slice())?.entry("extension/package.json").context("extension/package.json not found in zip")?;
                 Ok(response.body)
             }) {
                 Ok(vsix) => return Ok(vsix),
@@ -733,10 +787,11 @@ impl Gallery {
 
 /// The check in `downloadExtension`: anything but `Success` refuses the install, `NotSigned` only when the store's
 /// signing capability `required` a signature.
-fn check_verification(code: Option<VerificationCode>, required: bool) -> anyhow::Result<()> {
+fn check_verification(code: Option<VerificationCode>, required: bool, has_signature: bool) -> anyhow::Result<()> {
     match code {
         None | Some(VerificationCode::Success) => Ok(()),
         Some(VerificationCode::NotSigned) if !required => Ok(()),
+        Some(VerificationCode::NotSigned) if has_signature => bail!(InstallError::MissingGalleryKey),
         Some(code) => bail!(InstallError::Signature(code.name())),
     }
 }

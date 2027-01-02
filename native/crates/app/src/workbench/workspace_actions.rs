@@ -16,6 +16,7 @@ use super::lifecycle::ShutdownReason;
 use crate::CliProfile;
 use crate::commands::Outcome;
 use crate::dialog;
+use crate::editor_history::file_uri_string;
 use crate::file_dialog::FileDialog;
 use crate::main_thread_quick_open::Owner;
 use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput, path_label};
@@ -136,20 +137,20 @@ impl Workbench {
                     // fileCommands.ts `openWindowCommand`: an untitled workspace is its file in `untitledWorkspacesHome`.
                     "untitled" if index == 0 => match &user_data {
                         Some(user_data) => Openable::Workspace(user_data.join("Workspaces").join(uri.path.trim_start_matches('/')).join(UNTITLED_WORKSPACE_NAME)),
-                        None => return Outcome::error("Unable to open an untitled workspace without a user data folder"),
+                        None => return Outcome::error(crate::nls::localize_args("rscode/workbench/errors#untitledWorkspace", "Unable to open an untitled workspace without a user data folder", &[])),
                     },
                     // A folder of another scheme opens as a virtual workspace, in this window unless `forceNewWindow`.
                     _ if index == 0 => {
                         let mut request = config.window_request(FilesToOpen::default());
                         request.workspace = Some(config::workspace::Workspace::folder_uri(uri));
                         if config.force_new_window {
-                            super::host::open_window_request(None, request, cx);
+                            super::host::open_window_request(None, request, super::host::FocusMode::Transfer, cx);
                             return Outcome::done();
                         }
                         return workbench.relaunch_with(ShutdownReason::Load, request.workspace, FilesToOpen::default(), &config, window, cx);
                     }
                     // shortcut: a `filesToOpen` entry of another scheme is refused; open it through its provider when one is needed.
-                    _ => return Outcome::error(format!("Unable to open '{}': only files on the disk open with a folder", uri.to_string(false))),
+                    _ => return Outcome::error(crate::nls::localize_args("rscode/workbench/errors#onlyDiskFiles", "Unable to open '{0}': only files on the disk open with a folder", &[&uri.to_string(false)])),
                 });
             }
             workbench.open_window_with(openables, None, config, window, cx);
@@ -185,7 +186,7 @@ impl Workbench {
                 let Ok(Some(file)) = picked.await else { return };
                 let _ = workbench.update_in(cx, |workbench, window, cx| match std::fs::write(&file, "") {
                     Ok(()) => workbench.open_file(file, true, window, cx),
-                    Err(error) => workbench.notify_error(&format!("Unable to create '{}': {error}", file.display())),
+                    Err(error) => workbench.notify_error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[&file.to_string_lossy(), &error.to_string()])),
                 });
             })
             .detach();
@@ -249,6 +250,10 @@ impl Workbench {
         let mut workspaces = Vec::new();
         for openable in openables {
             if !openable.path().exists() {
+                // `doResolveFilePath`: a path that does not exist anymore leaves the recent list.
+                let uri = file_uri_string(openable.path());
+                recently_opened::remove(&mut self.shared_storage.lock().unwrap(), &[&uri]);
+                self.recently_opened_changed(window, cx);
                 let detail = crate::nls::localize_args("vs/platform/windows/electron-main/windowsMainService#pathNotExistDetail", "The path '{0}' does not exist on this computer.", &[&path_label(openable.path(), None)]);
                 let _ = dialog::show_message_box(window, crate::dialog::InTests::Show, PromptLevel::Info, &crate::nls::localize_key(Some("vs/platform/windows/electron-main/windowsMainService#pathNotExistTitle"), "Path does not exist"), Some(&detail), &[&crate::nls::localize_key(Some("vs/platform/windows/electron-main/windowsMainService#ok"), "&&OK")], None, cx);
                 continue;
@@ -271,7 +276,7 @@ impl Workbench {
             && let Some(files) = files.take()
         {
             match files_in_new_window {
-                true => super::host::open_window_request(None, config.window_request(files), cx),
+                true => super::host::open_window_request(None, config.window_request(files), super::host::FocusMode::Transfer, cx),
                 false => self.open_command_line_files(files, None, window, cx),
             }
         }
@@ -285,7 +290,7 @@ impl Workbench {
             } else if folder_in_new_window || super::host::window_on(&path, Some(window.window_handle()), cx).is_some() {
                 // `doOpen`: a window already on the workspace takes the files and comes to the front, even when this
                 // one would be reused.
-                super::host::open_window_request(Some(Openable::Workspace(path)), config.window_request(files.take().unwrap_or_default()), cx);
+                super::host::open_window_request(Some(Openable::Workspace(path)), config.window_request(files.take().unwrap_or_default()), super::host::FocusMode::Transfer, cx);
             } else {
                 self.relaunch_with(ShutdownReason::Load, Some(config::workspace::Workspace::unread(path)), files.take().unwrap_or_default(), &config, window, cx);
             }
@@ -498,7 +503,9 @@ fn recent_pick(entry: &Value, handle: i64, current: Option<&Path>) -> Item {
         handle,
         label: name,
         description: Some(parent),
-        file_icon: (kind == Some(RecentKind::File)).then_some(path),
+        folder_icon: kind == Some(RecentKind::Folder),
+        root_folder_icon: kind == Some(RecentKind::Workspace),
+        file_icon: Some(path),
         buttons: vec![button],
         ..Item::default()
     }

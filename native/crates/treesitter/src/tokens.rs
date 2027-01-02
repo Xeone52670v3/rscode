@@ -538,8 +538,9 @@ impl TreeSitterTokens {
         }
     }
 
-    /// `handleContentChanged`: an insert grows the token before it, a delete removes the deleted tokens, both
-    /// as edit guesses until the next tree.
+    /// `handleContentChanged`: an insert grows the token before it, a delete removes the deleted tokens, and a
+    /// replacement replaces the removed span with one edit-guess token so stale boundaries from removed text never
+    /// land inside newly inserted multi-byte UTF-8 characters.
     pub fn handle_content_changed(
         &mut self,
         changes: &[ContentChange],
@@ -550,18 +551,16 @@ impl TreeSitterTokens {
         self.token_store.set_text_length(text_length);
         for change in changes {
             let inserted_length = change.text.len();
-            if inserted_length > change.range_length {
+            if change.range_length == 0 && inserted_length > 0 {
                 let offset = change.range_offset.saturating_sub(1);
                 let old_token = self.token_store.get_token_at(offset);
                 let new_token = match old_token {
                     Some(old_token) => {
-                        self.token_store.mark_for_refresh(
-                            offset,
-                            change.range_offset + inserted_length.max(change.range_length),
-                        );
+                        self.token_store
+                            .mark_for_refresh(offset, change.range_offset + inserted_length);
                         TokenUpdate {
                             start_offset_inclusive: old_token.start_offset_inclusive,
-                            length: old_token.length + inserted_length - change.range_length,
+                            length: old_token.length + inserted_length,
                             token: old_token.token,
                         }
                     }
@@ -576,10 +575,22 @@ impl TreeSitterTokens {
                     &[new_token],
                     TokenQuality::EditGuess,
                 );
-            } else if inserted_length < change.range_length {
-                let deleted = change.range_length - inserted_length;
-                self.replace_stale(change.range_offset, deleted, 0);
-                self.token_store.delete(deleted, change.range_offset);
+            } else if inserted_length == 0 && change.range_length > 0 {
+                self.replace_stale(change.range_offset, change.range_length, 0);
+                self.token_store
+                    .delete(change.range_length, change.range_offset);
+            } else if inserted_length > 0 && change.range_length > 0 {
+                let offset = change.range_offset.saturating_sub(1);
+                let token = self
+                    .token_store
+                    .get_token_at(offset)
+                    .map_or(0, |token| token.token);
+                let new_token = TokenUpdate {
+                    start_offset_inclusive: change.range_offset,
+                    length: inserted_length,
+                    token,
+                };
+                self.update_store(change.range_length, &[new_token], TokenQuality::EditGuess);
             }
         }
     }

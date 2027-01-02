@@ -1,4 +1,4 @@
-//! Protocol urls (`code-oss://`): app.ts `handleProtocolUrl` for the urls that open a file or folder, then the
+//! Protocol URLs (`rscode://`): app.ts `handleProtocolUrl` for the URLs that open a file or folder, then the
 //! window's url handlers: extensionUrlHandler.ts `ExtensionUrlHandler` and the handlers of mainThreadUrls.ts.
 
 use crate::nls::localize_key;
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::opener::UriOpener;
 use super::workspace_actions::Openable;
+use crate::argv::ProtocolUrl;
 use crate::commands::Outcome;
 use crate::dialog;
 use crate::quick_input::path_label;
@@ -58,13 +59,9 @@ impl Workbench {
     }
 
     /// `ElectronURLListener`: a url the system hands the app, or `--open-url`.
-    pub fn open_protocol_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(uri) = Uri::parse(url) else { return };
-        if uri.scheme != URL_PROTOCOL {
-            return;
-        }
+    pub(crate) fn open_protocol_url(&mut self, url: ProtocolUrl, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |workbench, cx| {
-            handle_url(&workbench, uri, false, cx).await;
+            handle_url(&workbench, url.into_uri(), false, cx).await;
         }).detach();
     }
 }
@@ -88,10 +85,12 @@ pub(crate) async fn with_following_documents(mut urls: Vec<String>, following: &
 pub(crate) fn open_system_urls(urls: Vec<String>, cx: &mut gpui::App) {
     let mut args = vec![String::new()];
     for url in urls {
-        match Uri::parse(&url) {
-            // An absolute `fsPath` starts with `/` or a drive letter, so it never reads as a flag.
-            Ok(uri) if uri.scheme == "file" => args.push(uri.fs_path()),
-            _ => open_system_url(url, cx),
+        let Ok(uri) = Uri::parse(&url) else { continue };
+        // Uri::parse defaults a missing scheme to file. Only explicit Finder file URLs are documents.
+        if url.starts_with("file:") {
+            args.push(uri.fs_path());
+        } else if let Some(url) = ProtocolUrl::new(uri) {
+            open_system_url(url, cx);
         }
     }
     if args.len() > 1 {
@@ -101,15 +100,13 @@ pub(crate) fn open_system_urls(urls: Vec<String>, cx: &mut gpui::App) {
 
 /// electron-main app.ts `open-url`: the last active window handles a url the system hands the running app; with no
 /// window, a new one opens with it.
-pub(crate) fn open_system_url(url: String, cx: &mut gpui::App) {
-    // The stack is ordered front to back but can be empty (no window ordered in yet): any window then.
-    let last_active = cx.window_stack().unwrap_or_default().into_iter().chain(cx.windows()).find_map(|window| window.downcast::<Workbench>());
-    match last_active {
+pub(super) fn open_system_url(url: ProtocolUrl, cx: &mut gpui::App) {
+    match super::host::last_active_workbench(cx) {
         Some(handle) => drop(handle.update(cx, |workbench, window, cx| {
-            window.activate_window();
-            workbench.open_protocol_url(&url, window, cx);
+            super::host::activate_window(window, super::host::FocusMode::Transfer, cx);
+            workbench.open_protocol_url(url, window, cx);
         })),
-        None => crate::open_window_or_log(crate::WindowRequest { open_url: Some(url), ..crate::WindowRequest::default() }, cx),
+        None => super::host::open_window_or_log(crate::WindowRequest { open_url: Some(url), ..crate::WindowRequest::default() }, cx),
     }
 }
 
@@ -141,8 +138,8 @@ pub(super) async fn handle_url(workbench: &WeakEntity<Workbench>, uri: Uri, trus
 async fn open_file_url(workbench: &WeakEntity<Workbench>, raw_path: &str, new_window: bool, cx: &mut AsyncWindowContext) -> bool {
     let (path, line) = parse_line_and_column(raw_path);
     // `URI.file(uri.fsPath)`: `/C:/a` is `c:\a` on Windows.
-    let path = PathBuf::from(Uri::file(&path).fs_path());
-    let openable = Openable::of(path.clone());
+    let Ok(file) = Uri::try_file(&path) else { return false };
+    let path = PathBuf::from(file.fs_path());
     // A protocol url opens a workspace file, or a file or folder (`fileUri`).
     let ask = workbench.update(cx, |workbench, _| workbench.setting("security.promptForLocalFileProtocolHandling") != json!(false)).unwrap_or(true);
     if ask {
@@ -165,7 +162,7 @@ async fn open_file_url(workbench: &WeakEntity<Workbench>, raw_path: &str, new_wi
     }
     let _ = workbench.update_in(cx, |workbench, window, cx| {
         let at = line.map(|(line, column)| (line as u32, column as u32));
-        workbench.open_window(vec![openable], at, new_window, window, cx);
+        workbench.open_window(vec![Openable::of(path)], at, new_window, window, cx);
     });
     true
 }
@@ -205,12 +202,12 @@ async fn handle_extension_url(workbench: &WeakEntity<Workbench>, uri: Uri, trust
         return false;
     }
     let extension = uri.authority.to_lowercase();
-    let Ok((handler, display_name, confirmed)) = workbench.update(cx, |workbench, _| {
+    let Ok((display_name, confirmed)) = workbench.update(cx, |workbench, _| {
         let handler = workbench.urls.handlers.iter().find(|handler| handler.extension == extension);
         let installed = workbench.extensions.iter().find(|installed| installed.id.eq_ignore_ascii_case(&extension));
         let installed_name = installed.map(|installed| installed.description["displayName"].as_str().unwrap_or(&installed.id).to_owned());
         let display_name = handler.map(|handler| handler.display_name.clone()).or(installed_name);
-        (handler.map(|handler| handler.handle), display_name, workbench.did_user_trust_extension(&extension))
+        (display_name, workbench.did_user_trust_extension(&extension))
     }) else {
         return false;
     };
@@ -236,9 +233,12 @@ async fn handle_extension_url(workbench: &WeakEntity<Workbench>, uri: Uri, trust
             let _ = workbench.update(cx, |workbench, _| workbench.confirm_extension(&extension));
         }
     }
-    let _ = workbench.update(cx, |workbench, _| match handler {
-        Some(handle) => workbench.host.send("ExtHostUrls", "$handleExternalUri", vec![json!(handle), uri.to_json()]),
-        None => {
+    // Adding a folder can restart the extension host while the confirmation is open. The user
+    // approved this extension id, not a handle that a different extension can now own.
+    let _ = workbench.update(cx, |workbench, _| {
+        if let Some(handler) = workbench.urls.handlers.iter().find(|handler| handler.extension == extension) {
+            workbench.host.send("ExtHostUrls", "$handleExternalUri", vec![json!(handler.handle), uri.to_json()]);
+        } else {
             workbench.urls.buffer.push((extension.clone(), Instant::now(), uri));
             // ActivationKind.Immediate
             drop(workbench.host.call("ExtHostExtensionService", "$activateByEvent", vec![json!(format!("onUri:{extension}")), json!(1)]));
@@ -331,11 +331,74 @@ mod tests {
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
         workbench.update(cx, |workbench, _| workbench.update_setting("security.promptForLocalFileProtocolHandling", json!(false)));
-        cx.cx.update(|cx| open_system_url(format!("{URL_PROTOCOL}://file{}:2:1", url_path(&file)), cx));
+        cx.cx.update(|cx| open_system_urls(vec![format!("{URL_PROTOCOL}://file{}:2:1", url_path(&file))], cx));
         cx.run_until_parked();
         let opened = workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| (editor.document().path.clone(), editor.selections[0].start().line)));
         assert_eq!(opened, Some((fs_path_of(&file), 1)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// launchMainService.ts `start` and app.ts `shouldBlockOpenable`: the active window still has to ask.
+    #[gpui::test]
+    fn a_forwarded_file_url_asks_in_the_last_active_window(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("rscode-second-instance-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        std::fs::write(dir.join("User/settings.json"), r#"{ "window.dialogStyle": "custom" }"#).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+        let (other, _) = cx.add_window_view(|_, cx| Workbench::new(theme.clone(), app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        workbench.update_in(cx, |_, window, _| window.activate_window());
+        // A protocol URI can have an authority and a path which cannot become a file URI.
+        cx.cx.update(|cx| open_system_urls(vec![format!("{URL_PROTOCOL}://file////invalid")], cx));
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.dialogs.is_empty() && workbench.editors.active().is_none()));
+        let url = format!("{URL_PROTOCOL}://file{}:2:1", url_path(&file));
+        for answer in [1, 0] {
+            let args = ["rscode", "--open-url", "--", &url, "--new-window", "extra.txt"].map(String::from).to_vec();
+            cx.cx.update(|cx| super::super::host::start_open_window(args, dir.clone(), false, false, cx));
+            cx.run_until_parked();
+            assert_eq!(cx.cx.update(|cx| cx.windows().len()), 2);
+            assert!(other.read_with(cx, |other, _| other.dialogs.is_empty() && other.editors.active().is_none()));
+            workbench.update(cx, |workbench, cx| {
+                assert!(workbench.editors.active().is_none(), "no file opens before confirmation or after No");
+                assert_eq!(workbench.dialogs.len(), 1);
+                assert!(workbench.dialogs[0].dialog.message.contains("notes.txt"));
+                workbench.close_custom_dialog(answer, cx);
+            });
+            cx.run_until_parked();
+        }
+        let opened = workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| (editor.document().path.clone(), editor.selections[0].start().line)));
+        assert_eq!(opened, Some((fs_path_of(&file), 1)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn invalid_or_missing_forwarded_urls_do_not_open_or_activate_a_window(cx: &mut gpui::TestAppContext) {
+        let launch = |args: &[&str], cx: &mut gpui::TestAppContext| {
+            let args = args.iter().map(|arg| arg.to_string()).collect();
+            cx.update(|cx| super::super::host::start_open_window(args, PathBuf::new(), false, false, cx));
+            cx.run_until_parked();
+        };
+        launch(&[], cx);
+        launch(&["rscode", "--open-url", "--"], cx);
+        launch(&["rscode", "--open-url", "--", "--version", "extra.txt"], cx);
+        launch(&["rscode", "--open-url=file:///notes.txt"], cx);
+        launch(&["rscode", "--open-url", "rscode:////invalid"], cx);
+        cx.update(|cx| open_system_urls(vec!["https://example.org".into(), "missing-scheme".into()], cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+
+        // With no workbench the first valid link creates one. Another scheme cannot take focus.
+        launch(&["rscode", "--open-url=RSCODE://callback"], cx);
+        let before = cx.update(|cx| (cx.windows(), cx.active_window()));
+        assert_eq!(before.0.len(), 1);
+        launch(&["rscode", "--open-url", "https://example.org"], cx);
+        assert_eq!(cx.update(|cx| (cx.windows(), cx.active_window())), before);
     }
 
     /// app.ts `open-file`: a `.code-workspace` file Finder hands the running app opens in a window of its folders.
@@ -427,7 +490,7 @@ mod tests {
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
         workbench.update(cx, |workbench, _| workbench.update_setting("security.promptForLocalFileProtocolHandling", json!(false)));
         let url = format!("{URL_PROTOCOL}://file{}:2:1?windowId=_blank", url_path(&file));
-        workbench.update_in(cx, |workbench, window, cx| workbench.open_protocol_url(&url, window, cx));
+        cx.cx.update(|cx| open_system_urls(vec![url], cx));
         cx.run_until_parked();
         assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().is_none()), "this window opens nothing");
         let others: Vec<gpui::Entity<Workbench>> = cx.cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).filter_map(|handle| handle.entity(cx).ok()).collect());

@@ -289,6 +289,9 @@ fn the_view_picker_groups_views_by_container_and_opens_the_pick(cx: &mut TestApp
     if crate::keybindings::OS == crate::keybindings::Os::Linux {
         return;
     }
+    // Only the active window receives a key release that can accept Quick Navigation.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     cx.simulate_modifiers_change(gpui::Modifiers::control());
     cx.simulate_keystrokes("ctrl-q ctrl-q");
     assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().is_some()));
@@ -470,4 +473,37 @@ fn quick_open_view_shows_the_view_picker_without_its_input_box(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert_eq!(picker(&workbench, cx).map(|(_, hidden)| hidden), Some(false), "Open View shows the input box");
+}
+
+/// quickInputList.ts draws `detail` under the label: the row of a translated command has its English alias there.
+#[gpui::test]
+fn a_translated_command_shows_the_english_alias_it_was_found_by(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, dir) = crate::workbench::goto_symbol::tests::open(cx, "palette-alias", "");
+    let _pack = crate::nls::test_pack::set(json!({}));
+    let commands = json!([{ "command": "port.hello", "title": { "value": "인사하기", "original": "Say Hello" }, "category": { "value": "포트", "original": "Port" } }]);
+    let extension = ScannedExtension { id: "port.hello".into(), location: dir, description: json!({ "contributes": { "commands": commands } }).into() };
+    workbench.update(cx, |workbench, _| workbench.quick_access.menu = command_palette::menu(&[extension]));
+    crate::workbench::goto_symbol::tests::run(&workbench, cx, "workbench.action.showCommands");
+    cx.simulate_input("port: say");
+    let row = workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().rows[0].clone());
+    assert_eq!((row.item.label.as_str(), row.item.detail.as_deref()), ("포트: 인사하기", Some("Port: Say Hello")));
+    assert_eq!(row.item.aria_label.as_deref(), Some("포트: 인사하기"), "a screen reader reads the label alone");
+    assert_eq!((row.label_highlights, row.detail_highlights), (vec![], vec![0..9]));
+}
+
+/// `toCommandPick`'s `ariaLabel`: the label and the keybinding, without the alias under it.
+#[gpui::test]
+fn a_translated_command_is_read_with_its_keybinding(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, dir) = crate::workbench::goto_symbol::tests::open(cx, "palette-aria", "");
+    let _pack = crate::nls::test_pack::set(json!({ "vs/platform/action/common/actionCommonCategories": { "view": "보기" } }));
+    workbench.update(cx, |workbench, _| {
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        workbench.quick_access.menu = command_palette::menu(&[]);
+    });
+    crate::workbench::goto_symbol::tests::run(&workbench, cx, "workbench.action.showCommands");
+    cx.simulate_input("view: toggle panel visibility");
+    let item = workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().rows[0].item.clone());
+    assert_eq!(item.detail.as_deref(), Some("View: Toggle Panel Visibility"));
+    let keybinding = if cfg!(target_os = "macos") { "Command+J" } else { "Control+J" };
+    assert_eq!(item.aria_label.as_deref(), Some(format!("보기: Toggle Panel Visibility, {keybinding}").as_str()));
 }

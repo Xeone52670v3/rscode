@@ -85,8 +85,8 @@ impl Workbench {
                 Outcome::done()
             });
         }
-        self.commands.register("_executeDocumentRenameProvider", |workbench, args, _, cx| workbench.execute_document_rename_provider(&args, cx));
-        self.commands.register("_executePrepareRename", |workbench, args, _, cx| workbench.execute_prepare_rename(&args, cx));
+        self.register_model_command("_executeDocumentRenameProvider", |workbench, args, cx| workbench.execute_document_rename_provider(&args, cx));
+        self.register_model_command("_executePrepareRename", |workbench, args, cx| workbench.execute_prepare_rename(&args, cx));
     }
 
     /// `editorHasRenameProvider` and `renameInputVisible`.

@@ -135,7 +135,10 @@ fn substitutes_env_variables() {
     // disallows nested keys (#77289)
     assert_eq!(resolve_text(workspace, "${env:key1} ${env:key1${env:key2}}", &context).unwrap(), "Value for key1 ");
     // platform case sensitivity
-    assert_eq!(resolve_text(workspace, "${env:key1} - ${env:Key1}", &context).unwrap(), "Value for key1 - ");
+    let expected = if cfg!(windows) { "Value for key1 - Value for key1" } else { "Value for key1 - " };
+    assert_eq!(resolve_text(workspace, "${env:key1} - ${env:Key1}", &context).unwrap(), expected);
+    assert_eq!(env_var_on(&context.env, "Key1", true), Some("Value for key1"));
+    assert_eq!(env_var_on(&context.env, "Key1", false), None);
 }
 
 #[test]
@@ -189,12 +192,26 @@ fn configuration_variables_with_invalid_accessor() {
 #[test]
 fn platform_specific_config() {
     let context = context(json!({}));
+    let expected_override = match platform_section_for(std::env::consts::OS) {
+        "windows" => "windows.exe",
+        "linux" => "linux.sh",
+        _ => "osx.sh",
+    };
     let config = resolve(Some(WORKSPACE), &json!({ "program": "osx.sh", "windows": { "program": "windows.exe" }, "linux": { "program": "linux.sh" } }), &context).unwrap();
-    assert_eq!(config, json!({ "program": "osx.sh" }));
+    assert_eq!(config, json!({ "program": expected_override }));
     let original = json!({ "windows": { "program": "windows.exe" }, "osx": { "program": "osx.sh" }, "linux": { "program": "linux.sh" } });
     let config = resolve(Some(WORKSPACE), &original, &context).unwrap();
-    assert_eq!(config, json!({ "program": "osx.sh" }));
+    assert_eq!(config, json!({ "program": expected_override }));
     assert_eq!(original["osx"]["program"], "osx.sh");
+
+    for (os, expected) in [("windows", "windows.exe"), ("macos", "osx.sh"), ("linux", "linux.sh")] {
+        let parsed = Expression::parse_on(&original, os).to_object();
+        assert_eq!(parsed, json!({ "program": expected }), "os={os}");
+    }
+    assert_eq!(
+        Expression::parse_on(&json!({ "program": "fallback", "windows": { "program": "windows.exe" } }), "macos").to_object(),
+        json!({ "program": "fallback" })
+    );
 }
 
 #[test]
@@ -361,4 +378,13 @@ fn variables_insert_resolved_values_with_dollar_patterns_literally() {
         _ => Some("echo $' $1".into()),
     });
     assert_eq!(expression.to_object(), json!({ "a$&b": "--pid=$$", "selection": "echo $' $1" }));
+}
+
+#[test]
+fn windows_dirname_and_cross_drive_relative_follow_win32_path_rules() {
+    assert_eq!(dirname_on(r"C:\file.txt", true), r"C:\");
+    assert_eq!(dirname_on(r"C:\", true), r"C:\");
+    assert_eq!(dirname_on(r"C:\a\b.txt", true), r"C:\a");
+    assert_eq!(relative_on(r"C:\Work\App", r"c:\work\src\main.rs", r"\", true), r"..\src\main.rs");
+    assert_eq!(relative_on(r"C:\Work\App", r"D:\Other\main.rs", r"\", true), r"D:\Other\main.rs");
 }

@@ -619,14 +619,16 @@ pub(crate) fn input_surface(window: &Window) -> Option<CompositionSurfaceId> {
 /// as it inserts its hitbox, and not from paint, where its surface would not
 /// be stacked with its host either.
 pub(crate) fn surfaces_placed(window: &Window) -> u64 {
-    window.fast_composition.0.borrow().placements.get()
+    window.fast_composition.1.get()
 }
 
 /// Native views move with their GPUI elements each frame, like composition
 /// surfaces. A scrolling container must keep prepainting their placements.
 pub(crate) fn note_native_view_placement(window: &Window) {
-    let state = window.fast_composition.0.borrow();
-    state.placements.set(state.placements.get() + 1);
+    window
+        .fast_composition
+        .1
+        .set(window.fast_composition.1.get() + 1);
 }
 
 pub(crate) fn record_input(window: &mut Window, id: HitboxId) {
@@ -791,8 +793,11 @@ impl WindowCompositionState {
 
 type NativeInputHandler = Box<dyn FnMut(&PlatformInput) -> DispatchEventResult>;
 
-/// The [`Window`] field holding its composition.
-pub(crate) struct WindowCompositionHandle(Rc<RefCell<WindowCompositionState>>);
+/// The [`Window`] field holding its composition. `placements` is mirrored next
+/// to the `RefCell` so `surfaces_placed` and `note_native_view_placement` can
+/// read or bump it during prepaint even if a re-entrant message holds a mutable
+/// borrow of `WindowCompositionState`.
+pub(crate) struct WindowCompositionHandle(Rc<RefCell<WindowCompositionState>>, Rc<Cell<u64>>);
 
 impl Default for WindowCompositionHandle {
     fn default() -> Self {
@@ -803,22 +808,26 @@ impl Default for WindowCompositionHandle {
         let overlay_surface = tree
             .insert(CompositionSurfaceKind::Gpui, None)
             .expect("a root can always be inserted");
-        Self(Rc::new(RefCell::new(WindowCompositionState {
-            tree,
-            platform_surfaces: FxHashMap::default(),
-            base_surface,
-            overlay_surface,
-            geometry_dirty: Rc::new(Cell::new(false)),
-            prepainting: Rc::new(Cell::new(None)),
-            placements: Rc::new(Cell::new(0)),
-            enabled: false,
-            input_order: Vec::new(),
-            visible: FxHashMap::default(),
-            input_handlers: FxHashMap::default(),
-            pointer_capture: None,
-            pressed_buttons: Vec::new(),
-            hovered_native: None,
-        })))
+        let placements = Rc::new(Cell::new(0));
+        Self(
+            Rc::new(RefCell::new(WindowCompositionState {
+                tree,
+                platform_surfaces: FxHashMap::default(),
+                base_surface,
+                overlay_surface,
+                geometry_dirty: Rc::new(Cell::new(false)),
+                prepainting: Rc::new(Cell::new(None)),
+                placements: placements.clone(),
+                enabled: false,
+                input_order: Vec::new(),
+                visible: FxHashMap::default(),
+                input_handlers: FxHashMap::default(),
+                pointer_capture: None,
+                pressed_buttons: Vec::new(),
+                hovered_native: None,
+            })),
+            placements,
+        )
     }
 }
 
@@ -2627,5 +2636,20 @@ pub(crate) mod tests {
             "the view around it is drawn from last frame"
         );
         assert_eq!(again, first, "the button keeps its surface");
+    }
+
+    /// Re-entrant messages during geometry sync or composition updates can hold
+    /// a mutable borrow of `WindowCompositionState` while prepaint reads or
+    /// increments `placements` (rscode#634).
+    #[crate::test]
+    fn surfaces_placed_and_note_native_view_placement_do_not_borrow_state(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::Empty);
+        cx.update_window(window.into(), |_, window, _| {
+            let _borrow = window.fast_composition.0.borrow_mut();
+            let before = super::surfaces_placed(window);
+            super::note_native_view_placement(window);
+            assert_eq!(super::surfaces_placed(window), before + 1);
+        })
+        .unwrap();
     }
 }

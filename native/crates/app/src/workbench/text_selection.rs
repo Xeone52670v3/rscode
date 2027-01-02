@@ -20,7 +20,7 @@ pub(super) enum TextSurface {
 }
 
 /// The texts of each surface in document order as last drawn, and the selection's surface, anchor and head as
-/// (text, byte offset).
+/// (text index, byte offset).
 #[derive(Default)]
 pub(super) struct TextSelection {
     surfaces: RefCell<Vec<(TextSurface, Vec<SelectableText>)>>,
@@ -32,6 +32,8 @@ pub(super) struct TextSelection {
 }
 
 struct SelectableText {
+    /// Its place among the surface's texts, counting those a surface left out because they are out of view.
+    index: usize,
     layout: TextLayout,
     text: SharedString,
     /// Its bounds as last drawn; none for a text not drawn yet.
@@ -56,6 +58,13 @@ impl TextSelection {
     pub(super) fn collapse_in(&mut self, surface: TextSurface) {
         if self.surface == surface {
             self.head = self.anchor;
+        }
+    }
+
+    /// Keeps a selection in `surface` on its texts after their indices changed.
+    pub(super) fn reindex(&mut self, surface: TextSurface, moved: impl Fn((usize, usize)) -> (usize, usize)) {
+        if self.surface == surface {
+            (self.anchor, self.head) = (moved(self.anchor), moved(self.head));
         }
     }
 
@@ -115,7 +124,12 @@ impl TextSelection {
         read(texts)
     }
 
-    /// The selected text: each text after the separator it takes.
+    #[cfg(test)]
+    pub(super) fn drawn_texts(&self, surface: TextSurface) -> usize {
+        self.with_texts(surface, <[_]>::len)
+    }
+
+    /// The selected text of the drawn texts: each after the separator it takes.
     pub(super) fn to_text(&self) -> String {
         if self.is_collapsed() {
             return String::new();
@@ -123,10 +137,10 @@ impl TextSelection {
         let (start, end) = self.ordered();
         self.with_texts(self.surface, |texts| {
             let mut selected = String::new();
-            for (index, text) in texts.iter().enumerate().take(end.0 + 1).skip(start.0) {
-                let from = if index == start.0 { start.1 } else { 0 };
-                let to = if index == end.0 { end.1 } else { text.text.len() };
-                if index > start.0 {
+            for text in texts.iter().filter(|text| (start.0..=end.0).contains(&text.index)) {
+                let from = if text.index == start.0 { start.1 } else { 0 };
+                let to = if text.index == end.0 { end.1 } else { text.text.len() };
+                if text.index > start.0 {
                     selected.push_str(text.separator);
                 }
                 let Some(value) = text.text.get(from..to) else { return String::new() };
@@ -144,8 +158,8 @@ fn extension_selection_does_not_copy_changed_text_after_a_redraw() {
     let mut selection = TextSelection::default();
     let redraw = |selection: &TextSelection, labels: &[&str]| {
         let finish = selection.begin_extension(surface);
-        selection.surfaces.borrow_mut()[0].1.extend(labels.iter().map(|text| SelectableText {
-            layout: TextLayout::default(), text: (*text).to_owned().into(), bounds: Rc::default(), separator: "\n",
+        selection.surfaces.borrow_mut()[0].1.extend(labels.iter().enumerate().map(|(index, text)| SelectableText {
+            index, layout: TextLayout::default(), text: (*text).to_owned().into(), bounds: Rc::default(), separator: "\n",
         }));
         finish();
     };
@@ -161,6 +175,16 @@ fn extension_selection_does_not_copy_changed_text_after_a_redraw() {
 }
 
 impl Workbench {
+    /// The selected text. The console draws only its rows in view, so its text is read from its elements.
+    pub(super) fn selected_text(&self) -> String {
+        let selection = &self.text_selection;
+        if selection.surface != TextSurface::Console || selection.is_collapsed() {
+            return selection.to_text();
+        }
+        let (start, end) = selection.ordered();
+        self.repl_text_between(start, end)
+    }
+
     /// `root` as the box of `surface`'s texts: a press places the selection, two select the word and three the text, a
     /// drag or a shift press moves its head, a press elsewhere clears it.
     pub(super) fn text_selection_root<E: ParentElement + InteractiveElement>(&self, surface: TextSurface, root: E, cx: &mut Context<Self>) -> E {
@@ -219,7 +243,7 @@ impl Workbench {
         };
         let same_surface = self.text_selection.surface == surface && !self.text_selection.extension_changed.get();
         let (anchor, head) = self.text_selection.with_texts(surface, |texts| {
-            let text = &texts[at.0].text;
+            let text = &texts.iter().find(|text| text.index == at.0).expect("a drawn text is pressed").text;
             match event.click_count {
                 1 if event.modifiers.shift && same_surface => (self.text_selection.anchor, at),
                 1 => (at, at),
@@ -266,29 +290,34 @@ impl Workbench {
             (away(bounds.top(), bounds.bottom(), position.y), away(bounds.left(), bounds.right(), position.x))
         };
         self.text_selection.with_texts(surface, |texts| {
-            let mut nearest: Option<(usize, (Pixels, Pixels))> = None;
-            for (index, text) in texts.iter().enumerate() {
+            let mut nearest: Option<(&SelectableText, (Pixels, Pixels))> = None;
+            for text in texts {
                 let Some(bounds) = text.bounds.get() else { continue };
                 if nearest.is_none_or(|(_, best)| distance(bounds) < best) {
-                    nearest = Some((index, distance(bounds)));
+                    nearest = Some((text, distance(bounds)));
                 }
             }
-            let (index, distance) = nearest?;
+            let (text, distance) = nearest?;
             if require_hit && distance != (px(0.), px(0.)) { return None; }
-            let text = &texts[index];
             let offset = closest_index(&text.layout, position).min(text.text.len());
-            Some((index, text.text.floor_char_boundary(offset)))
+            Some((text.index, text.text.floor_char_boundary(offset)))
         })
     }
 
     /// Takes `layout` into `surface` as its next text, and paints the selection's part of it behind it in
     /// `selection.background`, else Chrome's `::selection` default as measured with the blue accent: #B0D4FB light, #567BA1 dark.
     pub(super) fn selectable_text(&self, surface: TextSurface, layout: &TextLayout, text: SharedString, separator: &'static str) -> gpui::Canvas<()> {
+        let index = self.text_selection.with_texts(surface, <[_]>::len);
+        self.selectable_text_at(surface, index, layout, text, separator)
+    }
+
+    /// `selectable_text` of a surface that leaves out the texts out of view: `index` counts those too, and grows from
+    /// one text to the next.
+    pub(super) fn selectable_text_at(&self, surface: TextSurface, index: usize, layout: &TextLayout, text: SharedString, separator: &'static str) -> gpui::Canvas<()> {
         let bounds = Rc::new(Cell::new(None));
         let mut surfaces = self.text_selection.surfaces.borrow_mut();
         let texts = &mut surfaces.iter_mut().find(|(drawn, _)| *drawn == surface).expect("`TextSelection::begin` starts the surface").1;
-        let index = texts.len();
-        texts.push(SelectableText { layout: layout.clone(), text, bounds: bounds.clone(), separator });
+        texts.push(SelectableText { index, layout: layout.clone(), text, bounds: bounds.clone(), separator });
         let selection = &self.text_selection;
         let (start, end) = selection.ordered();
         let painted = selection.surface == surface && !selection.is_collapsed() && (start.0..=end.0).contains(&index);

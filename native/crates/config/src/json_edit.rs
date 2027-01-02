@@ -24,8 +24,14 @@ pub fn remove_property(text: &str, path: &[Segment], options: &FormattingOptions
     set_property(text, path, None, options)
 }
 
-/// `setProperty(text, path, value, formattingOptions)`; `None` removes. An index of `usize::MAX` appends (upstream's -1).
+/// `try_set_property`, with no edits where it is an error.
 pub fn set_property(text: &str, path: &[Segment], value: Option<&Value>, options: &FormattingOptions) -> Vec<Edit> {
+    try_set_property(text, path, value, options).unwrap_or_default()
+}
+
+/// `setProperty(text, path, value, formattingOptions)`; `None` removes. An index of `usize::MAX` appends (upstream's -1).
+/// The error is the message upstream throws when the parent is not an object for a key, or not an array for an index.
+pub fn try_set_property(text: &str, path: &[Segment], value: Option<&Value>, options: &FormattingOptions) -> Result<Vec<Edit>, String> {
     let tree = parse_tree(text, &mut Vec::new(), ParseOptions::default());
     let mut path = path.to_vec();
     let mut value = value.cloned();
@@ -49,12 +55,12 @@ pub fn set_property(text: &str, path: &[Segment], value: Option<&Value>, options
     }
 
     let Some(parent) = parent else {
-        let Some(value) = value else { return Vec::new() };
+        let Some(value) = value else { return Ok(Vec::new()) };
         let (offset, length) = tree.root.map_or((0, 0), |root| (tree.node(root).offset, tree.node(root).length));
-        return with_formatting(text, Edit { offset, length, content: stringify(&value) }, options);
+        return Ok(with_formatting(text, Edit { offset, length, content: stringify(&value) }, options));
     };
     let parent_node = tree.node(parent);
-    match (parent_node.kind, last_segment) {
+    let edits = match (parent_node.kind, last_segment) {
         (NodeType::Object, Some(Segment::Key(key))) => {
             let existing = tree.find(Some(parent), &[Segment::Key(key.clone())]);
             match (existing, value) {
@@ -121,8 +127,13 @@ pub fn set_property(text: &str, path: &[Segment], value: Option<&Value>, options
             };
             with_formatting(text, edit, options)
         }
-        (kind, segment) => panic!("Can not add {segment:?} to parent of type {kind:?}"),
-    }
+        (kind, segment) => {
+            // Upstream's message has the two words the wrong way round.
+            let added = if matches!(segment, Some(Segment::Index(_))) { "property" } else { "index" };
+            return Err(format!("Can not add {added} to parent of type {}", format!("{kind:?}").to_lowercase()));
+        }
+    };
+    Ok(edits)
 }
 
 /// `JSON.stringify(value)`: compact, keys in insertion order.

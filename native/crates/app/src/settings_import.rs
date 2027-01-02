@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use config::configuration::Configuration;
 use config::json::{self, ParseOptions, Segment};
-use config::json_edit::{apply_edits, set_property};
+use config::json_edit::{apply_edits, set_property, try_set_property};
 use config::service::{formatting_options, write_user_data_file};
 use serde_json::{Map, Value};
 
@@ -29,10 +29,31 @@ pub fn sources(home: &Path) -> Vec<Source> {
     // shortcut: ignores XDG_CONFIG_HOME, read it when a user moves ~/.config.
     #[cfg(target_os = "linux")]
     let support = home.join(".config");
-    // %APPDATA% is FOLDERID_RoamingAppData, moved folder included, set at logon.
     #[cfg(target_os = "windows")]
-    let support = std::env::var_os("APPDATA").map_or_else(|| home.join("AppData").join("Roaming"), PathBuf::from);
+    let support = windows_support(home, crate::home_dir().as_deref(), || std::env::var_os("APPDATA").map(PathBuf::from));
     sources_in(home, &support)
+}
+
+/// %APPDATA% includes redirected roaming folders, but belongs only to the active user's home.
+#[cfg(windows)]
+fn windows_support(home: &Path, current: Option<&Path>, roaming: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    if current.is_some_and(|current| files::Resource::from_fs_path(home).is_equal(&files::Resource::from_fs_path(current), true))
+        && let Some(support) = roaming().filter(|path| !path.as_os_str().is_empty())
+    {
+        return support;
+    }
+    home.join("AppData").join("Roaming")
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_import_uses_redirected_appdata_only_for_the_active_home() {
+    let home = Path::new(r"C:\Users\Example");
+    let roaming = PathBuf::from(r"D:\Roaming");
+    assert_eq!(windows_support(home, Some(Path::new("c:/users/example/")), || Some(roaming.clone())), roaming);
+    let other = Path::new(r"C:\Users\Other");
+    assert_eq!(windows_support(other, Some(home), || panic!("unrelated profile")), other.join(r"AppData\Roaming"));
+    assert_eq!(windows_support(home, Some(home), || None), home.join(r"AppData\Roaming"));
 }
 
 /// `sources` with the user data folders under `support`.
@@ -232,7 +253,7 @@ pub fn write(import: &Import, target: &Target, configuration: &Configuration) ->
         let mut text = std::fs::read_to_string(target.settings).unwrap_or_else(|_| "{}".into());
         let options = formatting_options(&text, configuration, target.settings);
         for (key, value) in &import.settings {
-            let edits = set_property(&text, &[Segment::Key(key.clone())], Some(value), &options);
+            let edits = try_set_property(&text, &[Segment::Key(key.clone())], Some(value), &options)?;
             text = apply_edits(&text, &edits);
             written.settings += 1;
         }
@@ -252,7 +273,7 @@ pub fn write(import: &Import, target: &Target, configuration: &Configuration) ->
         let options = formatting_options(&text, configuration, target.keybindings);
         for entry in import.keybindings.iter().filter(|entry| !existing.contains(entry)) {
             // jsonEdit.ts appends with index -1; the port's index is clamped to the array's length.
-            let edits = set_property(&text, &[Segment::Index(usize::MAX)], Some(entry), &options);
+            let edits = try_set_property(&text, &[Segment::Index(usize::MAX)], Some(entry), &options)?;
             text = apply_edits(&text, &edits);
             written.keybindings += 1;
         }

@@ -454,7 +454,7 @@ impl Workbench {
             });
         }
         for (command, recursive) in [("_executeHoverProvider", false), ("_executeHoverProvider_recursive", true)] {
-            self.commands.register(command, move |workbench, args, _, cx| workbench.execute_hover_provider(&args, recursive, cx));
+            self.register_model_command(command, move |workbench, args, cx| workbench.execute_hover_provider(&args, recursive, cx));
         }
         self.commands.register("editor.action.hideHover", |workbench, _, _, cx| {
             workbench.hide_content_hover(cx);

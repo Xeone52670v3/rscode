@@ -411,6 +411,11 @@ impl TestAppContext {
         self.test_platform.read_from_clipboard()
     }
 
+    /// Counts clipboard reads on this test platform, including reads of an empty clipboard.
+    pub fn clipboard_read_count(&self) -> usize {
+        self.test_platform.clipboard_read_count.get()
+    }
+
     /// Simulates choosing a File in the platform's "Open" dialog.
     pub fn simulate_new_path_selection(
         &self,
@@ -1038,6 +1043,16 @@ impl VisualTestContext {
         self.simulate_event(ModifiersChangedEvent {
             modifiers,
             capslock: Capslock { on: false },
+            is_snapshot: false,
+        })
+    }
+
+    /// Simulate the modifier state reported when the window gains focus.
+    pub fn simulate_modifiers_snapshot(&mut self, modifiers: Modifiers) {
+        self.simulate_event(ModifiersChangedEvent {
+            modifiers,
+            capslock: Capslock { on: false },
+            is_snapshot: true,
         })
     }
 
@@ -1046,6 +1061,7 @@ impl VisualTestContext {
         self.simulate_event(ModifiersChangedEvent {
             modifiers: Modifiers::none(),
             capslock: Capslock { on },
+            is_snapshot: false,
         })
     }
 

@@ -31,7 +31,7 @@ impl Workbench {
                 match settings.update_value_derived(setting, Some(&json!(!enabled))) {
                     Ok(change) if !change.is_empty() => workbench.host.send_configuration_change(&settings, &change),
                     Ok(_) => {}
-                    Err(error) => return Outcome::error(format!("writing {setting}: {error}")),
+                    Err(error) => return Outcome::error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[setting, &error.to_string()])),
                 }
                 cx.notify();
                 Outcome::done()

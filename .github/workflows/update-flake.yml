@@ -88,18 +88,17 @@ jobs:
   commit:
     needs: [build, release]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    environment: main-push
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
           ref: ${{ github.event.repository.default_branch }}
+          # main's ruleset lets this key push without `CI passed`, but not github.token.
+          ssh-key: ${{ secrets.MAIN_DEPLOY_KEY }}
 
       - name: Commit the flake update
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ needs.release.outputs.json }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
@@ -109,4 +108,4 @@ jobs:
           git add nix/release.json
           git commit --message "chore(nix): update the flake to $VERSION"
           git pull --rebase origin "$DEFAULT_BRANCH"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${DEFAULT_BRANCH}"
+          git push origin "HEAD:$DEFAULT_BRANCH"

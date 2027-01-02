@@ -224,7 +224,7 @@ impl Workbench {
             let active = workbench.editors.active_index().expect("an open modal group has an active editor");
             (0..workbench.editors.editors.len()).map(|_| workbench.editors.take_editor(0)).enumerate().map(|(index, editor)| (index == active, editor)).collect::<Vec<_>>()
         });
-        self.remove_group(MODAL_GROUP);
+        self.remove_group(MODAL_GROUP, cx);
         self.editor_groups.modal_previous_focus = None;
         self.activate_group(target);
         let mut active = self.editors.active_index();

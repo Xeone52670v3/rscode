@@ -179,8 +179,11 @@ impl Workbench {
     /// Whether an edit of the active editor must not run because it is read-only. An edit command's
     /// `precondition: EditorContextKeys.writable` fails silently; a cursor edit (viewModelImpl.ts
     /// `_executeCursorEdit`: typing, paste, cut, deleteLeft, deleteRight) fires `onDidAttemptReadOnlyEdit`, which
-    /// shows the editor's read-only message.
+    /// shows the editor's read-only message. An editor placeholder has no code editor to edit.
     pub(super) fn edit_blocked(&mut self, cursor_edit: bool, cx: &mut Context<Self>) -> bool {
+        if self.editors.active().is_some_and(|editor| editor.document().open_error.is_some()) {
+            return true;
+        }
         let Some(readonly) = self.active_editor_readonly() else { return false };
         if cursor_edit {
             self.show_editor_message(readonly.message(), cx);

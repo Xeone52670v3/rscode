@@ -206,3 +206,34 @@ fn variable_errors_follow_the_display_language_pack() {
     assert_eq!(unknown_input_type_error("name"), "Die Eingabevariable 'name' kann nur vom Typ 'promptString', 'pickString' oder 'command' sein.");
     assert_eq!(default_input_description(), "(Standard)");
 }
+
+#[cfg(windows)]
+#[gpui::test]
+fn verbatim_ancestor_does_not_outrank_deeper_workspace_folder(cx: &mut TestAppContext) {
+    use std::path::PathBuf;
+
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark 2026").unwrap();
+    let workspace = Workspace {
+        file: None,
+        folders: vec![
+            WorkspaceFolder::file(PathBuf::from(r"\\?\C:\repo"), "repo".into()),
+            WorkspaceFolder::file(PathBuf::from(r"C:\repo\x"), "x".into()),
+        ],
+        transient: false,
+    };
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::core(), PathBuf::from(r"C:\nonexistent\User"), Some(workspace.clone()))));
+    let (sender, _messages) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), Languages::new(&[]), settings, HostSync::new(sender), cx));
+
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let doc = crate::editor::TextDocument::from_text("file", Path::new(r"C:\repo\x\a.rs"), "fn main() {}\n", "utf8".into(), None, &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(doc, false);
+
+        assert_eq!(workbench.last_active_workspace_root().as_deref(), Some(r"C:\repo\x"));
+        let resolved = workbench.resolve_string_arguments(json!({ "folder": "${fileWorkspaceFolder}" })).unwrap();
+        assert_eq!(resolved["folder"], r"C:\repo\x");
+    });
+}

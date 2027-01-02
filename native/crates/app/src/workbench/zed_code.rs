@@ -22,7 +22,9 @@ use crate::commands::Outcome;
 
 const BRIDGE_EXTENSIONS_CHANGED: &str = "_zedSupport.extensionsChanged";
 
-pub(crate) const RESTRICTED_MODE: &str = "Trust the workspace to start Zed language servers and debug adapters.";
+pub(crate) fn restricted_mode_message() -> String {
+    crate::nls::localize_args("rscode/workbench/extensions#trustForZed", "Trust the workspace to start Zed language servers and debug adapters.", &[])
+}
 
 /// `<level>` of an error line in an extension's log (log.ts `LogLevel.Error`).
 const LOG_ERROR: u8 = 5;
@@ -397,16 +399,16 @@ impl Workbench {
     /// in Restricted Mode, for an unknown extension or one without code.
     fn zed_target(&mut self, request: &Value) -> Result<Target, Outcome> {
         if !self.workspace_trust.is_trusted() {
-            return Err(Outcome::error(RESTRICTED_MODE));
+            return Err(Outcome::error(restricted_mode_message()));
         }
         let id = request["extensionId"].as_str().unwrap_or_default();
         if let Some(target) = self.zed_code.instances.get(id) {
             return Ok(target.clone());
         }
         let Some(extension) = self.extensions.iter().find(|extension| extension.id.eq_ignore_ascii_case(id) && extension.description.get(MANIFEST_KEY).is_some()) else {
-            return Err(Outcome::error(format!("'{id}' is not a running Zed extension")));
+            return Err(Outcome::error(crate::nls::localize_args("rscode/workbench/extensions#zedNotRunning", "'{0}' is not a running Zed extension", &[id])));
         };
-        self.zed_code.target(&self.settings, extension).ok_or_else(|| Outcome::error(format!("'{}' has no code", display_name(extension))))
+        self.zed_code.target(&self.settings, extension).ok_or_else(|| Outcome::error(crate::nls::localize_args("rscode/workbench/extensions#zedNoCode", "'{0}' has no code", &[&display_name(extension)])))
     }
 
     /// The Zed language name `zed_language_name` gives for the target's server.

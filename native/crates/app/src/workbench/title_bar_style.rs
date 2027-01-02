@@ -124,7 +124,7 @@ impl super::Workbench {
     /// layoutService.ts `shouldShowCustomTitleBar` for the main window, without the menu bar's Alt toggle.
     pub(super) fn shows_custom_title_bar(&self, window: &Window) -> bool {
         let fullscreen = crate::full_screen::is_full_screen(window);
-        let native_title_bar = cfg!(target_os = "linux") && self.native_title_bar;
+        let native_title_bar = cfg!(any(target_os = "linux", target_os = "macos")) && self.native_title_bar;
         match self.setting("window.customTitleBarVisibility").as_str() {
             Some("never") if native_title_bar => return false,
             Some("windowed") if fullscreen => return false,
@@ -133,7 +133,7 @@ impl super::Workbench {
         if !self.is_title_bar_empty() {
             return true;
         }
-        if native_title_bar && self.has_native_menu() {
+        if native_title_bar && (cfg!(target_os = "macos") || self.has_native_menu()) {
             return false;
         }
         if !fullscreen {

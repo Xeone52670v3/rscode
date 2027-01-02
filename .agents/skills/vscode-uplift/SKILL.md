@@ -37,7 +37,7 @@ Done when every row and file of the tool's output, outside "removed by decision"
 Write `port/plans/uplift-<from>-to-<to>.md`:
 
 1. Summary: both versions, the tool's group counts, lines to port against lines skipped.
-2. Setup: check out `<to>` in `~/Developer/vscode-ref` on the Studio, compile it and its extensions (the "Reference" line under Layout in `port/notes.md`), refresh the pixel-check baseline and the api-tests reference numbers (`port/results/extensions/api-tests-reference.md`), `git -C upstream checkout <to>`, refresh `port/patches/` against it, bump `VERSION`, rerun `bun port/tools/ledger/gen-ledger.ts` for new rows.
+2. Setup: check out `<to>` in `~/Developer/vscode-ref` on the Studio, compile it and its extensions (the "Reference" line under Layout in `port/notes.md`), refresh the pixel-check baseline and the api-tests reference numbers (`port/results/extensions/api-tests-reference.md`), `git -C upstream checkout <to>`, refresh `port/patches/` against it, bump `VERSION` and the `version` in `port/tools/setup`, rerun `bun port/tools/ledger/gen-ledger.ts` for new rows.
 3. Work items grouped by milestone, each with its row, the change, the upstream files and the check that proves it (ui-pair, api-tests suite, cargo test).
 4. Skipped: one line per skip-set area with its line count.
 5. A session split: about 3000 changed lines to port per session, grouped by milestone so sessions touch different files.

@@ -17,6 +17,8 @@ use gpui::{App, PathPromptOptions};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::show_webview_open_panel;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -168,7 +170,7 @@ fn default_location(path: Option<&Path>) -> (Option<PathBuf>, Option<String>) {
 #[cfg(any(target_os = "windows", test))]
 fn filter_specs(filters: &[(String, Vec<String>)]) -> Vec<(String, String)> {
     if filters.is_empty() {
-        return vec![("All Files (*.*)".to_owned(), "*.*".to_owned())];
+        return vec![(format!("{} (*.*)", crate::nls::localize_key(Some("vs/workbench/services/dialogs/browser/abstractFileDialogService#allFiles"), "All Files")), "*.*".to_owned())];
     }
     let mut specs = Vec::new();
     for (name, extensions) in filters {

@@ -376,6 +376,8 @@ fn an_opened_or_recent_folder_with_a_trailing_separator_is_sanitized(cx: &mut Te
 #[gpui::test]
 fn ctrl_r_again_in_open_recent_moves_on_and_releasing_ctrl_accepts(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with("recent-navigate", "{}", cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     workbench.update(cx, |workbench, _| {
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
         let files = ["one.txt", "two.txt", "three.txt"].map(|name| crate::recently_opened::entry(crate::recently_opened::Kind::File, &dir.join("project").join(name), None));
@@ -454,4 +456,55 @@ fn recent_labels_split_into_name_and_parent_like_labels_ts() {
     assert_eq!(split("/"), pair("/", ""));
     assert_eq!(split("project"), pair("project", "."));
     assert_eq!(split("/home/u/project [SSH: host]"), pair("project [SSH: host]", "/home/u"));
+}
+
+#[test]
+fn open_recent_picks_show_the_icon_theme_icon_of_their_kind() {
+    use crate::recently_opened::{Kind, entry};
+    let icons = |kind, path: &Path| {
+        let item = super::recent_pick(&entry(kind, path, None), 0, None);
+        (item.file_icon, item.folder_icon, item.root_folder_icon)
+    };
+    let dir = std::env::temp_dir();
+    let (folder, workspace, file) = (dir.join("app"), dir.join("app.code-workspace"), dir.join("app").join("main.rs"));
+    assert_eq!(icons(Kind::Folder, &folder), (Some(folder.clone()), true, false));
+    assert_eq!(icons(Kind::Workspace, &workspace), (Some(workspace.clone()), false, true));
+    assert_eq!(icons(Kind::File, &file), (Some(file.clone()), false, false));
+}
+
+/// windowsMainService.ts `doResolveFilePath`: a recent file or folder picked in Open Recent (Ctrl+R) whose path does
+/// not exist anymore leaves the recently opened; the others stay.
+#[gpui::test]
+fn an_open_recent_pick_that_does_not_exist_leaves_the_list(cx: &mut TestAppContext) {
+    use crate::recently_opened::{self, Kind};
+    let (dir, workbench, cx) = workbench_with("recent-missing", "{}", cx);
+    let kept = [recently_opened::entry(Kind::Folder, &dir.join("project"), None), recently_opened::entry(Kind::File, &dir.join("project/a.txt"), None)];
+    let gone = [recently_opened::entry(Kind::Folder, &dir.join("gone"), None), recently_opened::entry(Kind::File, &dir.join("gone.txt"), None)];
+    workbench.update(cx, |workbench, _| {
+        let mut storage = workbench.shared_storage.lock().unwrap();
+        recently_opened::clear(&mut storage);
+        recently_opened::add(&mut storage, kept.iter().chain(&gone).cloned().collect());
+    });
+    // The picks are the folders, then the files: the missing folder is the second one, and with it gone the missing
+    // file the third.
+    for (handle, entry) in [(1, &gone[0]), (2, &gone[1])] {
+        run(&workbench, cx, "workbench.action.openRecent", Vec::new()).unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let input = workbench.quick_inputs.current().expect("the Open Recent picker");
+            let id = input.id;
+            let Some(crate::main_thread_quick_open::Owner::RecentlyOpened(picks)) = workbench.quick_inputs.owner(id) else { panic!("the picker of the recent entries") };
+            assert_eq!(&picks[handle as usize], entry);
+            let input = workbench.quick_inputs.get_mut(id).unwrap();
+            input.set_active_items(&[handle]);
+            input.accept_from_ui();
+            workbench.flush_quick_input_events(window, cx);
+        });
+        cx.run_until_parked();
+    }
+    workbench.read_with(cx, |workbench, _| {
+        let recent = recently_opened::load(&mut workbench.shared_storage.lock().unwrap());
+        assert_eq!((recent.workspaces, recent.files), (vec![kept[0].clone()], vec![kept[1].clone()]));
+        assert_eq!((workbench.recently_opened.workspaces.len(), workbench.recently_opened.files.len()), (1, 1), "the menu's entries follow");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

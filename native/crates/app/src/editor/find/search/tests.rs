@@ -341,6 +341,74 @@ fn issue_100134_zero_length_matches_step_over_surrogate_pairs() {
     assert_find_matches(hacker_cat, "()", true, false, None, &[[1, 1, 1, 1], [1, 2, 1, 2], [1, 3, 1, 3], [1, 4, 1, 4], [1, 5, 1, 5], [1, 6, 1, 6]]);
 }
 
+/// `find_matches` as it was: every position counted from the start of the text it searches.
+fn find_matches_counted_from_the_start(lines: &[String], params: &SearchParams, search_range: Range<Position>, capture_matches: bool) -> Vec<FindMatch> {
+    let data = params.parse_search_request().unwrap();
+    let parts: Vec<Range<Position>> = match data.multiline {
+        true => vec![search_range],
+        false => (search_range.start.line..=search_range.end.line)
+            .map(|line| {
+                let start = if line == search_range.start.line { search_range.start.column } else { 0 };
+                let end = if line == search_range.end.line { search_range.end.column } else { lines[line].chars().count() };
+                Position::new(line, start)..Position::new(line, end)
+            })
+            .collect(),
+    };
+    let mut result = Vec::new();
+    for part in parts {
+        let text = text_between(lines, part.start, part.end);
+        let position = |offset: usize| match text[..offset].rfind('\n') {
+            Some(line_break) => Position::new(part.start.line + text[..offset].matches('\n').count(), text[line_break + 1..offset].chars().count()),
+            None => Position::new(part.start.line, part.start.column + text[..offset].chars().count()),
+        };
+        if let Some(literal) = data.literal.as_ref().filter(|_| !capture_matches) {
+            for found in literal.find_iter(&text) {
+                if data.word_separators.as_deref().is_none_or(|separators| is_valid_match(separators, &text, found.start(), found.end())) {
+                    result.push(FindMatch { range: position(found.start())..position(found.end()), matches: None });
+                }
+            }
+            continue;
+        }
+        let mut searcher = Searcher::new(&data, 0);
+        while let Some(region) = searcher.next(&text) {
+            let (start, end) = region.pos(0).unwrap();
+            result.push(FindMatch { range: position(start)..position(end), matches: capture_matches.then(|| captured(&text, &region)) });
+        }
+    }
+    result
+}
+
+/// The last pattern starts a match before the end of the one before it.
+#[test]
+fn positions_counted_on_from_the_match_before_are_those_counted_from_the_start() {
+    let searches = [("ab", false, None), ("B", false, None), ("ab", false, SEPARATORS), ("\u{1F4BB}", false, None), ("b\na", false, None), ("a|é", true, None), ("()", true, None), ("\\W", true, None), ("b\\n", true, None), ("(?<=\\Kab)é|b", true, None)];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let mut compared = [0; 10];
+    for _ in 0..200 {
+        let lines: Vec<String> = (0..1 + random(4)).map(|_| (0..random(40)).map(|_| ["a", "b", "ab", "é", "\u{1F4BB}", " ", "-"][random(7)]).collect()).collect();
+        let mut ends = [0; 2].map(|_| {
+            let line = random(lines.len());
+            Position::new(line, random(lines[line].chars().count() + 1))
+        });
+        ends.sort();
+        for (index, (search_string, is_regex, word_separators)) in searches.into_iter().enumerate() {
+            let params = params(search_string, is_regex, false, word_separators);
+            for (range, capture_matches) in [(full_range(&lines), false), (full_range(&lines), true), (ends[0]..ends[1], false)] {
+                let expected = find_matches_counted_from_the_start(&lines, &params, range.clone(), capture_matches);
+                assert_eq!(find_matches(&lines, &params, range.clone(), capture_matches, usize::MAX), expected, "{search_string:?} in {range:?} of {lines:?}");
+                compared[index] += expected.len();
+            }
+        }
+    }
+    assert!(compared.iter().all(|&count| count > 0), "{compared:?}");
+}
+
 /// rscode#311: a pattern past Oniguruma's retry limit finds nothing, where the onig crate panicked.
 #[test]
 fn a_regex_past_the_backtracking_limit_finds_nothing() {

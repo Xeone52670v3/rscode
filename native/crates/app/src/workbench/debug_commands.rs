@@ -500,7 +500,7 @@ impl Workbench {
             None => self.selected_launch().0,
         };
         let Some(folder) = folder else {
-            return Outcome::error(if uri.is_some() { "The target is not a workspace folder's launch.json." } else { "Open a folder or workspace to configure debugging." });
+            return Outcome::error(if uri.is_some() { crate::nls::localize_args("rscode/workbench/errors#notLaunchJson", "The target is not a workspace folder's launch.json.", &[]) } else { crate::nls::localize_args("rscode/workbench/errors#openFolderToDebug", "Open a folder or workspace to configure debugging.", &[]) });
         };
         self.open_folder_launch_json(&folder, add, window, cx)
     }
@@ -513,7 +513,7 @@ impl Workbench {
             let content = initial_launch_json();
             let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, content));
             if let Err(error) = written {
-                return Outcome::error(format!("writing {}: {error}", file.display()));
+                return Outcome::error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[&file.to_string_lossy(), &error.to_string()]));
             }
         }
         self.open_file(file.clone(), true, window, cx);

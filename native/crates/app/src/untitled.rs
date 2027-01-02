@@ -30,7 +30,7 @@ pub fn first_line_words(line: &str) -> Option<String> {
 }
 
 /// The longest prefix of whole chars within `units` UTF-16 code units.
-fn take_utf16(text: &str, units: usize) -> &str {
+pub fn take_utf16(text: &str, units: usize) -> &str {
     let mut length = 0;
     for (index, char) in text.char_indices() {
         length += char.len_utf16();

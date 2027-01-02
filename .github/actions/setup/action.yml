@@ -20,7 +20,19 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: System packages
+    # The packages apt picks depend on those the runner image has, so the image's version is in the key.
+    - id: image
+      if: runner.os == 'Linux'
+      shell: bash
+      run: echo "version=${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+    - id: apt
+      if: runner.os == 'Linux'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/apt
+        key: apt-${{ runner.arch }}-${{ steps.image.outputs.version }}-${{ inputs.upstream-mode }}-${{ hashFiles('.github/actions/setup/action.yml') }}
+    # In the background: nothing up to "Wait for the system packages" needs them.
+    - name: Start installing system packages
       if: runner.os == 'Linux'
       # port/tools/linux/Dockerfile's list; source mode (clippy) skips Mesa Vulkan, Xvfb and node native module headers.
       shell: bash
@@ -28,20 +40,32 @@ runs:
       # ports.ubuntu.com. Fix from awalsh128/cache-apt-pkgs-action docs/caveats.md "Stalled mirrors".
       env:
         UPSTREAM_MODE: ${{ inputs.upstream-mode }}
+        CACHE_HIT: ${{ steps.apt.outputs.cache-hit }}
       run: |
-        sudo sed -i 's#mirror+file:/etc/apt/apt-mirrors.txt#http://archive.ubuntu.com/ubuntu/#' /etc/apt/sources.list.d/ubuntu.sources
-        if [[ $RUNNER_ARCH == X64 ]] && ! grep -q archive.ubuntu.com /etc/apt/sources.list.d/ubuntu.sources; then
-          echo "::warning::apt sources changed layout, still on the image's mirror"
-        fi
-        pkgs=(pkg-config clang libasound2-dev libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev libssl-dev libzstd-dev libdbus-1-dev libwebkit2gtk-4.1-dev libsecret-1-dev)
-        if [[ $UPSTREAM_MODE != source ]]; then
-          pkgs+=(libvulkan1 mesa-vulkan-drivers xvfb xauth file)
-        fi
-        if [[ $UPSTREAM_MODE == full ]]; then
-          pkgs+=(libkrb5-dev libxkbfile-dev)
-        fi
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        install_packages() {
+          set -euo pipefail
+          sudo sed -i 's#mirror+file:/etc/apt/apt-mirrors.txt#http://archive.ubuntu.com/ubuntu/#' /etc/apt/sources.list.d/ubuntu.sources
+          if [[ $RUNNER_ARCH == X64 ]] && ! grep -q archive.ubuntu.com /etc/apt/sources.list.d/ubuntu.sources; then
+            echo "::warning::apt sources changed layout, still on the image's mirror"
+          fi
+          pkgs=(pkg-config clang libasound2-dev libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev libssl-dev libzstd-dev libdbus-1-dev libwebkit2gtk-4.1-dev libsecret-1-dev)
+          if [[ $UPSTREAM_MODE != source ]]; then
+            pkgs+=(libvulkan1 mesa-vulkan-drivers xvfb xauth file)
+          fi
+          if [[ $UPSTREAM_MODE == full ]]; then
+            pkgs+=(libkrb5-dev libxkbfile-dev)
+          fi
+          mkdir -p "$RUNNER_TEMP"/apt/{lists,archives}/partial
+          apt=(sudo NEEDRESTART_SUSPEND=1 apt-get -o "Dir::State::Lists=$RUNNER_TEMP/apt/lists" -o "Dir::Cache::Archives=$RUNNER_TEMP/apt/archives")
+          if [[ $CACHE_HIT != true ]]; then
+            "${apt[@]}" update
+          fi
+          "${apt[@]}" install -y --no-install-recommends "${pkgs[@]}"
+          sudo chown -R "$USER" "$RUNNER_TEMP/apt"
+          touch "$RUNNER_TEMP/apt.installed"
+        }
+        install_packages > "$RUNNER_TEMP/apt.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/apt.pid"
     - if: inputs.upstream-mode == 'full'
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
@@ -52,11 +76,14 @@ runs:
         bun-version: 1.4.5
         # Default caching saves a 47 MB entry per PR ref and pollutes the 10 GB repo cache limit; download takes ~1.5 s.
         no-cache: true
-    # Pinned by SHA, the action no longer reads the toolchain from its ref.
-    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      with:
-        toolchain: stable
-        components: clippy
+    # Only the toolchain of rust-toolchain.toml: rust-cache's key has every installed one, and the image's stable changes.
+    - name: Rust
+      shell: bash
+      working-directory: native
+      run: |
+        rustup toolchain uninstall stable
+        rustup toolchain install --no-self-update
+        rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
     - id: zig
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -104,9 +131,77 @@ runs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: native
+        # v1: v0's crates were built on khronos-egl's checkout date, and a cache hit is never saved again.
+        prefix-key: v1-rust
         shared-key: ${{ inputs.rust-cache-job }}
         cache-on-failure: true
         save-if: ${{ github.ref == 'refs/heads/main' && inputs.save-rust-cache == 'true' }}
+    - name: Wait for the system packages
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        tail -n +1 -f --pid="$(< "$RUNNER_TEMP/apt.pid")" "$RUNNER_TEMP/apt.log"
+        test -f "$RUNNER_TEMP/apt.installed"
+    - if: runner.os == 'Linux' && steps.apt.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/apt
+        key: ${{ steps.apt.outputs.cache-primary-key }}
+    # yeslogic-fontconfig-sys reruns when any file here is newer than its cached build, which rebuilds GPUI's renderer.
+    - name: Date the system libraries
+      if: runner.os == 'Linux' && inputs.rust-cache-job != ''
+      shell: bash
+      run: sudo find /usr/lib/*-linux-gnu /etc/alternatives -exec touch -h -d 2000-01-01 {} +
+    # rust-cache drops every crate below native/. One date for all runs, as khronos-egl's fingerprint is the date and name of
+    # its newest file, so one file is newer than the rest. A changed source still rebuilds: the cache key has its hash.
+    - name: Date the vendored crates
+      if: inputs.rust-cache-job != ''
+      shell: bash
+      run: |
+        git ls-files -z native/vendor | xargs -0 touch -t 200001010000
+        touch -t 200001020000 native/vendor/khronos-egl/Cargo.toml
+    # With the crates built on them (gpui_platform, wgpu): rust-cache does not save again when only native/vendor changes, and
+    # its older copies would then be rebuilt in every run.
+    - id: vendored
+      if: inputs.rust-cache-job != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          native/target/debug/build/gpui*
+          native/target/debug/build/wgpu*
+          native/target/debug/build/khronos-egl
+          native/target/debug/build/notify
+          native/target/debug/build/onig
+        key: vendored-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust-cache-job }}-${{ hashFiles('native/vendor/**', 'native/Cargo.toml', 'native/Cargo.lock', 'native/rust-toolchain.toml') }}
+    # Saves in its post step, before rust-cache's drops them, as wasm-fixtures below.
+    - if: inputs.rust-cache-job != '' && inputs.save-rust-cache == 'true' && steps.vendored.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          native/target/debug/build/gpui*
+          native/target/debug/build/wgpu*
+          native/target/debug/build/khronos-egl
+          native/target/debug/build/notify
+          native/target/debug/build/onig
+        key: ${{ steps.vendored.outputs.cache-primary-key }}
+    # The Zed extension tests build these. With them cached Cargo compiles only the fixtures' own crates.
+    - id: wasm-fixtures
+      if: inputs.upstream-mode == 'tests'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          native/target/zed-fixtures/build
+          native/target/rscode-fixtures
+        key: wasm-fixtures-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/rust-toolchain.toml', 'port/fixtures/zed-extension/*/Cargo.lock', 'extensions/examples/rust/Cargo.lock') }}
+    # Saves in its post step, once the tests have built them. After rust-cache: post steps run last to first, and
+    # rust-cache's empties both folders.
+    - if: inputs.upstream-mode == 'tests' && steps.wasm-fixtures.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          native/target/zed-fixtures/build
+          native/target/rscode-fixtures
+        key: ${{ steps.wasm-fixtures.outputs.cache-primary-key }}
     # Clippy reads src/vs. Tests also read extension manifests, grammars and standalone npm assets.
     # The test tarballs include every platform, so Linux and macOS can restore the same tree.
     - id: upstream-source

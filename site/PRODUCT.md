@@ -28,10 +28,10 @@ Visitors arrive from GitHub, Hacker News or a shared link, on a desktop or lapto
 
 ## Capabilities and Constraints
 
-- The latest release includes macOS, Linux and Windows on x64 and arm64. Windows offers a per-user installer and a portable zip. See `README.md` for packaging and system requirements.
+- The latest release includes macOS and Linux on x64 and arm64, and Windows on x64. Windows offers a per-user installer and a portable zip. See `README.md` for packaging and system requirements.
 - Extensions come from Open VSX; more VS Code galleries can be added as stores.
 - Left out on purpose: AI features, Microsoft services, telemetry, remote and tunnels.
-- 7309 of 7866 detected UI sites check the display language pack.
+- 7806 of 7806 detected UI sites check the display language pack.
 - Use `README.md` for coverage and the release notes for benchmark figures.
 - Required legal line: "Not affiliated with Microsoft. Visual Studio Code is a trademark of Microsoft."
 - The official site is https://rscode.app.
@@ -42,8 +42,8 @@ Name: RSCode. Tagline in the README: "Visual Studio Code, rebuilt in Rust". App 
 
 ## Evidence on Hand
 
-- The page follows poo's landing page (the owner's choice): the icon, the tagline with a summary, the downloads, the screenshot on a Mac desktop with a benchmark panel (ready and peak memory), and three paragraphs from the README; the rest of the evidence below lives in the README.
-- The benchmark in the [RSCode 1.151.0.4 release notes](https://github.com/rokartur/rscode/releases/tag/v1.151.0.4) compares RSCode, VS Code 1.151.0 and Zed 1.33.0 opening the VS Code 1.151.0 source tree. It reports the median of five runs.
+- The page has one screen each for the benchmark's ready time, peak memory, extensions, coverage and installation, with numbers from `src/landing/facts.ts`. The rest of the evidence below lives in the README.
+- The benchmark in the [RSCode 1.151.0.6 release notes](https://github.com/rokartur/rscode/releases/tag/v1.151.0.6) compares RSCode, VS Code 1.151.1, Zed 1.33.0, Winc 0.3.1030 and Wu 1.8.1 opening the VS Code 1.151.0 source tree. It reports the median of six measured runs.
 - Coverage: 419 of 442 covered parts match upstream 1:1, 156 left out on purpose, in `README.md` under "Coverage".
 - The [cost chart](../README.md#cost) shows estimated token costs by model.
 - Screenshot of the app: `port/assets/screenshot.png` (Dark 2026) and `port/assets/screenshot-light.png` (Light 2026), 1600 x 1200, taken together with `port/tools/ui/ui-pair` (`ONLY=port`, the VS Code 1.150.0 source open on `src/vs/editor/common/core/range.ts`).

@@ -16,6 +16,17 @@ function script(path: string, body: string) {
 	chmodSync(path, 0o755);
 }
 
+// The script in a checkout of its own: it reads the port/product.json beside it, whose real hashes refuse a fake VSIX.
+function fetcher(checkout: string, product: object) {
+	const build = join(checkout, 'port/tools/build');
+	const lib = join(checkout, 'port/tools/lib');
+	for (const dir of [build, lib]) mkdirSync(dir, { recursive: true });
+	copyFileSync(join(import.meta.dir, 'fetch-builtin-extensions'), join(build, 'fetch-builtin-extensions'));
+	copyFileSync(join(import.meta.dir, '../lib/vscode-src.sh'), join(lib, 'vscode-src.sh'));
+	writeFileSync(join(checkout, 'port/product.json'), JSON.stringify(product));
+	return join(build, 'fetch-builtin-extensions');
+}
+
 const manifest = JSON.stringify({ name: 'js-debug', version: '1.151.0', main: './src/extension.js' });
 
 // Runs fetch-builtin-extensions on a product.json naming js-debug, with a fake VSIX: the folder `vsix`, which the fake
@@ -45,7 +56,7 @@ function run({ withMain = true, installed = undefined as string | undefined } = 
 		'else cp -R "$src/." "$dest"; fi',
 	].join('\n'));
 	const env = { ...process.env, VSCODE_SRC: src, PATH: `${bin}${delimiter}${process.env.PATH}` };
-	const result = Bun.spawnSync(['bash', join(import.meta.dir, 'fetch-builtin-extensions'), folder, 'linux-x64'], { env });
+	const result = Bun.spawnSync(['bash', fetcher(join(dir, 'checkout'), {}), folder, 'linux-x64'], { env });
 	return { code: result.exitCode, stderr: result.stderr.toString(), extension: join(folder, 'ms-vscode.js-debug') };
 }
 
@@ -72,21 +83,16 @@ const missingTool = ['bash', 'jq', 'zip', 'unzip'].some(tool => !Bun.which(tool)
 test.skipIf(missingTool)('retargeting a built-in cache fetches the same version for the new platform', () => {
 	const root = mkdtempSync(join(tmpdir(), 'rscode-builtins-'));
 	try {
-		const checkout = join(root, 'checkout');
-		const build = join(checkout, 'port/tools/build');
-		const lib = join(checkout, 'port/tools/lib');
 		const upstream = join(root, 'reference');
 		const archives = join(root, 'archives');
 		const extension = join(archives, 'extension');
 		const bin = join(root, 'bin');
 		const cache = join(root, 'shared cache');
-		for (const dir of [build, lib, upstream, extension, bin]) mkdirSync(dir, { recursive: true });
-		copyFileSync(join(import.meta.dir, 'fetch-builtin-extensions'), join(build, 'fetch-builtin-extensions'));
-		copyFileSync(join(import.meta.dir, '../lib/vscode-src.sh'), join(lib, 'vscode-src.sh'));
-		writeFileSync(join(upstream, 'product.json'), '{}');
-		writeFileSync(join(checkout, 'port/product.json'), JSON.stringify({
+		for (const dir of [upstream, extension, bin]) mkdirSync(dir, { recursive: true });
+		const script = fetcher(join(root, 'checkout'), {
 			portBuiltInExtensions: [{ name: 'example.tombi', version: '1.0.0', activationEvents: ['onLanguage:toml'] }],
-		}));
+		});
+		writeFileSync(join(upstream, 'product.json'), '{}');
 		writeFileSync(join(extension, 'package.json'), '{"version":"1.0.0"}');
 		for (const platform of ['linux-x64', 'linux-arm64']) {
 			writeFileSync(join(extension, 'platform'), platform);
@@ -103,7 +109,7 @@ else
 fi
 `, { mode: 0o755 });
 		const run = (target: string) => {
-			const result = Bun.spawnSync(['bash', join(build, 'fetch-builtin-extensions'), cache, target], {
+			const result = Bun.spawnSync(['bash', script, cache, target], {
 				env: { ...process.env, VSCODE_SRC: upstream, FIXTURE_ARCHIVES: archives, PATH: bin + delimiter + process.env.PATH },
 			});
 			expect(result.stderr.toString()).toBe('');

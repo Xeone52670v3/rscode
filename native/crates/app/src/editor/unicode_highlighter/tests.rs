@@ -65,3 +65,16 @@ fn matches_supplementary_ambiguous_characters_once() {
     let result = compute_unicode_highlights(&["a𝑈𝐀b".into()], 0, &allowed);
     assert_eq!((ranges(&result), result.ambiguous_character_count), (vec!["[1,3 -> 1,4]".to_string()], 1));
 }
+
+/// rscode#1421: highlighting a minified single-line file looked up a word per candidate over the whole line. It now stops
+/// at the cap without any word lookup under `nonBasicASCII`, and finds the ambiguous characters of a long line.
+#[test]
+fn a_very_long_line_is_highlighted_without_indexing_it_per_candidate() {
+    let lines = ["abc123中文".repeat(100_000)];
+    let result = compute_unicode_highlights(&lines, 0, &UnicodeHighlighterOptions { non_basic_ascii: true, ..options() });
+    assert_eq!(result.ranges.len(), MAX_RESULT_LENGTH);
+    assert!(result.has_more);
+    let ambiguous = format!("{}а", "abc".repeat(200_000));
+    let result = compute_unicode_highlights(&[ambiguous], 0, &options());
+    assert_eq!(result.ranges, vec![(Position::new(0, 600_000), Position::new(0, 600_001))]);
+}

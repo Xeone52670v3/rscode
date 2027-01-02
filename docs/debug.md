@@ -45,7 +45,7 @@ A flow that waits on the adapter (a start, a restart, a lazy variable) is an asy
 
 - Message order at session start. `launch_or_attach` calls `$startDASession` so the host creates the adapter, then sends `initialize`, then `launch` or `attach`. An `initialized` event that arrives with the initialize response sets `initialized_event_pending` and is handled only after the launch request went out, because js-debug rejects `setBreakpoints` before `launch`. `session_initialized` then sends all breakpoints, waits for their answers, sends `configurationDone` if the adapter supports it, and fetches the threads.
 - One sequence counter per session. Requests and the responses to reverse requests both take the next number (`app/src/debug/session.rs::number`).
-- Paths convert at one boundary. Toward the adapter `to_adapter_paths` turns source paths into `UriComponents`; from it `from_adapter_paths` turns them back. Inside the app a source is a path.
+- Paths convert at one boundary. `to_adapter_paths` turns source paths into `UriComponents` for the adapter and `from_adapter_paths` turns them back. Inside the app a source is a path. `app/src/debug/session.rs::StackFrame::is_in` compares file paths because `fsPath` can lowercase a Windows drive letter.
 - Lines. A breakpoint's line is 1-based in the model and in DAP, and 0-based in the DTO the host gets (`debug::tests::dtos_carry_zero_based_lines`).
 - Cancellation tokens. A host method whose last parameter is a `CancellationToken` gets its token when the call goes out through `app/src/host_sync.rs::call_cancellable`, or through `call` with an entry in `app/src/main_thread.rs::TOKEN_METHODS`. Without either the extension gets `undefined` as its token.
 

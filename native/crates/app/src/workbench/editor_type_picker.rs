@@ -64,10 +64,15 @@ fn available_editors(editors: Vec<(String, String, String, u8, bool)>, current: 
 
 /// `labelWithSource`: an extension's editor names its extension, a built-in one does not.
 fn label_with_source(label: &str, provider: &str) -> String {
-    match provider {
-        "Built-in" => label.to_owned(),
-        provider => format!("{label} - {provider}"),
+    if provider == builtin_provider() {
+        return label.to_owned();
     }
+    crate::nls::localize_args("vs/workbench/browser/parts/editor/editorTypePicker#editorType.labelWithSource", "{0} - {1}", &[label, provider])
+}
+
+/// The provider name of the built-in editors, as custom_editors.rs localizes it.
+fn builtin_provider() -> std::borrow::Cow<'static, str> {
+    crate::nls::localize_key(Some("vs/workbench/contrib/customEditor/common/contributedCustomEditors#builtinProviderDisplayName"), "Built-in")
 }
 
 impl EditorTypes {
@@ -121,7 +126,7 @@ impl Workbench {
             if default_id == TEXT_EDITOR_ID && (default_id.clone(), pattern.clone()) == self.default_editor(scheme, &path, false, false) {
                 (default_id, pattern) = (SPLIT_SETTINGS_EDITOR_ID.to_owned(), "**/settings.json".to_owned());
             }
-            editors.insert(0, (SPLIT_SETTINGS_EDITOR_ID.to_owned(), crate::nls::localize_key(Some("vs/workbench/contrib/preferences/common/preferencesContribution#splitSettingsEditorLabel"), "Split Settings Editor").into_owned(), "Built-in".to_owned(), 0, false));
+            editors.insert(0, (SPLIT_SETTINGS_EDITOR_ID.to_owned(), crate::nls::localize_key(Some("vs/workbench/contrib/preferences/common/preferencesContribution#splitSettingsEditorLabel"), "Split Settings Editor").into_owned(), builtin_provider().into_owned(), 0, false));
         }
         let editors = available_editors(editors, &current, hidden)?;
         Some(EditorTypes { resource, diff, current, editors, default_id, pattern })

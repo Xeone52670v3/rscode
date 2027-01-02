@@ -13,12 +13,13 @@ bundled-sqlite = ["rusqlite/bundled"]
 
 [dependencies]
 getrandom = "0.4"
-# SQLite as macOS ships it, like upstream's @vscode/sqlite3 behind base/parts/storage.
 rusqlite = { version = "0.44", features = ["backup"] }
 tempfile = "3"
 serde.workspace = true
 serde_json.workspace = true
+stdio = { path = "../stdio" }
 
-# Windows ships no SQLite library to link; upstream's @vscode/sqlite3 builds its own copy there too.
-[target.'cfg(target_os = "windows")'.dependencies]
+# Bundle SQLite like upstream's @vscode/sqlite3. Windows has no SQLite library to link,
+# and older macOS releases lack sqlite3_set_clientdata, which rusqlite calls on startup.
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }

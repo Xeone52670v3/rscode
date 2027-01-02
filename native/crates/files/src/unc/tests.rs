@@ -65,6 +65,16 @@ fn the_access_error_names_the_host_and_takes_slashes_as_separators() {
     assert_eq!(unc_access_error("//other-host/share/a.png", &allowed_hosts).as_deref(), Some("UNC host 'other-host' access is not allowed"));
     assert_eq!(unc_access_error(r"\\?\UNC\other-host\share", &allowed_hosts).as_deref(), Some("UNC host 'other-host' access is not allowed"));
     assert_eq!(unc_access_error(r"\\.\pipe\x", &allowed_hosts).as_deref(), Some("UNC host '.' access is not allowed"));
+    assert_eq!(unc_access_error(r"\\?\C:\foo\a.png", &allowed_hosts), None);
+    assert_eq!(unc_access_error(r"\\?\c:\foo\a.png", &allowed_hosts), None);
+    assert_eq!(unc_access_error(r"\\?\C:", &allowed_hosts), None);
+    assert_eq!(unc_access_error(r"\\?\C:\..\UNC\evil\share", &allowed_hosts).as_deref(), Some("UNC host '?' access is not allowed"));
+    assert_eq!(unc_access_error(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\foo", &allowed_hosts), None);
+    assert_eq!(unc_access_error(r"\\?\Volume{1234}", &allowed_hosts), None);
+    assert_eq!(unc_access_error(r"\\?\Volume{1234}\..\UNC\evil\share", &allowed_hosts).as_deref(), Some("UNC host '?' access is not allowed"));
+    assert_eq!(unc_access_error(r"\\?\Volume{broken", &allowed_hosts).as_deref(), Some("UNC host '?' access is not allowed"));
+    assert_eq!(unc_access_error(r"\\?\Volume{}\foo", &allowed_hosts).as_deref(), Some("UNC host '?' access is not allowed"));
+    assert_eq!(unc_access_error(r"\\?\Volume{1234}extra\foo", &allowed_hosts).as_deref(), Some("UNC host '?' access is not allowed"));
     assert_eq!(unc_access_error(r"c:\foo\a.png", &allowed_hosts), None);
     assert_eq!(unc_access_error("/foo/a.png", &allowed_hosts), None);
 }

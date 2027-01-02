@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 use crate::zip::write_stored;
 
@@ -64,6 +66,108 @@ fn installs_another_editors_extension_folder_without_its_metadata() {
     assert_eq!(installed.description["uuid"], Value::Null);
     assert_eq!(fixture.profile_ids(), [("port.sample".to_owned(), "port.sample-1.0.0".to_owned())]);
     assert!(folder.join("package.json").is_file(), "the source folder stays");
+}
+
+fn missing_link_privilege() -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(1314))
+}
+
+/// Exercise the same creation error as a Windows user without Developer Mode even when the account
+/// cannot create the real source links in the folder import test.
+#[test]
+fn only_a_missing_symlink_privilege_allows_copying_a_local_target() {
+    let fixture = Fixture::new("link-creation");
+    let root = fixture.root.canonicalize().unwrap();
+    let source = root.join("file");
+    let target = root.join("copy");
+    std::fs::write(&source, "ok").unwrap();
+    let denied = copy_symlink(&root, &source, &target, || Err(std::io::Error::from_raw_os_error(5)));
+    assert_eq!(denied.unwrap_err().downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(5));
+    assert!(!target.exists());
+    copy_symlink(&root, &source, &target, missing_link_privilege).unwrap();
+    assert_eq!(std::fs::read(target).unwrap(), b"ok");
+}
+
+#[test]
+fn failed_folder_copy_preserves_the_installed_version() {
+    let fixture = Fixture::new("rejected-copy");
+    let installed = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let script = installed.location.join("main.js");
+    let original = std::fs::read(&script).unwrap();
+    let manifest = serde_json::from_slice(&std::fs::read(installed.location.join("package.json")).unwrap()).unwrap();
+    let source = fixture.root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let result = fixture.extensions.install(&manifest, None, |temp| {
+        std::fs::write(temp.join("main.js"), "incomplete")?;
+        copy_symlink(&source.canonicalize()?, &script, &temp.join("external"), missing_link_privilege)
+    });
+    assert!(result.is_err_and(|error| error.to_string().contains("extension link")));
+    assert_eq!(std::fs::read(script).unwrap(), original);
+    assert_eq!(fixture.profile_ids(), [("port.sample".to_owned(), "port.sample-1.0.0".to_owned())]);
+}
+
+/// Inject only the failed OS link creation. The importer must still traverse real source links,
+/// finish the staging directory and publish the new version only after all copies succeed.
+#[test]
+fn symlink_privilege_fallback_stays_in_the_extension_and_rejects_cycles() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
+
+    let fixture = Fixture::new("symlink-import");
+    let source = fixture.root.join("source");
+    let manifest = json!({ "name": "Sample", "publisher": "Port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" } });
+    std::fs::create_dir_all(source.join("lib")).unwrap();
+    std::fs::write(source.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(source.join("lib/file"), "ok").unwrap();
+    let link = link_file(Path::new("lib").join("file"), source.join("file-link"));
+    #[cfg(windows)]
+    if link.as_ref().is_err_and(|error| error.raw_os_error() == Some(1314)) {
+        return;
+    }
+    link.unwrap();
+    link_dir("lib", source.join("dir-link")).unwrap();
+    let import = || fixture.extensions.install_folder_with(&source, |_, _, _| missing_link_privilege());
+    let installed = import().unwrap().location;
+    for path in ["file-link", "dir-link/file"] {
+        assert_eq!(std::fs::read(installed.join(path)).unwrap(), b"ok");
+    }
+    assert!(!installed.join("file-link").is_symlink());
+    assert!(!installed.join("dir-link").is_symlink());
+
+    std::fs::write(source.join("lib/file"), "changed").unwrap();
+    std::fs::write(fixture.root.join("outside"), "outside").unwrap();
+    for target in [Path::new("..").join("outside"), PathBuf::from("missing")] {
+        link_file(target, source.join("bad")).unwrap();
+        assert!(import().is_err());
+        std::fs::remove_file(source.join("bad")).unwrap();
+    }
+    link_dir(".", source.join("ancestor")).unwrap();
+    assert!(import().is_err());
+    #[cfg(unix)]
+    std::fs::remove_file(source.join("ancestor")).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(source.join("ancestor")).unwrap();
+    link_file("file", source.join("lib/nested")).unwrap();
+    assert!(import().is_err(), "a dereferenced directory cannot contain another link");
+    assert_eq!(std::fs::read(installed.join("file-link")).unwrap(), b"ok");
+    assert_eq!(fixture.profile_ids(), [("port.sample".to_owned(), "port.sample-1.0.0".to_owned())]);
+}
+
+#[cfg(unix)]
+#[test]
+fn importing_a_linked_manifest_keeps_the_source_unchanged() {
+    let fixture = Fixture::new("linked-manifest");
+    let folder = fixture.root.join("source");
+    std::fs::create_dir(&folder).unwrap();
+    let manifest = json!({ "name": "Sample", "publisher": "Port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" }, "__metadata": { "source": "gallery" } }).to_string();
+    let source = folder.join("manifest.json");
+    std::fs::write(&source, &manifest).unwrap();
+    std::os::unix::fs::symlink(&source, folder.join("package.json")).unwrap();
+    let installed = fixture.extensions.install_folder(&folder).unwrap();
+    assert_eq!(std::fs::read_to_string(source).unwrap(), manifest);
+    assert!(!installed.location.join("package.json").is_symlink());
 }
 
 #[test]
@@ -234,4 +338,73 @@ fn skips_an_invalid_extension() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("package.json"), r#"{"name":"bad","publisher":"port","version":"1.0.0","engines":{"vscode":"^9.0.0"},"main":"x"}"#).unwrap();
     assert!(fixture.extensions.scan().unwrap().is_empty());
+}
+
+#[test]
+fn the_installer_runs_jobs_in_order_on_its_own_thread_and_wakes_the_session() {
+    let fixture = Fixture::new("installer-order");
+    let inbox = crate::Inbox::default();
+    let installer = Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), inbox.waker());
+    installer.queue(Job::InstallFolder(fixture.root.join("missing")), 1);
+    installer.queue(Job::Delta(Vec::new(), vec!["a.b".into()]), 2);
+    let done = finished_jobs(&installer, 2);
+    assert_eq!(done.iter().map(|(_, reply)| *reply).collect::<Vec<_>>(), [1, 2]);
+    assert!(done[0].0.is_err(), "a missing folder does not install");
+    assert_eq!(done[1].0.as_ref().unwrap().1, ["a.b"]);
+    assert!(matches!(inbox.receiver.recv_timeout(Duration::from_secs(10)), Ok(crate::Incoming::Wake)));
+}
+
+/// Waits for `count` jobs of `installer`.
+fn finished_jobs(installer: &Installer<i32>, count: usize) -> Vec<(DiskResult, i32)> {
+    (0..count).map(|_| installer.done.recv_timeout(Duration::from_secs(10)).expect("the installer answers each job")).collect()
+}
+
+fn named_vsix(fixture: &Fixture, name: &str, metadata: Value) -> Job {
+    let manifest = json!({ "name": name, "publisher": "port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" }, "__metadata": metadata }).to_string();
+    let file = fixture.root.join(format!("{name}.vsix"));
+    std::fs::write(&file, write_stored(&[("extension/package.json", manifest.as_bytes())])).unwrap();
+    Job::InstallVsix(file)
+}
+
+#[test]
+fn a_package_with_invalid_metadata_fails_and_the_next_job_installs() {
+    let fixture = Fixture::new("installer-metadata");
+    let installer = Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), crate::Inbox::default().waker());
+    installer.queue(named_vsix(&fixture, "number", json!(1)), 1);
+    installer.queue(named_vsix(&fixture, "null", Value::Null), 2);
+    let done = finished_jobs(&installer, 2);
+    assert_eq!(done[0].0.as_ref().unwrap_err().to_string(), "The __metadata of package.json is not an object.");
+    assert!(done[1].0.is_ok());
+    assert_eq!(fixture.profile_ids(), [("port.null".to_owned(), "port.null-1.0.0".to_owned())]);
+}
+
+#[test]
+fn jobs_queued_when_the_session_ends_still_install() {
+    let fixture = Fixture::new("installer-dropped");
+    let installer = Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), crate::Inbox::default().waker());
+    let jobs: Vec<Job> = ["one", "two", "three"].map(|name| named_vsix(&fixture, name, json!({}))).into();
+    // Each job holds a sender until the installer has tried to return its result.
+    let (reply, done) = channel::<()>();
+    for job in jobs {
+        installer.queue(job, reply.clone());
+    }
+    drop(reply);
+    drop(installer);
+    assert_eq!(done.recv_timeout(Duration::from_secs(10)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    assert_eq!(fixture.profile_ids().len(), 3);
+}
+
+/// The installer of an ended session can still run beside the one of the next session or another window.
+#[test]
+fn installers_of_one_folder_keep_each_others_extensions() {
+    let fixture = Fixture::new("installer-shared");
+    let installers = [0, 1].map(|_| Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), crate::Inbox::default().waker()));
+    let jobs: Vec<Job> = (0..40).map(|index| named_vsix(&fixture, &format!("sample{index}"), json!({}))).collect();
+    for (index, job) in jobs.into_iter().enumerate() {
+        installers[index % 2].queue(job, 0);
+    }
+    for installer in &installers {
+        assert!(finished_jobs(installer, 20).iter().all(|(result, _)| result.is_ok()));
+    }
+    assert_eq!(fixture.profile_ids().len(), 40);
 }

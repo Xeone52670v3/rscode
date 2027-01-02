@@ -1,6 +1,7 @@
 // The Linux build under Xvfb: port/tools/linux/smoke opens a git repository copy of port/fixtures/workspace.
 const assert = require('assert');
 const fs = require('fs');
+const path = require('path');
 const vscode = require('vscode');
 
 const folder = () => vscode.workspace.workspaceFolders[0].uri;
@@ -24,6 +25,17 @@ const checks = {
 		await editor.edit(edit => edit.insert(new vscode.Position(0, 0), 'linux smoke\n'));
 		assert.ok(await editor.document.save());
 		assert.ok(fs.readFileSync(uri.fsPath, 'utf8').startsWith('linux smoke\n'));
+	},
+	// As anthropic.claude-code does for the code blocks of its chat.
+	async 'the tokenizer loads from the app root'() {
+		const modules = path.join(vscode.env.appRoot, 'node_modules');
+		const { INITIAL, parseRawGrammar, Registry } = require(path.join(modules, 'vscode-textmate'));
+		const oniguruma = require(path.join(modules, 'vscode-oniguruma'));
+		await oniguruma.loadWASM(fs.readFileSync(path.join(modules, 'vscode-oniguruma/release/onig.wasm')));
+		const source = JSON.stringify({ scopeName: 'source.smoke', patterns: [{ match: '\\blet\\b', name: 'keyword.smoke' }] });
+		const registry = new Registry({ onigLib: Promise.resolve(oniguruma), loadGrammar: async () => parseRawGrammar(source, 'smoke.json') });
+		const { tokens } = (await registry.loadGrammar('source.smoke')).tokenizeLine('let x', INITIAL);
+		assert.deepStrictEqual(tokens.map(token => token.scopes.at(-1)), ['keyword.smoke', 'source.smoke']);
 	},
 };
 

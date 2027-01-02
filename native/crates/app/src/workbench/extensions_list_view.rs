@@ -4,12 +4,14 @@
 //! rating, description, publisher and action buttons.
 
 use crate::nls::localize_key;
+use std::rc::Rc;
 use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollStrategy, Stateful, Window, div, img, prelude::*, px, uniform_list};
 use serde_json::{Value, json};
 
 use super::Workbench;
+use super::extension_management::ExtensionActionSource;
 use super::input_box_view::{InputId, InputLook};
-use super::extensions_view::{Pane, SEARCH_HEADER_HEIGHT};
+use super::extensions_view::{Pane, SEARCH_HEADER_HEIGHT, row_shows};
 use super::themes::ThemeType;
 use super::view_panes::{PaneContainer, ViewPane};
 use crate::extension_enablement::EnablementState;
@@ -24,7 +26,7 @@ mod tests;
 const THEME_ACTIONS_GROUP: &str = "_theme_";
 const INSTALL_ACTIONS_GROUP: &str = "0_install";
 const UPDATE_ACTIONS_GROUP: &str = "0_update";
-const ROW_HEIGHT: f32 = 72.;
+pub(super) const ROW_HEIGHT: f32 = 72.;
 
 /// An action button of a row or of the extension editor.
 pub(super) struct ButtonSpec {
@@ -32,8 +34,23 @@ pub(super) struct ButtonSpec {
     pub prominent: bool,
     pub command: &'static str,
     pub args: Vec<Value>,
+    /// Kept separate from the public command arguments, including on the dropdown.
+    source: Option<ExtensionActionSource>,
     /// The dropdown of `ButtonWithDropDownExtensionAction`: its menu items, which run with the button's `args`.
     pub dropdown: Vec<MenuAction>,
+}
+
+impl ButtonSpec {
+    pub(super) fn run(&self, workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> crate::commands::Outcome {
+        let builtin_args = workbench.extension_action_args(self.command, &self.args, self.source.clone());
+        workbench.execute_command_with_builtin_args(self.command, self.args.clone(), builtin_args, window, cx)
+    }
+
+    pub(super) fn show_dropdown(&self, workbench: &mut Workbench, position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Workbench>) {
+        workbench.extensions_viewlet.menu_store = self.source.clone();
+        let anchor = gpui::Bounds::new(position, gpui::size(px(0.), px(0.)));
+        workbench.show_context_menu_actions(self.dropdown.clone(), &Default::default(), anchor, self.args.clone(), window, cx);
+    }
 }
 
 impl Workbench {
@@ -79,7 +96,7 @@ impl Workbench {
             MenuAction::Command { id: "extension.bisect.start".into(), title: localize_key(Some("vs/workbench/services/extensionManagement/browser/extensionBisect#title.start"), "Start Extension Bisect").into_owned(), enabled: self.extensions_viewlet.bisect.is_none(), checked: false, alt: None },
             MenuAction::Separator,
             command("workbench.extensions.action.installVSIX", &localize_key(Some("vs/workbench/contrib/extensions/browser/extensions.contribution#InstallFromVSIX"), "Install from VSIX...")),
-            command(super::manage_stores::MANAGE_STORES, "Manage Stores..."),
+            command(super::manage_stores::MANAGE_STORES, &crate::nls::localize_args("rscode/workbench/manageStores#manageStores", "Manage Stores...", &[])),
         ]
     }
 
@@ -180,24 +197,36 @@ impl Workbench {
             _ if !pane.extensions.is_empty() => Some(self.extensions_list(index, pane, list_focused, cx)),
             _ if pane.loading => None,
             _ => pane.message.as_ref().map(|(_, message)| {
-                let manage = pane.no_stores.then(|| self.text_link("manage-stores", "Manage Stores", cx.listener(|workbench, _: &ClickEvent, window, cx| drop(workbench.execute_command(super::manage_stores::MANAGE_STORES, Vec::new(), window, cx)))));
+                let manage = pane.no_stores.then(|| self.text_link("manage-stores", &crate::nls::localize_args("rscode/workbench/manageStores#title", "Manage Stores", &[]), cx.listener(|workbench, _: &ClickEvent, window, cx| drop(workbench.execute_command(super::manage_stores::MANAGE_STORES, Vec::new(), window, cx)))));
                 div().flex_1().child(self.pane_message_line().child(message.clone()).children(manage.map(|link| link.ml(px(4.))))).into_any_element()
             }),
         };
-        if !pane.stores.iter().any(|paging| paging.error.is_some()) {
+        if !pane.stores.iter().any(|paging| paging.error.is_some()) && pane.errors_height.get() == 0. {
             return content;
         }
-        let mut body = div().flex_1().min_h_0().flex().flex_col();
+        // The rows of a scrolled list, or of one whose focused row shows, stay where they are when an error row comes or goes.
+        let height = pane.errors_height.clone();
+        let handle = pane.scroll.0.borrow().base_handle.clone();
+        let focused = self.extensions_viewlet.focused.filter(|(pane, _)| *pane == index).map(|(_, row)| row);
+        let mut errors = div().flex_none().on_children_prepainted(move |rows, _, _| {
+            let new: f32 = rows.iter().map(|row| f32::from(row.size.height)).sum();
+            let added = new - height.replace(new);
+            let offset = handle.offset();
+            let focus_shows = focused.is_some_and(|row| row_shows(row, -f32::from(offset.y), f32::from(handle.bounds().size.height)));
+            if added != 0. && (focus_shows || offset.y < px(0.)) {
+                handle.set_offset(gpui::point(offset.x, (offset.y - px(added)).min(px(0.))));
+            }
+        });
         for paging in pane.stores.iter().filter(|paging| paging.error.is_some()) {
             let store = &paging.store;
             let retry = {
                 let store = store.clone();
-                self.text_link(gpui::SharedString::from(format!("retry-store-{store}")), "Retry", cx.listener(move |workbench, _: &ClickEvent, _, cx| workbench.retry_store(index, &store, cx)))
+                self.text_link(gpui::SharedString::from(format!("retry-store-{store}")), &localize_key(None, "Retry"), cx.listener(move |workbench, _: &ClickEvent, _, cx| workbench.retry_store(index, &store, cx)))
             };
             let name = self.stores.get(store).map_or(store.as_str(), |store| store.name.as_str());
-            body = body.child(self.pane_message_line().flex_none().child(format!("{name}: couldn't connect.")).child(retry.ml(px(4.))));
+            errors = errors.child(self.pane_message_line().flex_none().child(crate::nls::localize_args("rscode/workbench/extensions#couldNotConnect", "{0}: couldn't connect.", &[name])).child(retry.ml(px(4.))));
         }
-        Some(body.children(content).into_any_element())
+        Some(div().flex_1().min_h_0().flex().flex_col().child(errors).children(content).into_any_element())
     }
 
     /// A line of a view's message (extensionsViews.ts `.message`).
@@ -211,19 +240,22 @@ impl Workbench {
         div().id(id).cursor_pointer().text_color(self.color("textLink.foreground")).hover(move |link| link.text_color(hover)).child(label.to_owned()).on_click(on_click)
     }
 
-    /// countBadge.ts under Modern UI (padding.css, roundedCorners.css, fontRamp.css): 19px circle, 10px text.
+    /// countBadge.css and extensionsViewlet.css set the classic size and trailing margin.
+    /// Modern UI's padding.css and fontRamp.css override both the box and its text.
     fn count_badge(&self, count: usize) -> Div {
+        let modern = self.modern_ui();
+        let size = px(if modern { 19. } else { 18. });
         div()
             .ml(px(4.))
-            .mr(px(6.))
-            .min_w(px(19.))
-            .h(px(19.))
-            .px(px(6.))
+            .mr(px(if modern { 6. } else { 12. }))
+            .min_w(size)
+            .h(size)
+            .px(px(if modern { 6. } else { 5. }))
             .rounded_full()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(10.))
+            .text_size(px(if modern { 10. } else { 11. }))
             .bg(self.color("badge.background"))
             .text_color(self.color("badge.foreground"))
             .when_some(self.theme.color("contrastBorder"), |badge, border| badge.border_1().border_color(border))
@@ -254,9 +286,9 @@ impl Workbench {
     /// extensionsList.ts `Renderer`: the row of one extension.
     fn extension_row(&mut self, pane_index: usize, row: usize, list_focused: bool, view: gpui::EntityId, cx: &mut Context<Self>) -> AnyElement {
         let extension = self.extensions_viewlet.panes[pane_index].extensions[row].clone();
-        let icon_url = extension.gallery.as_ref().and_then(|gallery| gallery.icon.as_ref()).map(|icon| icon.uri.clone());
-        if let (None, Some(url)) = (extension_local_icon(&extension), &icon_url) {
-            self.request_extension_icon(url, view, cx);
+        let icon = extension.gallery.as_ref().and_then(|gallery| gallery.icon.as_ref());
+        if let (None, Some(icon)) = (extension_local_icon(&extension), icon) {
+            self.request_extension_icon(icon, view, cx);
         }
         let key = (pane_index, row);
         let viewlet = &self.extensions_viewlet;
@@ -452,15 +484,19 @@ impl Workbench {
         bar
     }
 
+    fn extension_action_source(&self, extension: &Extension) -> Option<ExtensionActionSource> {
+        extension.store().map(|id| Rc::new((extension.identifier().id, self.stores.get(id).cloned())))
+    }
+
     /// The label buttons an extension shows in its current state, primary first.
     pub(super) fn extension_buttons(&self, extension: &Extension, in_editor: bool) -> Vec<ButtonSpec> {
         let id = extension.identifier().id;
-        let button = |label: std::borrow::Cow<'static, str>, prominent: bool, command: &'static str, args: Vec<Value>| ButtonSpec { label: label.into(), prominent, command, args, dropdown: Vec::new() };
+        let button = |label: std::borrow::Cow<'static, str>, prominent: bool, command: &'static str, args: Vec<Value>| ButtonSpec { label: label.into(), prominent, command, args, source: None, dropdown: Vec::new() };
         let mut buttons = Vec::new();
         match extension.state {
             ExtensionState::Uninstalled => {
                 let has_pre_release = extension.gallery.as_ref().is_some_and(|gallery| gallery.has_pre_release_version);
-                buttons.push(install_dropdown(id, has_pre_release, extension.store()));
+                buttons.push(install_dropdown(id, has_pre_release, self.extension_action_source(extension)));
             }
             ExtensionState::Installing => buttons.push(button(localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#installing"), "Installing"), false, "", Vec::new())),
             ExtensionState::Uninstalling => buttons.push(button(localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#Uninstalling"), "Uninstalling"), false, "", Vec::new())),
@@ -470,7 +506,7 @@ impl Workbench {
                 }
                 if extension.outdated() && extension.enablement.is_enabled() {
                     let label = if in_editor { crate::nls::localize_args("vs/workbench/contrib/extensions/browser/extensionsActions#update to", "Update to v{0}", &[extension.latest_version()]) } else { localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#update"), "Update").into_owned() };
-                    buttons.push(ButtonSpec { label, prominent: true, command: "extensions.update", args: vec![json!(id)], dropdown: Vec::new() });
+                    buttons.push(ButtonSpec { label, prominent: true, command: "extensions.update", args: vec![json!(id)], source: self.extension_action_source(extension), dropdown: Vec::new() });
                 }
                 if in_editor {
                     buttons.extend(self.enablement_buttons(extension));
@@ -494,14 +530,14 @@ impl Workbench {
                 if has_workspace {
                     dropdown.push(command("extensions.enableForWorkspace", localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#enableForWorkspaceAction"), "Enable (Workspace)")));
                 }
-                vec![ButtonSpec { label: localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#enableGloballyAction"), "Enable").into_owned(), prominent: false, command: "extensions.enableGlobally", args: vec![id], dropdown }]
+                vec![ButtonSpec { label: localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#enableGloballyAction"), "Enable").into_owned(), prominent: false, command: "extensions.enableGlobally", args: vec![id], source: None, dropdown }]
             }
             EnablementState::EnabledGlobally | EnablementState::EnabledWorkspace if !extension.is_language_pack() => {
                 let mut dropdown = Vec::new();
                 if has_workspace {
                     dropdown.push(command("extensions.disableForWorkspace", localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#disableForWorkspaceAction"), "Disable (Workspace)")));
                 }
-                vec![ButtonSpec { label: localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#disableGloballyAction"), "Disable").into_owned(), prominent: false, command: "extensions.disableGlobally", args: vec![id], dropdown }]
+                vec![ButtonSpec { label: localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#disableGloballyAction"), "Disable").into_owned(), prominent: false, command: "extensions.disableGlobally", args: vec![id], source: None, dropdown }]
             }
             _ => Vec::new(),
         }
@@ -517,10 +553,11 @@ impl Workbench {
         let border = self.theme.color("extensionButton.border");
         let enabled = !button.command.is_empty();
         let has_dropdown = !button.dropdown.is_empty();
-        let command = button.command;
-        let args = button.args.clone();
+        let button = Rc::new(button);
+        let primary = button.clone();
         let label = div()
-            .id(gpui::SharedString::from(format!("extension-button-{}-{}", button.label, args.first().and_then(Value::as_str).unwrap_or_default())))
+            .id(gpui::SharedString::from(format!("extension-button-{}-{}", button.label, button.args.first().and_then(Value::as_str).unwrap_or_default())))
+            .debug_selector(|| format!("extension-button {}", button.command))
             .px(px(5.))
             .text_size(px(11.))
             .line_height(px(line_height))
@@ -532,8 +569,8 @@ impl Workbench {
             .child(button.label.clone())
             .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                if !command.is_empty() {
-                    drop(workbench.execute_command(command, args.clone(), window, cx));
+                if enabled {
+                    drop(primary.run(workbench, window, cx));
                 }
             }));
         let mut container = div()
@@ -549,15 +586,12 @@ impl Workbench {
             .child(label);
         if has_dropdown {
             let separator = self.theme.color("extensionButton.separator").unwrap_or(foreground);
-            let dropdown = button.dropdown;
-            let args = button.args;
             container = container.child(div().w(px(1.)).h(px(10.)).bg(separator)).child(
-                self.icon("chevron-down", 18., 16., foreground).id("extension-dropdown").cursor_pointer().when_some(hover, |icon, hover| icon.hover(move |icon| icon.bg(hover))).on_mouse_down(
+                self.icon("chevron-down", 18., 16., foreground).id("extension-dropdown").debug_selector(|| format!("extension-dropdown {}", button.command)).cursor_pointer().when_some(hover, |icon, hover| icon.hover(move |icon| icon.bg(hover))).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        let anchor = gpui::Bounds::new(event.position, gpui::size(px(0.), px(0.)));
-                        workbench.show_context_menu_actions(dropdown.clone(), &Default::default(), anchor, args.clone(), window, cx);
+                        button.show_dropdown(workbench, event.position, window, cx);
                     }),
                 ),
             );
@@ -568,7 +602,7 @@ impl Workbench {
     /// `ManageExtensionAction`: enablement, auto update, install and uninstall, then the extension context menu; its
     /// Install asks the store of the extension it was opened on.
     pub(super) fn show_manage_extension_menu(&mut self, extension: Extension, in_editor: bool, position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.extensions_viewlet.menu_store = extension.store().map(|store| (extension.identifier().id, store.to_owned()));
+        self.extensions_viewlet.menu_store = self.extension_action_source(&extension);
         let actions = self.manage_extension_actions(&extension, in_editor, window);
         let anchor = gpui::Bounds::new(position, gpui::size(px(0.), px(0.)));
         self.show_context_menu_actions(actions, &Default::default(), anchor, vec![json!(extension.identifier().id)], window, cx);
@@ -685,18 +719,35 @@ impl Workbench {
 
     /// Up, Down, Home, End and Enter in the focused list (listWidget.ts), across the views.
     pub(super) fn move_extensions_focus(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let rows: Vec<(usize, usize)> = self.extensions_viewlet.panes.iter().enumerate().filter(|(_, pane)| self.view_pane_expanded(PaneContainer::Extensions, pane.descriptor.id)).flat_map(|(index, pane)| (0..pane.extensions.len()).map(move |row| (index, row))).collect();
-        if rows.is_empty() {
+        // A single pane is always expanded. Its first rows can arrive before the first layout.
+        let panes = &self.extensions_viewlet.panes;
+        let mut visible = panes.iter().enumerate().filter(|(_, pane)| panes.len() == 1 || self.view_pane_expanded(PaneContainer::Extensions, pane.descriptor.id));
+        let mut count = 0;
+        let mut current = None;
+        for (index, pane) in visible.clone() {
+            if let Some((focused, row)) = self.extensions_viewlet.focused
+                && focused == index
+                && row < pane.extensions.len()
+            {
+                current = Some(count + row);
+            }
+            count += pane.extensions.len();
+        }
+        if count == 0 {
             return;
         }
-        let current = self.extensions_viewlet.focused.and_then(|focused| rows.iter().position(|row| *row == focused));
-        let next = match (current, delta) {
-            (None, _) => 0,
-            (Some(_), isize::MIN) => 0,
-            (Some(_), isize::MAX) => rows.len() - 1,
-            (Some(current), delta) => (current as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+        let mut next = match (current, delta) {
+            (_, isize::MAX) => count - 1,
+            (None, _) | (_, isize::MIN) => 0,
+            (Some(current), delta) => current.saturating_add_signed(delta).min(count - 1),
         };
-        let key = rows[next];
+        let Some(key) = visible.find_map(|(index, pane)| {
+            if next < pane.extensions.len() {
+                return Some((index, next));
+            }
+            next -= pane.extensions.len();
+            None
+        }) else { return };
         self.extensions_viewlet.focused = Some(key);
         self.extensions_viewlet.selected = Some(key);
         self.extensions_viewlet.panes[key.0].scroll.scroll_to_item(key.1, ScrollStrategy::Top);
@@ -708,8 +759,8 @@ impl Workbench {
 }
 
 /// InstallDropdownAction: with `preferPreReleases` (a quality other than `stable`) the pre-release install comes first.
-/// The button and its dropdown install from `store`, the store of the row.
-fn install_dropdown(id: String, has_pre_release: bool, store: Option<&str>) -> ButtonSpec {
+/// The button and its dropdown install from the same row. Only the built-in receives its private store argument.
+fn install_dropdown(id: String, has_pre_release: bool, source: Option<ExtensionActionSource>) -> ButtonSpec {
     let prefer_pre_release = !crate::product::is_stable();
     let (label, command) = if has_pre_release && prefer_pre_release { (localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#install pre-release"), "Install Pre-Release"), "extensions.installPreRelease") } else { (localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#install"), "Install"), "extensions.install") };
     let mut dropdown = Vec::new();
@@ -717,12 +768,12 @@ fn install_dropdown(id: String, has_pre_release: bool, store: Option<&str>) -> B
         let (command, title) = if prefer_pre_release { ("extensions.install", localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#install release version"), "Install Release Version")) } else { ("extensions.installPreRelease", localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#install pre-release version"), "Install Pre-Release Version")) };
         dropdown.push(MenuAction::Command { id: command.into(), title: title.into(), enabled: true, checked: false, alt: None });
     }
-    ButtonSpec { label: label.into(), prominent: true, command, args: vec![json!(id), json!(false), json!(store)], dropdown }
+    ButtonSpec { label: label.into(), prominent: true, command, args: vec![json!(id), json!(false)], source, dropdown }
 }
 
 /// An unsigned extension of a store that signs its repository: it installs only through Install Anyway
 /// (`installUnsigned`).
-fn needs_install_anyway(stores: &exthost::stores::Stores, gallery: &exthost::stores::GalleryExtension) -> bool {
+pub(super) fn needs_install_anyway(stores: &exthost::stores::Stores, gallery: &exthost::stores::GalleryExtension) -> bool {
     !gallery.is_signed && stores.requires_signature(gallery)
 }
 
@@ -761,7 +812,7 @@ pub(super) fn extensions_filter_actions(stores: &exthost::stores::Stores) -> Vec
         MenuAction::Submenu { title: localize_key(Some("vs/workbench/contrib/extensions/browser/extensions.contribution#sorty by"), "Sort By").into_owned(), actions: sorts, checked: false },
     ];
     if store_searches.len() > 1 {
-        actions.insert(6, MenuAction::Submenu { title: "Store".into(), actions: store_searches, checked: false });
+        actions.insert(6, MenuAction::Submenu { title: crate::nls::localize_args("rscode/workbench/extensions#store", "Store", &[]), actions: store_searches, checked: false });
     }
     actions
 }

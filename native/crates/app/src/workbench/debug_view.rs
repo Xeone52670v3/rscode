@@ -129,6 +129,25 @@ const INDENT: f32 = 8.;
 /// A tree row with its depth and whether it is selected, for the indent guides.
 pub(super) type DebugTreeRow = (gpui::AnyElement, usize, bool);
 
+/// The rows of the Variables or Watch tree: every row's depth and whether it is selected, the elements of those in `view`.
+pub(super) struct VariableRows {
+    view: std::ops::Range<f32>,
+    rows: Vec<(Option<gpui::AnyElement>, usize, bool)>,
+}
+
+impl VariableRows {
+    pub(super) fn push(&mut self, depth: usize, selected: bool, row: impl FnOnce() -> gpui::AnyElement) {
+        let top = self.rows.len() as f32 * ROW_HEIGHT;
+        let in_view = top + ROW_HEIGHT > self.view.start && top < self.view.end;
+        self.rows.push((in_view.then(row), depth, selected));
+    }
+
+    /// An open input is built out of view too: it holds the keyboard focus.
+    pub(super) fn push_input(&mut self, depth: usize, row: gpui::AnyElement) {
+        self.rows.push((Some(row), depth, false));
+    }
+}
+
 impl Workbench {
     pub(super) fn mark_debug_views_created(&mut self) {
         if !self.debug_view.variables_view_created && self.is_view_visible(VARIABLES_VIEW) {
@@ -183,7 +202,7 @@ impl Workbench {
         }
         let panes = ids.iter().filter(|id| self.debug_views().iter().any(|(view, _)| view == *id)).map(|&id| self.debug_view_pane(id, window, cx)).collect();
         let ordered = self.ordered_panes(&ids, panes, window, cx);
-        frame.child(self.pane_view_element(container, ordered, window, cx)).child(div().h(px(5.)).flex_none())
+        frame.child(self.pane_view_element(container, ordered, window, cx)).children(self.modern_ui().then(|| div().h(px(5.)).flex_none()))
     }
 
     /// welcomeView.ts contents with the debuggers' `viewsWelcome` for the `debug` view.
@@ -392,13 +411,13 @@ impl Workbench {
         let list_focus = self.debug_view.list_focus.get(id);
         let menu_return = self.context_menu.as_ref().and_then(|menu| menu.focus_to_return.as_ref());
         let list_focused = list_focus.is_some_and(|focus| focus.is_focused(window) || menu_return == Some(focus));
-        let rows = match id {
-            VARIABLES_VIEW => self.variables_rows(list_focused, window, cx),
-            WATCH_VIEW => self.watch_rows(list_focused, window, cx),
-            CALL_STACK_VIEW => self.call_stack_rows(list_focused, cx),
-            BREAKPOINTS_VIEW => self.breakpoint_rows(list_focused, window, cx),
-            LOADED_SCRIPTS_VIEW => self.loaded_script_rows(list_focused, cx),
-            _ => vec![(self.debug_welcome(window, cx).into_any_element(), 0, false)],
+        let all_built = |rows: Vec<DebugTreeRow>| rows.into_iter().map(|(row, depth, selected)| (Some(row), depth, selected)).collect();
+        let rows: Vec<(Option<gpui::AnyElement>, usize, bool)> = match id {
+            VARIABLES_VIEW | WATCH_VIEW => self.variable_rows_in_view(id, list_focused, window, cx),
+            CALL_STACK_VIEW => all_built(self.call_stack_rows(list_focused, cx)),
+            BREAKPOINTS_VIEW => all_built(self.breakpoint_rows(list_focused, window, cx)),
+            LOADED_SCRIPTS_VIEW => all_built(self.loaded_script_rows(list_focused, cx)),
+            _ => vec![(Some(self.debug_welcome(window, cx).into_any_element()), 0, false)],
         };
         let bar = (!actions.is_empty()).then(|| {
             let bar = div().flex().gap(px(2.)).children(actions.into_iter().map(|(icon, command, enabled)| self.action_bar_item(id, command, self.search_action(icon, command, enabled, cx), cx)));
@@ -413,8 +432,19 @@ impl Workbench {
         let group = gpui::SharedString::from(format!("{id}-tree"));
         let guides = self.tree_guides_in_group(group.clone(), depths, &active);
         let inset = self.pane_row_inset();
-        let rows = rows.into_iter().enumerate().map(|(index, (row, _, _))| div().relative().child(row).children(guides.row(index, inset)));
-        let body = self.scrollable(id, None, body.group(group).children(rows), cx).flex_1().into_any_element();
+        let space = |rows: usize| (rows > 0).then(|| div().h(px(rows as f32 * ROW_HEIGHT)).into_any_element());
+        let mut children = Vec::new();
+        let mut out_of_view = 0;
+        for (index, (row, _, _)) in rows.into_iter().enumerate() {
+            let Some(row) = row else {
+                out_of_view += 1;
+                continue;
+            };
+            children.extend(space(std::mem::take(&mut out_of_view)));
+            children.push(div().relative().child(row).children(guides.row(index, inset)).into_any_element());
+        }
+        children.extend(space(out_of_view));
+        let body = self.scrollable(id, None, body.group(group).children(children), cx).flex_1().into_any_element();
         super::view_panes::ViewPane { id, title: title.into(), description: None, actions: bar, draws_more: false, show_actions: false, body }
     }
 
@@ -529,8 +559,8 @@ impl Workbench {
         self.expression_label_in(variable, highlights, lazy_button, None)
     }
 
-    /// `expression_label` whose name and value take part in `selectable`'s text selection.
-    pub(super) fn expression_label_in(&self, variable: &Variable, highlights: &[std::ops::Range<usize>], lazy_button: Option<gpui::AnyElement>, selectable: Option<super::text_selection::TextSurface>) -> Div {
+    /// `expression_label` whose name and value take part in a surface's text selection, from the text index given.
+    pub(super) fn expression_label_in(&self, variable: &Variable, highlights: &[std::ops::Range<usize>], lazy_button: Option<gpui::AnyElement>, selectable: Option<(super::text_selection::TextSurface, usize)>) -> Div {
         let mut label = div().flex().min_w_0().overflow_hidden().whitespace_nowrap();
         if !variable.name.is_empty() {
             // debugExpressionRenderer.ts `renderVariable`: the name label is `name =`; debug.contribution.css puts the value 6px after it.
@@ -546,13 +576,13 @@ impl Workbench {
             let styles: Vec<_> = highlights.iter().map(|range| (byte(range.start)..byte(range.end), gpui::HighlightStyle { color: Some(color.into()), ..Default::default() })).collect();
             let name = gpui::SharedString::from(name);
             let text = gpui::StyledText::new(name.clone()).with_highlights(styles);
-            let selection = selectable.map(|surface| self.selectable_text(surface, text.layout(), name, "\n"));
+            let selection = selectable.map(|(surface, index)| self.selectable_text_at(surface, index, text.layout(), name, "\n"));
             label = label.child(div().relative().text_color(self.color("debugTokenExpression.name")).when(dimmed, |name| name.opacity(0.5)).children(selection).child(text));
         }
         let value = gpui::SharedString::from(crate::debug::ansi::truncate_long_lines(&variable.value, crate::debug::ansi::MAX_LINE_RENDER_LENGTH).into_owned());
         let text = gpui::StyledText::new(value.clone());
-        let separator = if variable.name.is_empty() { "\n" } else { "" };
-        let selection = selectable.map(|surface| self.selectable_text(surface, text.layout(), value, separator));
+        let (after_name, separator) = if variable.name.is_empty() { (0, "\n") } else { (1, "") };
+        let selection = selectable.map(|(surface, index)| self.selectable_text_at(surface, index + after_name, text.layout(), value, separator));
         label.children(lazy_button).child(div().relative().when(!variable.name.is_empty(), |value| value.ml(px(6.))).text_color(self.value_color(variable)).overflow_hidden().text_ellipsis().children(selection).child(text))
     }
 
@@ -575,68 +605,98 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn variables_rows(&self, list_focused: bool, window: &Window, cx: &mut Context<Self>) -> Vec<DebugTreeRow> {
-        let Some(session) = self.debug.focus.session.clone() else { return Vec::new() };
-        let mut rows = Vec::new();
+    /// listView.ts `render`: the rows of the Variables or Watch view, with elements only for those in view.
+    fn variable_rows_in_view(&self, id: &'static str, list_focused: bool, window: &Window, cx: &mut Context<Self>) -> Vec<(Option<gpui::AnyElement>, usize, bool)> {
+        let height = f32::from(window.viewport_size().height);
+        let scroll = self.scrollable_handle(id);
+        let drawn_height = f32::from(scroll.max_offset().y + scroll.bounds().size.height);
+        let view = self.list_view_range(id, height);
+        let mut view = view.start.min(drawn_height - height)..view.end;
+        loop {
+            let mut tree = VariableRows { view: view.clone(), rows: Vec::new() };
+            match id {
+                VARIABLES_VIEW => self.variables_rows(list_focused, &mut tree, window, cx),
+                _ => self.watch_rows(list_focused, &mut tree, window, cx),
+            }
+            // A tree that lost rows stays scrolled past its end until it is laid out: its last page is what shows then.
+            // The 1px takes up the rounding of `max_offset`.
+            let last_page = tree.rows.len() as f32 * ROW_HEIGHT - height;
+            if view.start - 1. <= last_page.max(0.) {
+                return tree.rows;
+            }
+            view = last_page..last_page + height;
+        }
+    }
+
+    fn variables_rows(&self, list_focused: bool, rows: &mut VariableRows, window: &Window, cx: &mut Context<Self>) {
+        let Some(session) = self.debug.focus.session.clone() else { return };
         let first_cheap = self.debug.scopes.iter().position(|scope| !scope.expensive);
         for (index, scope) in self.debug.scopes.iter().enumerate() {
             let key = format!("scope/{}", scope.name);
             let expanded = self.row_expanded(&key, self.debug_view.expand_first_scope && Some(index) == first_cheap);
             let reference = scope.variables_reference;
-            let row_key = key.clone();
-            let session_id = session.clone();
-            let row = self
-                .debug_row(key.clone(), 0, Some(expanded), self.row_selected(&key), list_focused, cx)
-                .child(div().debug_selector(|| format!("{key}/label")).font_weight(gpui::FontWeight::BOLD).text_size(px(11.)).child(scope.name.clone()))
-                .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| workbench.toggle_debug_row(&row_key, expanded, &session_id, reference, window, cx)));
-            rows.push((row.into_any_element(), 0, self.row_selected(&key)));
+            let selected = self.row_selected(&key);
+            rows.push(0, selected, || {
+                let row_key = key.clone();
+                let session_id = session.clone();
+                self.debug_row(key.clone(), 0, Some(expanded), selected, list_focused, cx)
+                    .child(div().debug_selector(|| format!("{key}/label")).font_weight(gpui::FontWeight::BOLD).text_size(px(11.)).child(scope.name.clone()))
+                    .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| workbench.toggle_debug_row(&row_key, expanded, &session_id, reference, window, cx)))
+                    .into_any_element()
+            });
             if expanded {
-                self.variable_children(&session, reference, &key, 1, false, list_focused, &mut rows, window, cx);
+                self.variable_children(&session, reference, &key, 1, false, list_focused, rows, window, cx);
             }
         }
-        rows
     }
 
-    fn variable_children(&self, session: &str, reference: i64, parent: &str, depth: usize, in_watch: bool, list_focused: bool, rows: &mut Vec<DebugTreeRow>, window: &Window, cx: &mut Context<Self>) {
+    fn variable_children(&self, session: &str, reference: i64, parent: &str, depth: usize, in_watch: bool, list_focused: bool, rows: &mut VariableRows, window: &Window, cx: &mut Context<Self>) {
         let Some(children) = self.debug.children.get(&(session.to_owned(), reference)) else { return };
+        let visualized = &self.debug.visualizers.visualized;
+        let editing = self.debug_view.editing.as_ref();
         for variable in children {
             let key = format!("{parent}/{}", variable.name);
-            let visualizer_row = (session.to_owned(), reference, variable.name.clone());
-            if let Some(visualized) = self.debug.visualizers.visualized.get(&visualizer_row) {
-                self.visualized_rows(&visualized.tree_id, &visualized.item, Some(&visualizer_row), key, depth, list_focused, rows, window, cx);
+            let visualizer_row = || (session.to_owned(), reference, variable.name.clone());
+            if !visualized.is_empty()
+                && let Some(visualized) = visualized.get(&visualizer_row())
+            {
+                self.visualized_rows(&visualized.tree_id, &visualized.item, Some(&visualizer_row()), key, depth, list_focused, rows, window, cx);
                 continue;
             }
             let expandable = variable.has_children();
             let expanded = expandable && self.row_expanded(&key, false);
-            let (row_key, session_id, child_reference) = (key.clone(), session.to_owned(), variable.variables_reference);
-            let edit = Editing::Variable { session: session.to_owned(), parent_reference: reference, name: variable.name.clone(), watch: in_watch };
-            if self.debug_view.editing.as_ref() == Some(&edit) {
-                rows.push((self.debug_input_row(key, depth, list_focused, window, cx), depth, false));
+            let edit = || Editing::Variable { session: session.to_owned(), parent_reference: reference, name: variable.name.clone(), watch: in_watch };
+            if editing.is_some_and(|editing| *editing == edit()) {
+                rows.push_input(depth, self.debug_input_row(key, depth, list_focused, window, cx));
                 continue;
             }
-            let lazy_button = variable.is_lazy().then(|| self.lazy_button(session, reference, variable, &key, cx));
-            let group = gpui::SharedString::from(key.clone());
-            let menu_row = match in_watch {
-                true => VariableMenuRow::WatchVariable { session: session.to_owned(), parent_reference: reference, variable: variable.clone() },
-                false => VariableMenuRow::Variable { menu: MenuId::DebugVariablesContext, session: session.to_owned(), parent_reference: reference, variable: variable.clone() },
-            };
-            let actions = self.row_action_bar(self.row_shows_actions(&key)).child(self.variable_inline_actions(&menu_row, window, cx)).children(self.visualizer_actions(&visualizer_row, cx));
-            let mut row = self.debug_row(key.clone(), depth, expandable.then_some(expanded), self.row_selected(&key), list_focused, cx).group(group).child(self.expression_label(variable, &[], lazy_button).font_family(EXPRESSION_FONT).text_size(px(EXPRESSION_FONT_SIZE))).child(actions);
-            // variablesView.ts `onMouseDblClick`: a variable that `canSetExpressionValue` opens its value's input.
-            let editable = !in_watch && self.can_set_variable_value(variable);
-            row = row.on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
-                if editable && event.click_count() == 2 {
-                    workbench.start_debug_view_edit(edit.clone(), window, cx);
-                    return;
-                }
-                if expandable {
-                    workbench.toggle_debug_row(&row_key, expanded, &session_id, child_reference, window, cx);
-                }
-            }));
-            row = row.on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
-                workbench.show_variable_menu(menu_row.clone(), gpui::Bounds::new(event.position, Default::default()), window, cx);
-            }));
-            rows.push((row.into_any_element(), depth, self.row_selected(&key)));
+            let selected = self.row_selected(&key);
+            rows.push(depth, selected, || {
+                let (row_key, session_id, child_reference, edit) = (key.clone(), session.to_owned(), variable.variables_reference, edit());
+                let lazy_button = variable.is_lazy().then(|| self.lazy_button(session, reference, variable, &key, cx));
+                let group = gpui::SharedString::from(key.clone());
+                let menu_row = match in_watch {
+                    true => VariableMenuRow::WatchVariable { session: session.to_owned(), parent_reference: reference, variable: variable.clone() },
+                    false => VariableMenuRow::Variable { menu: MenuId::DebugVariablesContext, session: session.to_owned(), parent_reference: reference, variable: variable.clone() },
+                };
+                let actions = self.row_action_bar(self.row_shows_actions(&key)).child(self.variable_inline_actions(&menu_row, window, cx)).children(self.visualizer_actions(&visualizer_row(), cx));
+                let mut row = self.debug_row(key.clone(), depth, expandable.then_some(expanded), selected, list_focused, cx).group(group).child(self.expression_label(variable, &[], lazy_button).font_family(EXPRESSION_FONT).text_size(px(EXPRESSION_FONT_SIZE))).child(actions);
+                // variablesView.ts `onMouseDblClick`: a variable that `canSetExpressionValue` opens its value's input.
+                let editable = !in_watch && self.can_set_variable_value(variable);
+                row = row.on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
+                    if editable && event.click_count() == 2 {
+                        workbench.start_debug_view_edit(edit.clone(), window, cx);
+                        return;
+                    }
+                    if expandable {
+                        workbench.toggle_debug_row(&row_key, expanded, &session_id, child_reference, window, cx);
+                    }
+                }));
+                row = row.on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                    workbench.show_variable_menu(menu_row.clone(), gpui::Bounds::new(event.position, Default::default()), window, cx);
+                }));
+                row.into_any_element()
+            });
             if expanded {
                 self.variable_children(session, variable.variables_reference, &key, depth + 1, in_watch, list_focused, rows, window, cx);
             }
@@ -672,43 +732,44 @@ impl Workbench {
         cx.notify();
     }
 
-    fn watch_rows(&self, list_focused: bool, window: &Window, cx: &mut Context<Self>) -> Vec<DebugTreeRow> {
-        let mut rows = Vec::new();
+    fn watch_rows(&self, list_focused: bool, rows: &mut VariableRows, window: &Window, cx: &mut Context<Self>) {
         let session = self.debug.focus.session.clone().unwrap_or_default();
         for expression in &self.debug.model.watch_expressions {
             let key = format!("watch/{}", expression.id);
             if [Some(Editing::Watch(expression.id.clone())), Some(Editing::WatchValue(expression.id.clone()))].contains(&self.debug_view.editing) {
-                rows.push((self.debug_input_row(key, 0, list_focused, window, cx), 0, false));
+                rows.push_input(0, self.debug_input_row(key, 0, list_focused, window, cx));
                 continue;
             }
             let value = self.debug.watch_values.get(&expression.id).cloned().unwrap_or_else(|| Variable { name: expression.name.clone(), value: crate::nls::localize_key(Some("vs/workbench/contrib/debug/common/debugModel#notAvailable"), "not available").into_owned(), ..Variable::default() });
             let expandable = value.has_children();
             let expanded = expandable && self.row_expanded(&key, false);
-            let (row_key, session_id, reference, id) = (key.clone(), session.clone(), value.variables_reference, expression.id.clone());
-            let menu_row = VariableMenuRow::WatchExpression { id: expression.id.clone(), name: expression.name.clone() };
-            let actions = self.row_action_bar(self.row_shows_actions(&key)).child(self.variable_inline_actions(&menu_row, window, cx));
-            let mut row = self.debug_row(key.clone(), 0, expandable.then_some(expanded), self.row_selected(&key), list_focused, cx).child(self.expression_label(&Variable { name: expression.name.clone(), ..value.clone() }, &[], None).debug_selector(|| format!("{key}/label")).font_family(EXPRESSION_FONT).text_size(px(EXPRESSION_FONT_SIZE))).child(actions);
-            row = row.on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
-                if event.click_count() == 2 {
-                    workbench.start_debug_view_edit(Editing::Watch(id.clone()), window, cx);
-                    return;
-                }
-                if expandable {
-                    workbench.toggle_debug_row(&row_key, expanded, &session_id, reference, window, cx);
-                }
-            }));
-            row = row.on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
-                workbench.show_variable_menu(menu_row.clone(), gpui::Bounds::new(event.position, Default::default()), window, cx);
-            }));
-            rows.push((row.into_any_element(), 0, self.row_selected(&key)));
+            let selected = self.row_selected(&key);
+            rows.push(0, selected, || {
+                let (row_key, session_id, reference, id) = (key.clone(), session.clone(), value.variables_reference, expression.id.clone());
+                let menu_row = VariableMenuRow::WatchExpression { id: expression.id.clone(), name: expression.name.clone() };
+                let actions = self.row_action_bar(self.row_shows_actions(&key)).child(self.variable_inline_actions(&menu_row, window, cx));
+                let mut row = self.debug_row(key.clone(), 0, expandable.then_some(expanded), selected, list_focused, cx).child(self.expression_label(&Variable { name: expression.name.clone(), ..value.clone() }, &[], None).debug_selector(|| format!("{key}/label")).font_family(EXPRESSION_FONT).text_size(px(EXPRESSION_FONT_SIZE))).child(actions);
+                row = row.on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        workbench.start_debug_view_edit(Editing::Watch(id.clone()), window, cx);
+                        return;
+                    }
+                    if expandable {
+                        workbench.toggle_debug_row(&row_key, expanded, &session_id, reference, window, cx);
+                    }
+                }));
+                row = row.on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                    workbench.show_variable_menu(menu_row.clone(), gpui::Bounds::new(event.position, Default::default()), window, cx);
+                }));
+                row.into_any_element()
+            });
             if expanded {
-                self.variable_children(&session, value.variables_reference, &key, 1, true, list_focused, &mut rows, window, cx);
+                self.variable_children(&session, value.variables_reference, &key, 1, true, list_focused, rows, window, cx);
             }
         }
         if self.debug_view.editing == Some(Editing::NewWatch) {
-            rows.push((self.debug_input_row("watch/new".into(), 0, list_focused, window, cx), 0, false));
+            rows.push_input(0, self.debug_input_row("watch/new".into(), 0, list_focused, window, cx));
         }
-        rows
     }
 
     fn call_stack_rows(&self, list_focused: bool, cx: &mut Context<Self>) -> Vec<DebugTreeRow> {
@@ -725,18 +786,22 @@ impl Workbench {
         }
         let label_background = self.color("debugView.stateLabelBackground");
         let label_foreground = self.color("debugView.stateLabelForeground");
-        // callStackView.ts: the state labels are `.monaco-count-badge.long`, which modernUI padding.css and
-        // roundedCorners.css pad 2px 4px to an 18px minimum height with 4px corners.
-        let state_label = |text: String| div().ml_auto().mr(px(8.)).px(px(4.)).py(px(2.)).min_h(px(18.)).flex().items_center().rounded(px(4.)).text_size(px(10.)).bg(label_background).text_color(label_foreground).child(text.to_uppercase());
+        let modern = self.modern_ui();
+        let state_label = |text: String, session: bool| {
+            let (label, font, margin) = call_stack_state(&text, session, modern);
+            div()
+                .when(session, |badge| badge.flex_none())
+                .ml_auto().mr(px(margin)).py(px(2.)).flex().items_center()
+                .when(modern, |badge| badge.px(px(4.)).min_h(px(18.)).rounded(px(4.)))
+                .when(!modern, |badge| badge.px(px(3.)).rounded(px(2.)))
+                .text_size(px(font)).bg(label_background).text_color(label_foreground).child(label)
+        };
         for (session, session_depth) in shown {
             let depth = session_depth + usize::from(several);
             if several {
                 // `SessionsRenderer`: the state of the session's first stopped thread.
                 let state = session.threads.iter().find(|thread| thread.stopped).map_or_else(|| crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/callStackView#running"), "Running").into_owned(), |thread| thread.state_label());
-                // modernUI fontRamp.css: session state labels are `text-transform: capitalize` at `fontSize.label2`, and
-                // padding.css drops their right margin.
-                let state = super::capitalize_words(&state);
-                let state = div().flex_none().ml_auto().px(px(4.)).py(px(2.)).min_h(px(18.)).flex().items_center().rounded(px(4.)).text_size(px(11.)).bg(label_background).text_color(label_foreground).child(state);
+                let state = state_label(state, true);
                 let item = CallStackItem::Session(session.id.clone());
                 rows.push((self.debug_row(format!("session/{}", session.id), session_depth, Some(true), false, list_focused, cx).child(self.icon("bug", 16., 16., self.foreground_or("icon.foreground"))).child(div().min_w_0().truncate().child(session.name.clone())).child(state).on_mouse_down(MouseButton::Right, call_stack_menu(item)).into_any_element(), session_depth, false));
             }
@@ -746,7 +811,7 @@ impl Workbench {
                 let show_thread = session.threads.len() > 1;
                 if show_thread {
                     let item = CallStackItem::Thread(session.id.clone(), thread.id);
-                    rows.push((self.debug_row(thread_key.clone(), depth, Some(true), false, list_focused, cx).child(thread.name.clone()).child(state_label(thread.state_label())).on_mouse_down(MouseButton::Right, call_stack_menu(item)).into_any_element(), depth, false));
+                    rows.push((self.debug_row(thread_key.clone(), depth, Some(true), false, list_focused, cx).child(thread.name.clone()).child(state_label(thread.state_label(), false)).on_mouse_down(MouseButton::Right, call_stack_menu(item)).into_any_element(), depth, false));
                 }
                 let frame_depth = depth + usize::from(show_thread);
                 let frames = &thread.frames;
@@ -1165,6 +1230,16 @@ pub(super) fn set_hovered(hovered: &mut Option<String>, key: &str, entered: bool
     }
 }
 
+/// debugViewlet.css applies uppercase at 0.8em (10.4px) to both states. Modern UI's fontRamp.css
+/// capitalizes only session labels, and padding.css removes their trailing margin.
+fn call_stack_state(text: &str, session: bool, modern: bool) -> (String, f32, f32) {
+    match (modern, session) {
+        (false, _) => (text.to_uppercase(), 10.4, 10.),
+        (true, false) => (text.to_uppercase(), 10., 8.),
+        (true, true) => (super::capitalize_words(text), 11., 0.),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1176,6 +1251,15 @@ mod tests {
     use crate::host_sync::HostSync;
     use crate::languages::Languages;
     use crate::theme::load_theme;
+
+    #[test]
+    fn modern_ui_only_capitalizes_session_badges_in_the_modern_call_stack() {
+        for session in [true, false] {
+            assert_eq!(call_stack_state("on pause", session, false), ("ON PAUSE".into(), 10.4, 10.));
+        }
+        assert_eq!(call_stack_state("on pause", true, true), ("On Pause".into(), 11., 0.));
+        assert_eq!(call_stack_state("on pause", false, true), ("ON PAUSE".into(), 10., 8.));
+    }
 
     #[gpui::test]
     fn the_breakpoints_header_warns_of_an_unverified_breakpoint_in_the_debuggers_language(cx: &mut TestAppContext) {
@@ -1274,6 +1358,70 @@ mod tests {
         let row = cx.debug_bounds("scope/Local/x").expect("the variable row");
         let guide = cx.debug_bounds("tree-guide").expect("the variable's guide");
         assert_eq!((guide.left() - row.left(), guide.top(), guide.size.height), (px(16.), row.top(), row.size.height));
+    }
+
+    /// listView.ts `render`: only the Variables rows in view are built, each where it is with all of them built. The rows
+    /// left after a step show in its first frame though the tree was scrolled past them, and an open input stays built
+    /// out of view.
+    #[gpui::test]
+    fn the_variables_tree_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+        let (workbench, cx, _host) = super::super::variable_menu::tests::stopped_session(cx, json!({}));
+        let bounds = |key: &str, cx: &mut gpui::VisualTestContext| cx.debug_bounds(super::super::tree_view::static_id(key));
+        workbench.update(cx, |workbench, cx| {
+            let scope = |name: &str, reference: i64| Variable { name: name.into(), variables_reference: reference, ..Variable::default() };
+            workbench.debug.scopes = vec![scope("Global", 3), scope("Local", 4)];
+            let variables = |count: usize| (0..count).map(|index| Variable { name: format!("v{index}"), value: "1".into(), ..Variable::default() }).collect::<Vec<_>>();
+            let mut local = variables(3000);
+            local[1500].variables_reference = 5;
+            workbench.debug.children.insert(("s".into(), 4), local);
+            workbench.debug.children.insert(("s".into(), 5), variables(1));
+            workbench.debug_view.expanded.extend(["scope/Local".into(), "scope/Local/v1500".into()]);
+            workbench.show_debug_view(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        let handle = workbench.read_with(cx, |workbench, _| workbench.scrollable_handle(VARIABLES_VIEW));
+        let list = handle.bounds();
+        assert_eq!(f32::from(handle.max_offset().y), 3003. * ROW_HEIGHT - f32::from(list.size.height), "the rows out of view keep their height");
+        assert!(bounds("scope/Local/v0", cx).is_some() && bounds("scope/Local/v200", cx).is_none());
+
+        let scroll = |row: usize, cx: &mut gpui::VisualTestContext| {
+            handle.set_offset(gpui::point(px(0.), px(row as f32 * -ROW_HEIGHT)));
+            workbench.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        scroll(1502, cx);
+        assert_eq!(bounds("scope/Local/v1500", cx).expect("in view").top(), list.top());
+        let child = bounds("scope/Local/v1500/v0", cx).expect("in view");
+        assert_eq!(child.top(), list.top() + px(ROW_HEIGHT));
+        assert!(cx.debug_bounds("tree-guide").is_some(), "the rows in view keep their indent guides");
+        assert!(bounds("scope/Local/v0", cx).is_none());
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.debug_view.editing = Some(Editing::Variable { session: "s".into(), parent_reference: 4, name: "v10".into(), watch: false });
+            window.focus(&workbench.debug_view.input_focus.clone(), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(bounds("scope/Local/v10", cx).is_some_and(|input| input.bottom() < list.top()), "the input is built above the view");
+        assert_eq!(bounds("scope/Local/v1500", cx).expect("in view").top(), list.top(), "and moves no row");
+
+        scroll(3003, cx);
+        assert_eq!(bounds("scope/Local/v2999", cx).expect("the last row").bottom(), list.bottom());
+        cx.update(|window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                workbench.debug_view.editing = None;
+                let getter = Variable { name: "getter".into(), presentation_hint: json!({ "lazy": true }), ..Variable::default() };
+                workbench.debug.children.insert(("s".into(), 4), vec![getter]);
+                cx.notify();
+            });
+            drop(window.draw(cx));
+            let lazy_button = gpui::SharedString::from("scope/Local/getter/lazy-hover").into();
+            assert!(workbench.read(cx).painted_hover_bounds(&lazy_button).is_some(), "the first frame shows the rows left");
+        });
+        cx.run_until_parked();
+        assert_eq!(bounds("scope/Global", cx).expect("the rows left show").top(), list.top());
+        assert_eq!(bounds("scope/Local/getter", cx).expect("the rows left show").top(), list.top() + px(2. * ROW_HEIGHT));
     }
 
     /// debug.contribution.css: a watch row's `.expression` label is 11px monospace on macOS.

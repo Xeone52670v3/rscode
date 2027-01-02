@@ -372,14 +372,14 @@ pub fn configured(settings: &Settings, resource: &Overrides) -> String {
 fn is_utf8_override(settings: &Settings, path: Option<&Path>) -> bool {
     let Some(path) = path else { return false };
     let user_home = settings.user_home();
-    if path.starts_with(user_home) || path.extension().is_some_and(|extension| extension == "code-workspace") {
+    if crate::path_is_equal_or_parent(path, user_home) || path.extension().is_some_and(|extension| extension == "code-workspace") {
         return true;
     }
-    if user_home.parent().is_some_and(|user_data| path.starts_with(user_data.join("Workspaces"))) {
+    if user_home.parent().is_some_and(|user_data| crate::path_is_equal_or_parent(path, &user_data.join("Workspaces"))) {
         return true;
     }
     let mut folders = settings.workspace.iter().flat_map(|workspace| &workspace.folders);
-    folders.any(|folder| config::service::FOLDER_CONFIG_DIRS.iter().any(|dir| path.starts_with(folder.fs_path().join(dir))))
+    folders.any(|folder| config::service::FOLDER_CONFIG_DIRS.iter().any(|dir| crate::path_is_equal_or_parent(path, &folder.fs_path().join(dir))))
 }
 
 enum Codec {
@@ -517,6 +517,11 @@ mod tests {
         let settings = Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(config::workspace::Workspace::folder(dir.join("folder"))));
         let encoding = |path: &str| read_encoding(&settings, &Overrides { resource: Some(&dir.join(path)), override_identifier: None }, None, None);
         assert_eq!((encoding("folder/.vscode/tasks.json"), encoding("folder/a.txt")), (UTF8.to_string(), "windows1252".to_string()));
+        #[cfg(windows)]
+        {
+            let upper = std::path::PathBuf::from(dir.join("FOLDER/.VSCODE/tasks.json").to_string_lossy().to_uppercase());
+            assert_eq!(read_encoding(&settings, &Overrides { resource: Some(&upper), override_identifier: None }, None, None), UTF8);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

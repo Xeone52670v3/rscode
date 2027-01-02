@@ -186,8 +186,11 @@ mod tests {
         assert!(!locked(cx));
         tap(cx);
         assert!(locked(cx), "the second tap locks");
-        tap(cx);
-        assert!(!locked(cx), "the next release unlocks");
+        cx.simulate_modifiers_change(gpui::Modifiers::shift());
+        cx.simulate_click(gpui::point(gpui::px(400.), gpui::px(300.)), gpui::Modifiers::shift());
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(!locked(cx), "releasing Shift after a click unlocks");
     }
 
     /// `onDidEditorPaneScroll`: while locked, a wheel over one group's editor moves the other group's editor as far

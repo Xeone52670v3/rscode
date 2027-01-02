@@ -1,6 +1,10 @@
 {
   "name": "theme",
   "publisher": "rscode",
+  "author": {
+    "name": "rokartur",
+    "url": "https://github.com/rokartur"
+  },
   "displayName": "RSCode Themes",
   "description": "Six dark themes from Better V Theme: Cursor Dark, Graphite, Glacier, Ember, Dusk and Neon Night.",
   "version": "1.0.0",

@@ -29,7 +29,7 @@ unimplemented = "deny"
 [workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 # Tree-sitter with its wasm grammar loader on wasmtime; wasmtime stays at the 48.x tree-sitter's C API pins, so Cargo builds one copy.
 tree-sitter = { version = "0.27.3", features = ["wasm"] }
 wasmtime = { version = "48.0.12", default-features = false }
@@ -57,6 +57,10 @@ khronos-egl = { path = "vendor/khronos-egl" }
 notify = { path = "vendor/notify" }
 onig = { path = "vendor/onig" }
 
+# Backtraces keep file:line, a debugger shows no variables: a full compile of app takes 184 -> 102 s of CPU (port/notes.md "Build speed").
+[profile.dev]
+debug = "line-tables-only"
+
 # Dependencies (GPUI included) at opt-level 1, the port's crates at 0: settings_editor tests 21.5 s -> 4.3 s (port/notes.md "Build speed").
 [profile.dev.package."*"]
 opt-level = 1
@@ -66,3 +70,10 @@ opt-level = 1
 debug = "limited"
 lto = "fat"
 codegen-units = 1
+
+# To run the app by hand, never to ship or to measure: a rebuild of app takes 2 to 3.5 min instead of 11 (port/notes.md "Build speed").
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true

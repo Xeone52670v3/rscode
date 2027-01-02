@@ -4,6 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(test))]
+#[macro_use(eprintln)]
+extern crate stdio;
+
 pub mod disk;
 pub mod encoding;
 pub mod glob;
@@ -165,10 +169,23 @@ impl Resource {
 
     /// `extUri.dirname`.
     pub fn dirname(&self) -> Resource {
+        self.dirname_on(cfg!(windows))
+    }
+
+    fn dirname_on(&self, windows: bool) -> Resource {
         let trimmed = self.path.trim_end_matches('/');
+        if windows && self.scheme == "file" && is_windows_drive_root(trimmed) {
+            return Resource { path: format!("{trimmed}/"), ..self.clone() };
+        }
         let parent = match trimmed.rfind('/') {
             Some(0) | None => "/",
-            Some(index) => &trimmed[..index],
+            Some(index) => {
+                let prefix = &trimmed[..index];
+                if windows && self.scheme == "file" && is_windows_drive_root(prefix) {
+                    return Resource { path: format!("{prefix}/"), ..self.clone() };
+                }
+                prefix
+            }
         };
         Resource { path: parent.into(), ..self.clone() }
     }
@@ -197,6 +214,14 @@ impl Resource {
         path == ancestor || path.strip_prefix(&ancestor).is_some_and(|rest| rest.starts_with('/'))
     }
 }
+
+/// `is_windows_drive_root`: `/c:` or `/C:` inside a `file` URI path.
+fn is_windows_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+}
+
+pub use config::workspace::{path_is_equal_or_parent, paths_equal, strip_prefix_platform, strip_verbatim_prefix};
 
 /// `IStat`; times in milliseconds since the epoch.
 #[derive(Debug, Clone, PartialEq)]
@@ -657,12 +682,21 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Held by a test while it starts a process or has a named pipe open. Until its exec, a child holds a copy of every
+    /// descriptor of this process, so one started by a parallel test would keep a pipe's closed end open.
+    #[cfg(unix)]
+    pub(crate) fn lock_child_processes() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// diskFileSystemProvider.test.ts named pipes: a write with no reader fails at once, with one it gets the content.
     #[cfg(unix)]
     #[test]
     fn fifo_write_fails_without_a_reader_and_reaches_one() {
         use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
+        let _lock = lock_child_processes();
         let dir = scratch("fifo");
         let pipe = dir.join("pipe");
         assert!(std::process::Command::new("mkfifo").arg(&pipe.path).status().unwrap().success());
@@ -678,7 +712,7 @@ mod tests {
     }
 
     /// A named pipe with an idle reader and a non-blocking writer, as diskFileSystemProvider.test.ts opens them, so
-    /// the writer's open does not wait.
+    /// the writer's open does not wait. The caller holds `lock_child_processes`.
     #[cfg(unix)]
     fn fifo_with_idle_ends(name: &str) -> (Resource, std::fs::File, std::fs::File) {
         use std::os::unix::fs::OpenOptionsExt;
@@ -695,6 +729,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fifo_read_fails_without_a_writer() {
+        let _lock = lock_child_processes();
         let dir = scratch("fifo-no-writer");
         let pipe = dir.join("named-pipe");
         assert!(std::process::Command::new("mkfifo").arg(&pipe.path).status().unwrap().success());
@@ -707,6 +742,7 @@ mod tests {
     #[test]
     fn fifo_read_waits_for_the_writers_data() {
         use std::io::Write;
+        let _lock = lock_child_processes();
         let (pipe, _idle_reader, mut writer) = fifo_with_idle_ends("fifo-data");
         let read = std::thread::spawn(move || read_file(&mut Disk, &pipe));
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -720,6 +756,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fifo_read_fails_when_the_writer_closes_without_data() {
+        let _lock = lock_child_processes();
         for close_before_read in [true, false] {
             let (pipe, _idle_reader, writer) = fifo_with_idle_ends("fifo-closed");
             if close_before_read {
@@ -741,6 +778,7 @@ mod tests {
     fn fifo_read_stops_waiting_when_cancelled() {
         use std::io::Write;
         use std::sync::atomic::{AtomicBool, Ordering};
+        let _lock = lock_child_processes();
         let (pipe, idle_reader, mut idle_writer) = fifo_with_idle_ends("fifo-cancel");
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let token = cancelled.clone();
@@ -832,6 +870,35 @@ mod tests {
         assert!(!git(r#"{"ref":"~"}"#).is_equal(&git(r#"{"ref":"HEAD"}"#), false));
         assert!(git(r#"{"ref":"~"}"#).is_equal_or_below(&git("").dirname(), false));
         assert_eq!(git("x").dirname().query, "x");
+    }
+
+    #[test]
+    fn dirname_preserves_windows_drive_root() {
+        assert_eq!(Resource::file("/c:/foo/bar").dirname_on(true).path, "/c:/foo");
+        assert_eq!(Resource::file("/c:/foo").dirname_on(true).path, "/c:/");
+        assert_eq!(Resource::file("/c:/").dirname_on(true).path, "/c:/");
+        assert_eq!(Resource::file("/C:").dirname_on(true).path, "/C:/");
+        assert_eq!(Resource::file("/c:/foo").dirname_on(false).path, "/c:");
+        assert_eq!(Resource { scheme: "memfs".into(), authority: String::new(), path: "/c:/foo".into(), query: String::new() }.dirname_on(true).path, "/c:");
+        assert_eq!(Resource::file("/foo/bar").dirname().path, "/foo");
+        assert_eq!(Resource::file("/foo").dirname().path, "/");
+    }
+
+    #[test]
+    fn platform_path_helpers_handle_case_and_verbatim_prefix() {
+        assert!(paths_equal(std::path::Path::new("/a/b"), std::path::Path::new("/a/b")));
+        assert!(path_is_equal_or_parent(std::path::Path::new("/a/b/c"), std::path::Path::new("/a/b")));
+        assert_eq!(strip_prefix_platform(std::path::Path::new("/a/b/c"), std::path::Path::new("/a/b")), Some(std::path::PathBuf::from("c")));
+        #[cfg(windows)]
+        {
+            assert!(paths_equal(std::path::Path::new(r"\\?\C:\Users\Dev"), std::path::Path::new(r"c:/users/dev")));
+            assert!(path_is_equal_or_parent(std::path::Path::new(r"\\?\c:\Users\Dev\repo"), std::path::Path::new(r"C:\users\dev")));
+            assert_eq!(
+                strip_prefix_platform(std::path::Path::new(r"\\?\c:\Users\Dev\repo\src"), std::path::Path::new(r"C:\users\dev")),
+                Some(std::path::PathBuf::from(r"repo\src"))
+            );
+            assert_eq!(strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\server\share")), std::path::Path::new(r"\\?\UNC\server\share"));
+        }
     }
 
     #[test]

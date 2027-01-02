@@ -13,7 +13,6 @@ use super::code_actions::{CodeActionSet, RowLook};
 use crate::action_list::{ActionList, Item, ItemKind, Options};
 use crate::commands::Outcome;
 use crate::editor::Position;
-use crate::terminal::quick_fix::QuickFix;
 
 const UI_FONT: &str = ".SystemUIFont";
 const FONT_SIZE: f32 = 13.;
@@ -70,8 +69,8 @@ pub(super) enum Owner {
     CodeActions { set: Rc<CodeActionSet>, include_disabled: bool, from_lightbulb: bool },
     /// postEditWidget.ts `showSelector`: the row is the index of a paste edit.
     PasteEdits,
-    /// quickFixAddon.ts: a terminal instance's quick fixes, by row.
-    TerminalQuickFixes(u32, Rc<Vec<QuickFix>>),
+    /// quickFixAddon.ts: the terminal and command whose fixes the widget opened.
+    TerminalQuickFixes(u32, usize),
 }
 
 impl Workbench {
@@ -182,8 +181,8 @@ impl Workbench {
     }
 
     /// quickFixAddon.ts `showMenu`: the widget over a terminal's quick fixes, without an action bar.
-    pub(super) fn show_terminal_quick_fix_widget(&mut self, items: Vec<Item<usize>>, looks: Vec<RowLook>, anchor: Anchor, instance: u32, fixes: Rc<Vec<QuickFix>>, cx: &mut Context<Self>) {
-        self.show_action_widget(items, looks, anchor, Vec::new(), Owner::TerminalQuickFixes(instance, fixes), cx);
+    pub(super) fn show_terminal_quick_fix_widget(&mut self, items: Vec<Item<usize>>, looks: Vec<RowLook>, anchor: Anchor, instance: u32, command: usize, cx: &mut Context<Self>) {
+        self.show_action_widget(items, looks, anchor, Vec::new(), Owner::TerminalQuickFixes(instance, command), cx);
     }
 
     /// The widget hides and the focus goes back to what showed it: the editor or the terminal.
@@ -235,10 +234,10 @@ impl Workbench {
                 self.hide_action_widget_to_owner(window, cx);
                 self.select_paste_edit(item, window, cx);
             }
-            Owner::TerminalQuickFixes(instance, fixes) => {
-                let (instance, fix) = (*instance, fixes[item].clone());
+            Owner::TerminalQuickFixes(instance, command) => {
+                let (instance, command) = (*instance, *command);
                 self.hide_action_widget_to_owner(window, cx);
-                self.run_terminal_quick_fix(instance, &fix, window, cx);
+                self.run_terminal_quick_fix(instance, command, item, window, cx);
             }
         }
     }

@@ -279,24 +279,31 @@ pub(super) fn shape_line(
     editor.store_shaped_line(line, text_x);
 }
 
-/// The drawn line of `text` cut at the injected texts' columns; `runs` are by bytes of `expand_tabs(text)`.
+/// The drawn line of `text` in its `drawn_spans`; `runs` are by bytes of `expand_tabs(text)`.
 pub(super) fn line_text_pieces(runs: Vec<(Range<usize>, HighlightStyle)>, text: &str, layout: &LineLayout, tab_size: usize, char_width: f32) -> Vec<Div> {
     let (rendered, bytes, runs) = drawn_line(runs, text, layout, tab_size);
-    let mut cuts: Vec<usize> = layout.injection_x().map(|(index, _)| layout.injection_column(index)).filter(|column| *column > 0).collect();
-    cuts.dedup();
     let byte = |column: usize| bytes[column.min(bytes.len() - 1)];
     let mut pieces = Vec::new();
-    let mut start_column = 0;
-    for end_column in cuts.into_iter().chain([usize::MAX]) {
-        let (start, end) = (byte(start_column), if end_column == usize::MAX { rendered.len() } else { byte(end_column) });
+    for Range { start: start_column, end: end_column } in drawn_spans(layout) {
+        let (start, end) = (byte(start_column), byte(end_column));
         if start < end || start_column == 0 {
             let piece_runs: Vec<_> = runs.iter().filter(|(range, _)| range.end > start && range.start < end).map(|(range, style)| (range.start.max(start) - start..range.end.min(end) - start, *style)).collect();
             let left = layout.char_x(start_column) * char_width;
             pieces.push(div().absolute().top_0().left(px(left)).whitespace_nowrap().child(StyledText::new(rendered[start..end].to_string()).with_highlights(piece_runs)));
         }
-        start_column = end_column;
     }
     pieces
+}
+
+/// The char columns drawn in one piece each: the line cut at the injected texts' columns and around the hidden
+/// text, without it. The last ends at `usize::MAX`.
+fn drawn_spans(layout: &LineLayout) -> Vec<Range<usize>> {
+    let mut cuts: Vec<usize> = layout.injection_x().map(|(index, _)| layout.injection_column(index)).collect();
+    cuts.extend(layout.hidden().iter().flat_map(|range| [range.start, range.end]));
+    cuts.extend([0, usize::MAX]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2).map(|cut| cut[0]..cut[1]).filter(|span| !layout.is_hidden(span.start)).collect()
 }
 
 /// viewLineRenderer.ts `_renderLine`: the line with each tab expanded to the tab stop after the injected chars
@@ -365,6 +372,13 @@ mod tests {
         let style = HighlightStyle::default();
         let (rendered, bytes, runs) = drawn_line(vec![(4..5, style)], "a\tb", &layout, 4);
         assert_eq!((rendered.as_str(), bytes, runs), ("a b", vec![0, 1, 2, 3], vec![(2..3, style)]));
+    }
+
+    #[test]
+    fn hidden_text_is_not_drawn() {
+        let hidden = vec![Range { start: 3, end: 5 }, Range { start: 7, end: 8 }];
+        let layout = LineLayout::new("t('ab') x", 4, [(3, 3., "xyz")]).hiding(hidden);
+        assert_eq!(drawn_spans(&layout), [0..3, 5..7, 8..usize::MAX]);
     }
 
     /// rscode#421: the cached glyph positions are keyed by `editor.fontLigatures` too, so a setting change shapes

@@ -74,7 +74,7 @@ impl Workbench {
             workbench.cycle_parameter_hints(true, cx);
             Outcome::done()
         });
-        self.commands.register("_executeSignatureHelpProvider", |workbench, args, _, cx| workbench.execute_signature_help_provider(&args, cx));
+        self.register_model_command("_executeSignatureHelpProvider", |workbench, args, cx| workbench.execute_signature_help_provider(&args, cx));
     }
 
     /// `parameterHintsVisible`, `parameterHintsMultipleSignatures` and `editorHasSignatureHelpProvider`.
@@ -245,7 +245,7 @@ impl Workbench {
             }
         }
         if self.parameter_hints.announced_label.as_deref() != Some(label.as_str()) {
-            self.aria_alert(&format!("{label}, hint"));
+            self.aria_alert(&crate::nls::localize_args("vs/editor/contrib/parameterHints/browser/parameterHintsWidget#hint", "{0}, hint", &[&label]));
             self.parameter_hints.announced_label = Some(label);
         }
     }

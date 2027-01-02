@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use config::registry::Registry;
 use config::service::Settings;
+use exthost::extension_management::UserExtensions;
 use exthost::scan::scan_extension;
 use gpui::TestAppContext;
 
@@ -53,6 +54,60 @@ fn focus_view_commands_open_the_explorer_pane_and_focus_it(cx: &mut TestAppConte
             assert!(reference["commandPalette"].as_array().unwrap().iter().any(|item| item["id"] == id), "{id} is a reference command");
             assert!(workbench.commands.get(id).is_some(), "{id} registered");
         }
+    });
+}
+
+/// A window on an empty folder, drawn once.
+fn folder_window<'a>(cx: &'a mut TestAppContext, name: &str) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("rscode-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = config::workspace::Workspace::folder(dir.clone());
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    cx.update(|window, cx| {
+        window.activate_window();
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    (workbench, cx)
+}
+
+/// viewsService.ts `openView` opens a view's container where it is (rscode#2089): with Source Control moved as a
+/// whole to the secondary side bar, focusing its Repositories view opens it there, and the side bar keeps the
+/// container it showed instead of drawing Source Control a second time.
+#[gpui::test]
+fn focusing_the_repositories_view_opens_a_moved_source_control_where_it_is(cx: &mut TestAppContext) {
+    let (workbench, cx) = folder_window(cx, "scm-moved-focus");
+    workbench.update_in(cx, |workbench, window, cx| workbench.move_view_container("workbench.view.scm", Part::AuxiliaryBar, window, cx));
+    cx.run_until_parked();
+    let side_bar = workbench.read_with(cx, |workbench, _| workbench.side_bar_view);
+    assert_ne!(side_bar, SideBarView::Scm);
+    run(&workbench, cx, "workbench.scm.repositories.focus");
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.side_bar_view, side_bar, "the side bar keeps its container");
+        assert_eq!(workbench.active_container_in(Part::AuxiliaryBar), Some("workbench.view.scm"));
+        assert!(workbench.is_part_visible(Part::AuxiliaryBar));
+    });
+}
+
+/// The same for Open Timeline (timeline.contribution.ts `OpenTimelineAction`, `openView`) with the Explorer moved as a
+/// whole to the secondary side bar.
+#[gpui::test]
+fn open_timeline_opens_a_moved_explorer_where_it_is(cx: &mut TestAppContext) {
+    let (workbench, cx) = folder_window(cx, "timeline-moved-open");
+    workbench.update_in(cx, |workbench, window, cx| workbench.move_view_container("workbench.view.explorer", Part::AuxiliaryBar, window, cx));
+    cx.run_until_parked();
+    let side_bar = workbench.read_with(cx, |workbench, _| workbench.side_bar_view);
+    assert_ne!(side_bar, SideBarView::Explorer);
+    run(&workbench, cx, "files.openTimeline");
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.side_bar_view, side_bar, "the side bar keeps its container");
+        assert_eq!(workbench.active_container_in(Part::AuxiliaryBar), Some("workbench.view.explorer"));
+        assert!(workbench.view_pane_expanded(PaneContainer::Explorer, TIMELINE_VIEW), "the Timeline view expanded");
     });
 }
 
@@ -326,10 +381,15 @@ fn a_container_dropped_on_the_panel_opens_focused(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("tree-view-outline-portPanes.first").is_some());
     assert!(cx.debug_bounds("tree-view-outline-portPanes.second").is_none());
 
+    // The Extensions panes are built once the installed extensions are known, as main.rs sets them at startup.
+    let user_dir = std::env::temp_dir().join(format!("code-gpui-dropped-extensions-{}", std::process::id()));
+    std::fs::create_dir_all(&user_dir).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.set_installed_extensions(Vec::new(), UserExtensions::new(user_dir.clone(), "1.151.0"), Vec::new(), cx));
     workbench.update_in(cx, |workbench, window, cx| workbench.drop_composite(crate::workbench::extensions_view::VIEWLET_ID, Part::Panel, None, window, cx));
     workbench.update_in(cx, |workbench, window, _| assert!(workbench.extensions_viewlet.search_focus.is_focused(window)));
     cx.update(|window, cx| drop(window.draw(cx)));
     assert!(cx.debug_bounds("pane-header-workbench.views.extensions.installed").is_some());
+    std::fs::remove_dir_all(user_dir).unwrap();
 }
 
 /// viewsExtensionPoint.ts `viewsContainers.panel`: the container is a panel tab, not an activity bar item, its views
@@ -787,6 +847,6 @@ fn a_moved_contributed_container_in_side_bar_is_laid_out(cx: &mut TestAppContext
         let container = PaneContainer::Contributed(moved_id);
         assert!(workbench.panes_laid_out(container));
         assert!(workbench.panes(container).view.is_some());
-        assert!(!workbench.pane_hovered(container, "x", window));
+        assert!(!workbench.pane_hovered(container, "x"));
     });
 }

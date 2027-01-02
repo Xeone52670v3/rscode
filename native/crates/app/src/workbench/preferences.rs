@@ -175,7 +175,7 @@ impl Workbench {
                     let workspace = workbench.settings.lock().unwrap().workspace.clone();
                     let folder = workspace.and_then(|workspace| workspace.folders.get(index as usize).map(|folder| folder.fs_path().to_path_buf()));
                     let outcome = workbench.open_settings_json(Target::WorkspaceFolder, folder.as_deref(), OpenSettingsOptions::default(), window, cx);
-                    super::quick_access::show_failure("Preferences: Open Folder Settings (JSON)".into(), outcome, window, cx);
+                    super::quick_access::show_failure(crate::nls::localize_args("vs/workbench/contrib/quickaccess/browser/commandsQuickAccess#commandWithCategory", "{0}: {1}", &[&crate::nls::localize_key(Some("vs/platform/action/common/actionCommonCategories#preferences"), "Preferences"), &crate::nls::localize_key(Some("vs/workbench/contrib/preferences/browser/preferences.contribution#openFolderSettingsFile"), "Open Folder Settings (JSON)")]), outcome, window, cx);
                 });
             })
             .detach();
@@ -247,7 +247,7 @@ impl Workbench {
 
     /// `defaultKeybindingsContents`: the header, then `getDefaultKeybindingsContent` of the workbench's defaults.
     fn default_keybindings_content(&self) -> String {
-        format!("// Override key bindings by placing them into your key bindings file.\n{}", self.keybindings_content(&self.keybindings.defaults))
+        format!("// {}\n{}", crate::nls::localize_key(Some("vs/workbench/services/preferences/common/preferencesModels#defaultKeybindingsHeader"), "Override key bindings by placing them into your key bindings file."), self.keybindings_content(&self.keybindings.defaults))
     }
 
     /// keybindingsExport.contribution.ts `exportDefaultKeybindingsAndQuit`: writes `doc.keybindings.osx.json` into
@@ -275,7 +275,7 @@ impl Workbench {
         lines.push("]".into());
         lines.push(String::new());
         lines.push(String::new());
-        lines.push(format!("// Here are other available commands: \n// - {}", unbound.join("\n// - ")));
+        lines.push(format!("// {}\n// - {}", crate::nls::localize_key(Some("vs/workbench/services/keybinding/browser/keybindingService#unboundCommands"), "Here are other available commands: "), unbound.join("\n// - ")));
         lines.join("\n")
     }
 
@@ -292,7 +292,7 @@ impl Workbench {
         let mut notification = Notification::new(Severity::Error, error);
         notification.primary.push(Action {
             id: OPEN_LAYOUT_SETTINGS.into(),
-            label: "Open Settings".into(),
+            label: crate::nls::localize_key(Some("vs/workbench/services/configuration/common/configurationEditing#open"), "Open Settings").into(),
             run: Run::Command(OPEN_LAYOUT_SETTINGS.into(), vec![json!({ "layoutId": layout_id })]),
         });
         self.notify(notification);
@@ -440,7 +440,7 @@ impl Workbench {
 
     /// workspaceCommands.ts `_workbench.pickWorkspaceFolder`: the workspace folders in a quick pick with `options`
     /// (`IPickOptions`); the receiver gets the picked folder's index, or null. None without folders.
-    fn pick_workspace_folder(&mut self, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<futures::channel::oneshot::Receiver<Result<Value, Value>>> {
+    pub(super) fn pick_workspace_folder(&mut self, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<futures::channel::oneshot::Receiver<Result<Value, Value>>> {
         let workspace = self.settings.lock().unwrap().workspace.clone();
         let workspace = workspace.filter(|workspace| !workspace.folders.is_empty())?;
         let items = workspace

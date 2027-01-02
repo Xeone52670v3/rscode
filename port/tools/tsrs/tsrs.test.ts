@@ -2,9 +2,13 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readJsonc, removedTs7Option, useTsrs, workspaceRemovedOption } from './tsrs.js';
+import { foreignImports } from './package.ts';
+import { mdxContributions, projectInfoResponse, readJsonc, removedTs7Option, useTsrs, workspaceRemovedOption } from './tsrs.js';
 
-const settings = (values: Record<string, unknown>) => ({ get: (name: string, fallback?: unknown) => values[name] ?? fallback });
+const settings = (values: Record<string, unknown>, scope = 'globalValue') => ({
+	get: (name: string, fallback?: unknown) => values[name] ?? fallback,
+	inspect: (name: string) => ({ [scope]: values[name] }),
+});
 
 test('the bundled tsrs is the default unless the window needs tsserver', () => {
 	expect(useTsrs(settings({}), [])).toBe(true);
@@ -13,6 +17,34 @@ test('the bundled tsrs is the default unless the window needs tsserver', () => {
 	for (const key of ['js/ts.tsdk.path', 'typescript.tsdk', 'js/ts.tsserver.node.path', 'typescript.tsserver.nodePath']) {
 		expect(useTsrs(settings({ [key]: 'custom' }), [])).toBe(false);
 	}
+});
+
+test('MDX is mapped by the files of the MDX extension, and by none when it is disabled', () => {
+	expect(mdxContributions(undefined)).toEqual([]);
+	const [{ inferredProjectContribution: { manifest, options } }] = mdxContributions({ id: 'unifiedjs.vscode-mdx', extensionPath: '/mdx' });
+	expect(manifest.exec).toEqual([process.execPath, join('/mdx/dist/mdx-content-mapper.js')]);
+	expect(options.remarkPlugins).toEqual([join('/mdx/dist/remark-frontmatter.js'), join('/mdx/dist/remark-gfm.js')]);
+});
+
+test('a workspace SDK selects tsserver only after the user picked the workspace version', () => {
+	for (const key of ['js/ts.tsdk.path', 'typescript.tsdk']) {
+		for (const scope of ['workspaceValue', 'workspaceFolderValue']) {
+			expect(useTsrs(settings({ [key]: 'node_modules/typescript/lib' }, scope), [], false)).toBe(true);
+			expect(useTsrs(settings({ [key]: 'node_modules/typescript/lib' }, scope), [], true)).toBe(false);
+		}
+	}
+	expect(useTsrs(settings({}), [], true)).toBe(true);
+	expect(useTsrs(settings({ 'js/ts.tsserver.node.path': 'node' }, 'workspaceValue'), [], false)).toBe(false);
+});
+
+test('project info maps to the tsserver response, no config to an implicit project', () => {
+	expect(projectInfoResponse({ configFilePath: '/p/tsconfig.json' })).toEqual({ type: 'response', body: { configFileName: '/p/tsconfig.json' } });
+	expect(projectInfoResponse({ configFilePath: '' }).body.configFileName).toStartWith('/dev/null/');
+});
+
+test('the client bundle may only import what the package ships', () => {
+	expect(foreignImports('require("vscode"); require("vscode-languageclient/node"); require("fs"); require("node:path");')).toEqual([]);
+	expect(foreignImports('require("@typescript/typescript/vscode"); import("left-pad"); require("vscode-languageclient-x");')).toEqual(['@typescript/typescript/vscode', 'left-pad', 'vscode-languageclient-x']);
 });
 
 const find = (files: Record<string, unknown>, file = '/p/tsconfig.json') => removedTs7Option(file, path => files[path] as object | undefined);

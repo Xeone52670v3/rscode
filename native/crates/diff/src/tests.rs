@@ -253,3 +253,13 @@ fn package_move_at_eof_includes_the_line_break_edit() {
         assert_eq!(diff.moves[0].changes, [line_range_mapping(&expected, original, modified)]);
     }
 }
+
+/// Each kept char is one more path in the chain that ends the diff, and no other diagonal shares it, as the chars differ.
+/// Freeing that chain must not take a stack frame per path.
+#[test]
+fn a_diff_with_many_matches_fits_a_small_stack() {
+    let original: String = ('\u{4e00}'..).take(4_000).collect();
+    let modified: String = original.chars().flat_map(|c| [c, ';']).collect();
+    let diffs = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || string_diff(&original, &modified)).unwrap().join().unwrap();
+    assert_eq!(diffs.len(), 4_000);
+}

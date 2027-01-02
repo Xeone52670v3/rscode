@@ -78,9 +78,12 @@ pub(super) fn has_action_bar(width: f32) -> bool {
 
 impl Workbench {
     /// terminalGroup.ts `layout`: the view may have moved out of its original container.
+    pub(super) fn terminal_in_panel(&self, part: EntityId) -> bool {
+        self.part_views.get(&CachedPart::Grid(Part::Panel)).is_some_and(|panel| panel.entity_id() == part)
+    }
+
     fn terminal_tabs_storage(&self, part: EntityId) -> (&'static str, f32) {
-        let in_panel = self.part_views.get(&CachedPart::Grid(Part::Panel)).is_some_and(|panel| panel.entity_id() == part);
-        if in_panel && self.arrangement().panel.is_horizontal() {
+        if self.terminal_in_panel(part) && self.arrangement().panel.is_horizontal() {
             (WIDTH_HORIZONTAL_KEY, DEFAULT_WIDTH)
         } else {
             (WIDTH_VERTICAL_KEY, NARROW_VIEW_WIDTH)
@@ -187,7 +190,7 @@ impl Workbench {
         for group in &view.groups {
             let split = if group.instances.len() > 1 { SPLIT_ANNOTATION_WIDTH } else { 0. };
             for instance in group.instances.iter().filter_map(|&id| view.instance(id)) {
-                let label = format!("{}{}", instance.title(), self.terminal_description(instance));
+                let label = format!("{}{}", self.terminal_title(instance), self.terminal_description(instance));
                 let status = if instance.statuses.is_empty() { 0. } else { STATUS_ICON_WIDTH };
                 ideal = ideal.max(text_width(&label, 13., FontWeight::NORMAL, window) + LABEL_ADDITIONAL_WIDTH + split + status);
             }

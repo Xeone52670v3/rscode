@@ -1,0 +1,56 @@
+diff --git a/src/vs/workbench/api/common/extHost.protocol.ts b/src/vs/workbench/api/common/extHost.protocol.ts
+--- a/src/vs/workbench/api/common/extHost.protocol.ts
++++ b/src/vs/workbench/api/common/extHost.protocol.ts
+@@ -159 +159 @@
+-	$executeCommand(id: string, args: unknown[] | SerializableObjectWithBuffers<unknown[]>, retry: boolean): Promise<unknown | undefined>;
++	$executeCommand(id: string, args: unknown[] | SerializableObjectWithBuffers<unknown[]>, retry: boolean, webviewMenu?: string): Promise<unknown | undefined>;
+@@ -2556 +2556 @@
+-	$executeContributedCommand(id: string, ...args: unknown[]): Promise<unknown>;
++	$executeContributedCommand(command: string | { id: string; webviewMenu: string }, ...args: unknown[]): Promise<unknown>;
+diff --git a/src/vs/workbench/api/common/extHostCommands.ts b/src/vs/workbench/api/common/extHostCommands.ts
+--- a/src/vs/workbench/api/common/extHostCommands.ts
++++ b/src/vs/workbench/api/common/extHostCommands.ts
+@@ -6 +6,2 @@
+-import { validateConstraint } from '../../../base/common/types.js';
++import { AsyncLocalStorage } from 'node:async_hooks';
++import { validateConstraint } from '../../../base/common/types.js';
+@@ -50 +51,5 @@
+-	#proxy: MainThreadCommandsShape;
++	#proxy: MainThreadCommandsShape;
++	// RSCode: only this callback can use its argument to edit the page. A weak
++	// tombstone survives completion if the extension retains and mutates the argument.
++	readonly #webviewMenus = new WeakMap<object, { key: string; webview: unknown } | null>();
++	#webviewMenuScope?: AsyncLocalStorage<string>;
+@@ -196 +201,6 @@
+-			return this._executeContributedCommand<T>(id, args, false);
++			// A local command receives the very same objects, but runs outside the menu callback's scope.
++			const scope = this.#webviewMenuScope;
++			if (scope?.getStore()) {
++				return scope.run('', () => this._executeContributedCommand<T>(id, args, false));
++			}
++			return this._executeContributedCommand<T>(id, args, false);
+@@ -226 +236,9 @@
+-				const result = await this.#proxy.$executeCommand(id, hasBuffers ? new SerializableObjectWithBuffers(toArgs) : toArgs, retry);
++				const context = args[0];
++				const edit = id === 'editor.action.clipboardCopyAction' || id === 'editor.action.clipboardCutAction' || id === 'editor.action.clipboardPasteAction';
++				const menu = edit && context && typeof context === 'object' ? this.#webviewMenus.get(context) : undefined;
++				// The empty key makes an expired, changed or nested argument a no-op even without its webview field.
++				const key = menu && menu.key === this.#webviewMenuScope?.getStore() && menu.webview === (context as { webview?: unknown }).webview ? menu.key : '';
++				const commandArgs = hasBuffers ? new SerializableObjectWithBuffers(toArgs) : toArgs;
++				const result = menu === undefined
++					? await this.#proxy.$executeCommand(id, commandArgs, retry)
++					: await this.#proxy.$executeCommand(id, commandArgs, retry, key);
+@@ -322 +340,2 @@
+-	$executeContributedCommand(id: string, ...args: unknown[]): Promise<unknown> {
++	$executeContributedCommand(command: string | { id: string; webviewMenu: string }, ...args: unknown[]): Promise<unknown> {
++		const id = typeof command === 'string' ? command : command.id;
+@@ -329 +348,8 @@
+-			args = args.map(arg => this._argumentProcessors.reduce((r, p) => p.processArgument(r, cmdHandler.extension), arg));
++			args = args.map(arg => this._argumentProcessors.reduce((r, p) => p.processArgument(r, cmdHandler.extension), arg));
++			const context = args[0];
++			if (typeof command !== 'string' && context && typeof context === 'object') {
++				const scope = this.#webviewMenuScope ??= new AsyncLocalStorage<string>();
++				this.#webviewMenus.set(context, { key: command.webviewMenu, webview: (context as { webview?: unknown }).webview });
++				return scope.run(command.webviewMenu, () => this._executeContributedCommand(id, args, true))
++					.finally(() => this.#webviewMenus.set(context, null));
++			}

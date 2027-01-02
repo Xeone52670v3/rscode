@@ -34,7 +34,8 @@ pub(super) enum CloseFocus {
 
 /// `formatCellOutput`: `Cell {index + 1} of {count}` above the outputs' text, none without any.
 fn format_cell_output(index: usize, count: usize, text: &str) -> Option<String> {
-    (!text.is_empty()).then(|| format!("Cell {} of {count}\n{text}", index + 1))
+    let header = || crate::nls::localize_args("vs/workbench/contrib/notebook/browser/notebookAccessibleView#notebook.accessibleView.cellOutputHeader", "Cell {0} of {1}", &[&(index + 1).to_string(), &count.to_string()]);
+    (!text.is_empty()).then(|| header() + "\n" + text)
 }
 
 impl NotebookOutputView {

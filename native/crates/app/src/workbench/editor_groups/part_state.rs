@@ -211,6 +211,8 @@ impl Workbench {
 
     fn restore_group(&mut self, group: &Value) -> Vec<usize> {
         let mut opened = Vec::new();
+        // `deserialize` keeps the stored order, whatever `workbench.editor.openPositioning` says.
+        let positioning = std::mem::replace(&mut self.editors.open_positioning, crate::editor::OpenPositioning::Last);
         let active = group["mru"][0].as_u64();
         // `deserialize`: the editors up to index `sticky` are sticky.
         let is_sticky = |index: usize| group["sticky"].as_u64().is_some_and(|sticky| index as u64 <= sticky);
@@ -253,6 +255,7 @@ impl Workbench {
             }
             opened.push(index);
         }
+        self.editors.open_positioning = positioning;
         let mru = group["mru"].as_array().into_iter().flatten().filter_map(|index| index.as_u64());
         let mru: Vec<usize> = mru.filter_map(|index| opened.iter().position(|opened| *opened as u64 == index)).collect();
         for index in mru.into_iter().rev() {

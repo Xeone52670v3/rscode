@@ -4,7 +4,7 @@
 //! background, asks a name and confirms before the store joins the setting. The setting keeps only the user's
 //! overrides and the chosen priority, so a later product change still reaches the user.
 
-use crate::nls::localize_key;
+use crate::nls::{localize_args, localize_key};
 use exthost::stores::{Lock, Probe, SETTING, STORE_KEY, Store, Stores};
 use gpui::{Context, PromptLevel, Window};
 use serde_json::Value;
@@ -17,23 +17,26 @@ use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput, Severity}
 
 pub(crate) const MANAGE_STORES: &str = "workbench.extensions.action.manageStores";
 pub(super) const SEARCH_BY_STORE: &str = "extensions.actions.searchByStore.";
-const ADD_STORE: &str = "Add Store";
 
 const REMOVE: i64 = 0;
 const MOVE_UP: i64 = 1;
 const MOVE_DOWN: i64 = 2;
 
+fn add_store_label() -> String {
+    localize_args("rscode/workbench/manageStores#addStore", "Add Store", &[])
+}
+
 fn store_buttons(custom: bool, position: usize, count: usize) -> Vec<Button> {
     let mut buttons = Vec::new();
-    let mut add = |handle, icon: &str, label: &str| buttons.push(Button { handle, codicon: Some(icon.into()), tooltip: Some(label.into()), always_visible: handle != REMOVE, ..Button::default() });
+    let mut add = |handle, icon: &str, label: String| buttons.push(Button { handle, codicon: Some(icon.into()), tooltip: Some(label), always_visible: handle != REMOVE, ..Button::default() });
     if custom {
-        add(REMOVE, "close", "Remove Store");
+        add(REMOVE, "close", localize_args("rscode/workbench/manageStores#removeStore", "Remove Store", &[]));
     }
     if position > 0 {
-        add(MOVE_UP, "arrow-up", "Move Up");
+        add(MOVE_UP, "arrow-up", localize_args("rscode/workbench/manageStores#moveUp", "Move Up", &[]));
     }
     if position + 1 < count {
-        add(MOVE_DOWN, "arrow-down", "Move Down");
+        add(MOVE_DOWN, "arrow-down", localize_args("rscode/workbench/manageStores#moveDown", "Move Down", &[]));
     }
     buttons
 }
@@ -62,7 +65,9 @@ impl Workbench {
             self.commands.unregister(&format!("{SEARCH_BY_STORE}{}", store.id));
         }
         for store in self.stores.enabled() {
-            let filter = crate::extensions_model::store_filter(&store.name);
+            // A name can coincide with another store's id or with an earlier store's name.
+            let unambiguous = self.stores.find(&store.name).is_some_and(|resolved| resolved.id == store.id);
+            let filter = crate::extensions_model::store_filter(if unambiguous { &store.name } else { &store.id });
             self.commands.register(format!("{SEARCH_BY_STORE}{}", store.id), move |workbench, _, window, cx| {
                 workbench.search_extensions(&filter, window, cx);
                 Outcome::done()
@@ -73,8 +78,8 @@ impl Workbench {
     fn show_manage_stores(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(lock) = self.stores.lock() {
             let message = match lock {
-                Lock::Policy => "The extension stores are set by your organization's policy and cannot be changed.",
-                Lock::ServiceUrl => "The extension store is set by extensions.gallery.serviceUrl and cannot be changed here.",
+                Lock::Policy => localize_args("rscode/workbench/manageStores#policyLock", "The extension stores are set by your organization's policy and cannot be changed.", &[]),
+                Lock::ServiceUrl => localize_args("rscode/workbench/manageStores#serviceUrlLock", "The extension store is set by {0} and cannot be changed here.", &["extensions.gallery.serviceUrl"]),
             };
             self.notify(Notification::new(crate::notifications::Severity::Info, message));
             return;
@@ -83,10 +88,10 @@ impl Workbench {
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.can_select_many = true;
         input.sort_by_label = false;
-        input.title = Some("Manage Stores".into());
+        input.title = Some(localize_args("rscode/workbench/manageStores#title", "Manage Stores", &[]));
         let shortcut = if cfg!(target_os = "macos") { "⌥↩" } else { "Alt+Enter" };
-        input.placeholder = Some(format!("Highest priority first · {shortcut} to Add Store"));
-        input.custom_label = Some(format!("{ADD_STORE}..."));
+        input.placeholder = Some(localize_args("rscode/workbench/manageStores#placeholder", "Highest priority first · {0} to Add Store", &[shortcut]));
+        input.custom_label = Some(localize_args("rscode/workbench/manageStores#addStoreButton", "Add Store...", &[]));
         let items = self.stores.all().iter().enumerate().map(|(handle, store)| {
             let buttons = store_buttons(!is_listed(&product, &store.id), handle, self.stores.all().len());
             Entry::Item(Item { buttons, description: Some(store.url.clone()), handle: handle as i64, label: store.name.clone(), pickable: true, picked: store.enabled, ..Item::default() })
@@ -207,10 +212,10 @@ impl Workbench {
         }
         let name = self.stores.get(&id).map_or(id.clone(), |store| store.name.clone());
         let detail = match installed {
-            1 => "1 extension of this profile installed from it stays installed and won't update.".to_owned(),
-            count => format!("{count} extensions of this profile installed from it stay installed and won't update."),
+            1 => localize_args("rscode/workbench/manageStores#removeOneDetail", "1 extension of this profile installed from it stays installed and won't update.", &[]),
+            count => localize_args("rscode/workbench/manageStores#removeManyDetail", "{0} extensions of this profile installed from it stay installed and won't update.", &[&count.to_string()]),
         };
-        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, &format!("Remove the store '{name}'?"), Some(&detail), &["Remove Store", &localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx);
+        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, &localize_args("rscode/workbench/manageStores#confirmRemove", "Remove the store '{0}'?", &[&name]), Some(&detail), &[&localize_args("rscode/workbench/manageStores#removeStore", "Remove Store", &[]), &localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx);
         cx.spawn(async move |workbench, cx| {
             if matches!(answer.await, Ok((0, _))) {
                 let _ = workbench.update(cx, |workbench, cx| workbench.write_stores_without(&id, cx));
@@ -226,9 +231,9 @@ impl Workbench {
 
     fn ask_store_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut input = QuickInput::new(0, Kind::InputBox);
-        input.title = Some(ADD_STORE.into());
+        input.title = Some(add_store_label());
         input.placeholder = Some("https://".into());
-        input.prompt = Some("Enter the store URL or the URL of a signed index.json".into());
+        input.prompt = Some(localize_args("rscode/workbench/manageStores#urlPrompt", "Enter the store URL or the URL of a signed index.json", &[]));
         let id = self.quick_inputs.add(input, Owner::AddStore(AddStore::Url));
         self.show_quick_input(id, window, cx);
         self.flush_quick_input_events(window, cx);
@@ -252,8 +257,8 @@ impl Workbench {
                 if url.ends_with(".json") {
                     self.set_add_store_step(id, AddStore::Key(url), None);
                     if let Some(input) = self.quick_inputs.get_mut(id) {
-                        input.prompt = Some("Enter the Ed25519 Public Key From an Independent Source".into());
-                        input.placeholder = Some("64 hexadecimal digits".into());
+                        input.prompt = Some(localize_args("rscode/workbench/manageStores#keyPrompt", "Enter the Ed25519 Public Key From an Independent Source", &[]));
+                        input.placeholder = Some(localize_args("rscode/workbench/manageStores#keyPlaceholder", "64 hexadecimal digits", &[]));
                         input.set_value(String::new());
                     }
                 } else {
@@ -266,7 +271,7 @@ impl Workbench {
             }
             (Event::Accept(_), AddStore::Key(url)) => {
                 if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    self.set_add_store_step(id, AddStore::Key(url), Some("Enter a 32-byte hexadecimal public key.".into()));
+                    self.set_add_store_step(id, AddStore::Key(url), Some(localize_args("rscode/workbench/manageStores#invalidKey", "Enter a 32-byte hexadecimal public key.", &[])));
                 } else {
                     self.check_registry_key(id, url, value.to_ascii_lowercase(), window, cx);
                 }
@@ -308,7 +313,7 @@ impl Workbench {
                 }
                 let (product, user) = workbench.store_layers();
                 let Some(name) = registry.filter(|name| workbench.stores.get(name).is_none() && !is_listed(&product, name) && !is_listed(&user, name)) else {
-                    workbench.set_add_store_step(id, AddStore::Key(url), Some("Could not verify this registry or its ID is already in use.".into()));
+                    workbench.set_add_store_step(id, AddStore::Key(url), Some(localize_args("rscode/workbench/manageStores#registryNotVerified", "Could not verify this registry or its ID is already in use.", &[])));
                     workbench.flush_quick_input_events(window, cx);
                     return;
                 };
@@ -339,12 +344,12 @@ impl Workbench {
                         let name = unique_store_name(&workbench.stores, &url);
                         workbench.set_add_store_step(id, AddStore::Name { probe, url }, None);
                         if let Some(input) = workbench.quick_inputs.get_mut(id) {
-                            input.prompt = Some("The name the Extensions view shows for the store".into());
+                            input.prompt = Some(localize_args("rscode/workbench/manageStores#namePrompt", "The name the Extensions view shows for the store", &[]));
                             input.placeholder = None;
                             input.set_value(name);
                         }
                     }
-                    None => workbench.set_add_store_step(id, AddStore::Url, Some("No extension store answers at this URL.".into())),
+                    None => workbench.set_add_store_step(id, AddStore::Url, Some(localize_args("rscode/workbench/manageStores#noAnswer", "No extension store answers at this URL.", &[]))),
                 }
                 workbench.flush_quick_input_events(window, cx);
             });
@@ -365,11 +370,11 @@ impl Workbench {
     /// The confirmation before a store joins: what it can do, and for a store that signs nothing, the check that is
     /// lost.
     fn confirm_store(&mut self, store: Store, window: &mut Window, cx: &mut Context<Self>) {
-        let message = format!("Extensions from '{}' run with your user rights. Only add stores you trust.", store.name);
-        let detail = store.signing().is_none().then_some("This store does not sign its extensions: they install without a signature check, so a package changed on the way or on the store installs unnoticed.");
-        let pin = store.public_key.as_ref().map(|key| format!("{}\nPublic key: {key}\nThe registry signature verifies the package. Review each publisher separately.", store.url));
-        let detail = pin.as_deref().or(detail);
-        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, &message, detail, &[ADD_STORE, &localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx);
+        let message = localize_args("rscode/workbench/manageStores#confirmAdd", "Extensions from '{0}' run with your user rights. Only add stores you trust.", &[&store.name]);
+        let detail = store.signing().is_none().then(|| localize_args("rscode/workbench/manageStores#unsignedDetail", "This store does not sign its extensions: they install without a signature check, so a package changed on the way or on the store installs unnoticed.", &[]));
+        let pin = store.public_key.as_ref().map(|key| localize_args("rscode/workbench/manageStores#publicKeyDetail", "{0}\nPublic key: {1}\nThe registry signature verifies the package. Review each publisher separately.", &[&store.url, key]));
+        let detail = pin.or(detail);
+        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, &message, detail.as_deref(), &[&add_store_label(), &localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx);
         cx.spawn(async move |workbench, cx| {
             if matches!(answer.await, Ok((0, _))) {
                 let _ = workbench.update(cx, |workbench, cx| {
@@ -377,7 +382,7 @@ impl Workbench {
                     if workbench.stores.lock().is_some() || is_listed(&product, &store.id) || is_listed(&entries, &store.id)
                         || store_url_error(&workbench.stores, &store.url).is_some() || store_name_error(&workbench.stores, &store.name).is_some()
                     {
-                        workbench.notify_error("The store list changed. Add the store again.".to_string());
+                        workbench.notify_error(localize_args("rscode/workbench/manageStores#listChanged", "The store list changed. Add the store again.", &[]));
                         return;
                     }
                     entries.push(store.to_value());
@@ -389,26 +394,24 @@ impl Workbench {
     }
 }
 
-const URL_PROMPT: &str = "Type an https URL, or an http URL on localhost.";
-
 /// Why `url` cannot be a new store: not https (or http on the loopback host), or a store has it.
 fn store_url_error(stores: &Stores, url: &str) -> Option<String> {
     if !exthost::stores::is_store_url(url) {
-        return Some(URL_PROMPT.into());
+        return Some(localize_args("rscode/workbench/manageStores#invalidUrl", "Type an https URL, or an http URL on localhost.", &[]));
     }
     let url = url.trim_end_matches('/');
-    stores.all().iter().find(|store| exthost::stores::same_url(&store.url, url)).map(|store| format!("The store '{}' has this URL.", store.name))
+    stores.all().iter().find(|store| exthost::stores::same_url(&store.url, url)).map(|store| localize_args("rscode/workbench/manageStores#urlTaken", "The store '{0}' has this URL.", &[&store.name]))
 }
 
 fn store_name_error(stores: &Stores, name: &str) -> Option<String> {
     if name.is_empty() {
-        return Some("Type a name for the store.".into());
+        return Some(localize_args("rscode/workbench/manageStores#nameRequired", "Type a name for the store.", &[]));
     }
     // `@store:"<name>"` cannot quote a name with a quote.
     if name.contains('"') {
-        return Some("A store name cannot contain '\"'.".into());
+        return Some(localize_args("rscode/workbench/manageStores#nameQuote", "A store name cannot contain '\"'.", &[]));
     }
-    stores.all().iter().find(|store| store.name.eq_ignore_ascii_case(name)).map(|store| format!("A store named '{}' exists.", store.name))
+    stores.all().iter().find(|store| store.name.eq_ignore_ascii_case(name)).map(|store| localize_args("rscode/workbench/manageStores#nameTaken", "A store named '{0}' exists.", &[&store.name]))
 }
 
 /// The URL's host, numbered when a store has that name.
@@ -457,4 +460,4 @@ fn set_enabled(entries: &mut Vec<Value>, product: &[Value], id: &str, enabled: b
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

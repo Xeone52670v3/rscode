@@ -16,7 +16,7 @@ impl Fixture {
 
     fn resolve(&self, force: Option<&str>, development: bool) -> ProfileState {
         let workspace = Workspace::folder(self.root.join("folder"));
-        self.service().resolve(Some(&workspace), force, false, development)
+        self.service().resolve(Some(&workspace), force, false, development).unwrap()
     }
 
     fn service(&self) -> UserDataProfilesService {
@@ -83,4 +83,71 @@ fn a_folder_of_another_scheme_is_associated_by_its_uri() {
     let id = |folder: WorkspaceFolder| workspace_id(&Workspace { file: None, folders: vec![folder], transient: false });
     assert_eq!(id(WorkspaceFolder::new(vfs.clone(), "vfs".into())), WorkspaceId::Uri(vfs.to_string(false)));
     assert_eq!(id(WorkspaceFolder::file(path.clone(), "vfs".into())), WorkspaceId::Uri(crate::editor_history::file_uri_string(&path)));
+}
+
+/// The first resolve normally publishes an association for Default. Do not let a failed
+/// initial read replace existing profiles, even if a cleanup or an edit follows it.
+#[test]
+fn an_unreadable_profile_list_cannot_replace_the_associations_or_clean_their_folders() {
+    use std::fs;
+
+    let fixture = Fixture::new("unreadable");
+    let work = fixture.resolve(Some("Work"), false).current;
+    let path = fixture.root.join("data/User/globalStorage/storage.json");
+    let contents = fs::read(&path).unwrap();
+    let marker = work.location.join("settings.json");
+    fs::write(&marker, "{}").unwrap();
+    let workspace = Workspace::folder(fixture.root.join("folder"));
+
+    #[cfg(windows)]
+    let exclusive = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options().read(true).share_mode(0).open(&path).unwrap()
+    };
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+    }
+    let mut service = fixture.service();
+    assert!(service.resolve(Some(&workspace), None, true, false).is_err());
+    assert!(service.resolve(Some(&workspace), Some("Work"), false, false).is_err());
+    assert!(service.resolve(Some(&workspace), Some("Default"), false, false).unwrap().current.is_default);
+    assert!(service.resolve(Some(&workspace), None, false, false).unwrap().current.is_default);
+    assert!(service.edit(|profiles, state| profiles.create_named_profile("Other", Options::default(), None, state)).is_err());
+    service.edit(|profiles, state| profiles.clean_up(state));
+    assert!(marker.is_file());
+    #[cfg(windows)]
+    drop(exclusive);
+    #[cfg(not(windows))]
+    {
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, &contents).unwrap();
+    }
+    storage::state::flush_all();
+    assert_eq!(fs::read(&path).unwrap(), contents);
+    assert_eq!(service.resolve(Some(&workspace), None, false, false).unwrap().current.id, work.id);
+    assert_eq!(service.profiles.profiles().len(), 2);
+    assert_eq!(service.resolve(None, Some("Work"), false, false).unwrap().current.id, work.id);
+    assert!(service.resolve(None, None, true, false).unwrap().current.is_transient);
+    service.edit(|profiles, state| profiles.create_named_profile("Other", Options::default(), None, state)).unwrap();
+    assert_eq!(fixture.service().profiles.profiles().len(), 3);
+    assert_eq!(fixture.resolve(None, false).current.id, work.id);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_loaded_profile_list_can_queue_an_edit_across_an_exclusive_read_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new("loaded-exclusive");
+    let work = fixture.resolve(Some("Work"), false).current;
+    let mut service = fixture.service();
+    let exclusive = std::fs::File::options().read(true).share_mode(0).open(&service.state_file).unwrap();
+    let other = service.edit(|profiles, state| profiles.create_named_profile("Other", Options::default(), None, state)).unwrap().0;
+    drop(service);
+    drop(exclusive);
+    storage::state::flush_all();
+    assert_eq!(fixture.resolve(None, false).current.id, work.id);
+    assert!(fixture.service().profiles.profiles().iter().any(|profile| profile.id == other.id));
 }

@@ -2,6 +2,7 @@
 //! a read-only editor.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -18,7 +19,6 @@ use crate::editor::decoration_types::{Stickiness, TextDecoration};
 use crate::editor::{EditReason, OpenEditor, PANEL_GROUP, TextDocument};
 use crate::input_box::InputBox;
 use crate::main_thread_status_bar::{StatusEntry, set_or_update_entry};
-use crate::output::filter::parse_log_entries;
 use crate::output::{Content, OUTPUT_SCHEME};
 
 #[cfg(test)]
@@ -33,6 +33,17 @@ pub(super) const FILTER_MATCH_DECORATION: &str = "findMatch";
 /// outputChannelModel.ts `FileContentProvider` polls its file every 500 ms (`ThrottledDelayer(500)`).
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// What `FilterController` keeps between two appends; the default filters the whole text.
+#[derive(Default)]
+struct Filtered {
+    /// `hiddenAreas`, without the folded lines.
+    hidden: Vec<Range<usize>>,
+    /// The model version the hidden areas and the matches are of.
+    version: u32,
+    /// The line the next append filters from.
+    from: usize,
+}
+
 pub struct OutputView {
     /// A task reads the shown channel's file while the view is visible.
     polling: bool,
@@ -45,6 +56,7 @@ pub struct OutputView {
     pub(super) filter_focus: FocusHandle,
     /// The filter text applies 300 ms after the last edit.
     pub(super) filtering: Option<Task<()>>,
+    filtered: Filtered,
     /// The channels with a `workbench.action.output.show.<id>` command.
     pub(super) channel_commands: Vec<String>,
     /// Where the title's dropdowns last painted, to anchor their menus.
@@ -64,6 +76,7 @@ impl OutputView {
             filter_view: InputView::default(),
             filter_focus: cx.focus_handle(),
             filtering: None,
+            filtered: Filtered::default(),
             channel_commands: Vec::new(),
             channel_menu_bounds: Rc::default(),
             filter_menu_bounds: Rc::default(),
@@ -154,6 +167,7 @@ impl Workbench {
             Some(_) => workbench.editors.replace(0, document),
             None => workbench.editors.open(document, false),
         });
+        self.output_view.filtered = Filtered::default();
         self.filter_output(id);
         self.reveal_output_end();
         self.open_panel_view(OUTPUT_VIEW_ID, cx);
@@ -276,23 +290,30 @@ impl Workbench {
 
     fn apply_output_content(&mut self, id: &str, content: Content, cx: &mut Context<Self>) {
         let path = Path::new(id);
-        match content {
+        let appended_to = match content {
             Content::Append(text) if text.is_empty() => return,
             Content::Append(text) => {
                 let model = self.editors.model_mut(OUTPUT_SCHEME, path).expect("the output editor shows the channel");
+                let version = model.text_model().version_id;
                 let end = document_end(&model.document().lines);
                 let change = model.execute_edits(vec![(end, end, text, false)], None, EditReason::ApplyEdits);
                 model.mark_saved();
                 if let Some(change) = change {
                     self.model_content_changed(Some(change), crate::workbench::model_events::Cursor::model_change(), cx);
                 }
+                Some(version)
             }
             Content::Reset(text) => {
                 self.replace_model_text(OUTPUT_SCHEME, path, text, true, cx);
                 self.output_links_reset(cx);
+                None
             }
-        }
+        };
         if self.output_editor_shows(id) {
+            // An extension's workspace edit can change the text between two appends.
+            if appended_to != Some(self.output_view.filtered.version) {
+                self.output_view.filtered = Filtered::default();
+            }
             self.filter_output(id);
             if !self.output_view.scroll_lock {
                 self.reveal_output_end();
@@ -304,6 +325,7 @@ impl Workbench {
     /// `FilterController.filter` on `filters.onDidChange`.
     pub(super) fn output_filters_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        self.output_view.filtered = Filtered::default();
         let Some(id) = self.output.active.clone().filter(|id| self.output_editor_shows(id)) else { return };
         self.filter_output(&id);
         if !self.output_view.scroll_lock {
@@ -311,23 +333,26 @@ impl Workbench {
         }
     }
 
-    /// `FilterController.filter`: the lines the filters hide are the Output view editor's hidden areas.
+    /// `FilterController.filterIncremental`: the lines the filters hide are the Output view editor's hidden areas.
     fn filter_output(&mut self, id: &str) {
         self.with_group(PANEL_GROUP, |workbench| {
             let filters = &workbench.output.filters;
-            let filtered = !filters.include.is_empty() || !filters.exclude.is_empty() || filters.more_filters(Some(id));
+            let has_filter = !filters.include.is_empty() || !filters.exclude.is_empty() || filters.more_filters(Some(id));
             let editor = &mut workbench.editors.editors[0];
-            let (hidden, matches) = match filtered {
-                true => {
-                    let lines = &editor.document().lines;
-                    filters.compute(lines, &parse_log_entries(lines), id)
-                }
+            let filtered = &mut workbench.output_view.filtered;
+            let from = filtered.from;
+            let (hidden, matches, next) = match has_filter {
+                true => filters.compute_from(&editor.document().lines, from, id),
                 false => Default::default(),
             };
-            editor.folding.set_hidden_areas(hidden);
+            filtered.hidden.truncate(filtered.hidden.partition_point(|range| range.start < from));
+            filtered.hidden.extend(hidden);
+            filtered.version = editor.text_model().version_id;
+            filtered.from = next;
+            editor.folding.set_hidden_areas(filtered.hidden.clone());
             // findDecorations.ts `_FIND_MATCH_DECORATION`: `NeverGrowsWhenTypingAtEdges`.
             let decorations = matches.into_iter().map(|range| TextDecoration { stickiness: Stickiness::NeverGrowsWhenTypingAtEdges, ..TextDecoration::new(FILTER_MATCH_DECORATION, range.start, range.end) }).collect();
-            editor.replace_decorations(FILTER_MATCH_DECORATION, decorations);
+            editor.replace_decorations_from(FILTER_MATCH_DECORATION, from, decorations);
         });
     }
 

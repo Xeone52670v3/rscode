@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::cursor::normalize_indentation;
 use super::edit::{end_of, text_between};
+use super::edit_batch::EditBatch;
 use super::folding::tracked;
 use super::snippet::Transform;
 use super::{Indentation, Position, Selection};
@@ -170,13 +171,17 @@ impl SnippetSession {
     /// placeholders grow when typing at their edges (`AlwaysGrowsWhenTypingAtEdges`), the others and the final tab
     /// stop never do.
     pub fn track(&mut self, start: Position, end: Position, text: &str) {
-        let new_end = end_of(start, text);
+        self.track_batch(&EditBatch::one(start, end, end_of(start, text)));
+    }
+
+    /// `track` through every edit of `batch`.
+    pub(super) fn track_batch(&mut self, batch: &EditBatch) {
         for (index, group) in self.groups.iter_mut().enumerate() {
             let grows = Some(index) == self.current;
             for placeholder in &mut group.placeholders {
                 let grows = grows && !placeholder.is_final;
-                placeholder.start = tracked(placeholder.start, start, end, new_end, grows);
-                placeholder.end = tracked(placeholder.end, start, end, new_end, !grows).max(placeholder.start);
+                placeholder.start = batch.tracked(placeholder.start, grows);
+                placeholder.end = batch.tracked(placeholder.end, !grows).max(placeholder.start);
             }
         }
     }

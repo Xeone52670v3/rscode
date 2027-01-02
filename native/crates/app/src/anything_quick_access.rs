@@ -158,8 +158,7 @@ struct ScoredFile<'a> {
     path: &'a PathBuf,
 }
 
-/// The matches in the order of the files, whatever the number of threads. The threads do not select: `compare_item_scores`
-/// is no total order when labels differ only in case, so the best of each chunk can miss some of the best of all.
+/// The matches in the order of the files, whatever the number of threads.
 fn scored_matches<'a>(files: &'a [FileEntry], query: &PreparedQuery) -> Vec<ScoredFile<'a>> {
     let threads = if files.len() < MIN_FILES_FOR_THREADS { 1 } else { std::thread::available_parallelism().map_or(1, usize::from).min(MAX_SCORING_THREADS) };
     let chunk_length = files.len().div_ceil(threads).max(1);

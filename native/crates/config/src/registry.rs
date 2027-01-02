@@ -20,6 +20,9 @@ pub const DEFAULT_WINDOW_TITLE: &str = if cfg!(target_os = "macos") {
 /// windowTitle.ts `defaultWindowTitleSeparator`.
 pub const DEFAULT_WINDOW_TITLE_SEPARATOR: &str = if cfg!(target_os = "macos") { " \u{2014} " } else { " - " };
 
+/// terminal/common/terminal.ts `DEFAULT_LINE_HEIGHT`.
+pub const DEFAULT_TERMINAL_LINE_HEIGHT: f64 = if cfg!(target_os = "linux") { 1.1 } else { 1. };
+
 /// `ConfigurationScope`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
@@ -731,6 +734,10 @@ fn apply_platform_font_defaults(settings: &mut Map<String, Value>) {
             schema["defaultDefaultValue"] = default.clone();
         }
     }
+    // The macOS dump already has the Windows line height, but Linux uses a taller terminal cell.
+    if cfg!(target_os = "linux") && let Some(schema) = settings.get_mut("terminal.integrated.lineHeight") {
+        set(schema, &json!(DEFAULT_TERMINAL_LINE_HEIGHT));
+    }
     for (key, default) in platform_font_defaults() {
         if let Some(schema) = settings.get_mut(key) {
             set(schema, &default);
@@ -790,6 +797,7 @@ mod tests {
             ("'Droid Sans Mono', monospace", 14)
         };
         assert_eq!((default("editor.fontFamily"), default("editor.fontSize"), default("terminal.integrated.fontSize")), (json!(family), json!(size), json!(size)));
+        assert_eq!(default("terminal.integrated.lineHeight").as_f64(), Some(if cfg!(target_os = "linux") { 1.1 } else { 1. }));
         let notebook = &registry.properties["notebook.editorOptionsCustomizations"].schema["allOf"][0]["properties"];
         assert_eq!((&notebook["editor.fontFamily"]["default"], &notebook["editor.fontSize"]["default"]), (&json!(family), &json!(size)));
     }

@@ -148,7 +148,7 @@ impl Workbench {
             for error in add_extension_snippet_files(&mut locations, name, &extension.location, contributions, |language| self.languages.is_registered(language)) {
                 errors.push((extension.id.clone(), error));
             }
-            let bogus_warning = self.extension_development.then(|| format!("[{}]: One or more snippets from the extension '{name}' very likely confuse snippet-variables and snippet-placeholders (see https://code.visualstudio.com/docs/editor/userdefinedsnippets#_snippet-syntax for more details)", extension.id));
+            let bogus_warning = self.extension_development.then(|| format!("[{}]: {}", extension.id, crate::nls::localize_args("vs/workbench/contrib/snippets/browser/snippetsService#badVariableUse", "One or more snippets from the extension '{0}' very likely confuse snippet-variables and snippet-placeholders (see https://code.visualstudio.com/docs/editor/userdefinedsnippets#_snippet-syntax for more details)", &[name])));
             sources.extend(locations.into_iter().map(|file| FileSource { location: file.location, source: SnippetSource::Extension, default_scopes: file.default_scopes, extension: Some((label.clone(), extension.location.clone())), bogus_warning: bogus_warning.clone() }));
         }
         (sources, errors)

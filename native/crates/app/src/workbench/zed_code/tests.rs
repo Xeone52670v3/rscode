@@ -6,7 +6,7 @@ use config::service::{Settings, Target};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
-use super::{BRIDGE_EXTENSIONS_CHANGED, RESTRICTED_MODE};
+use super::{BRIDGE_EXTENSIONS_CHANGED, restricted_mode_message};
 use crate::commands::Outcome;
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
@@ -128,9 +128,9 @@ fn the_language_servers_of_a_language_come_from_the_running_zed_extensions(cx: &
     workbench.read_with(cx, |workbench, _| assert!(workbench.zed_code.statuses.lock().unwrap().is_empty(), "an uninstalled extension's statuses are gone"));
 }
 
-/// port/extensions/blood with its committed `extension.wasm`.
+/// extensions/builtin/blood with its committed `extension.wasm`.
 fn blood_extension() -> exthost::scan::ScannedExtension {
-    exthost::scan::scan_extension(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/extensions/blood"), true).unwrap()
+    exthost::scan::scan_extension(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../extensions/builtin/blood"), true).unwrap()
 }
 
 #[gpui::test]
@@ -213,7 +213,7 @@ fn restricted_mode_runs_no_zed_code(cx: &mut TestAppContext) {
     });
     let request = json!({ "extensionId": "zed.fixture", "server": "fixture-ls" });
     for command in ["_zed.completionLabels", "_zed.debugAdapter", "_zed.languageServerCommand", "_zed.languageServerInitializationOptions", "_zed.languageServerSchemas", "_zed.languageServerWorkspaceConfiguration"] {
-        assert_eq!(run(&workbench, cx, command, request.clone()), Err(json!(RESTRICTED_MODE)), "{command}");
+        assert_eq!(run(&workbench, cx, command, request.clone()), Err(json!(restricted_mode_message())), "{command}");
     }
     workbench.read_with(cx, |workbench, _| assert!(workbench.zed_code.instances.is_empty(), "no instance was made"));
 }
@@ -235,15 +235,16 @@ fn options_merge_the_user_s_over_the_extension_s_and_a_binary_path_skips_the_ext
 
 #[gpui::test]
 fn completion_labels_and_debug_adapters_come_from_the_extension(cx: &mut TestAppContext) {
-    let (_fixture, workbench, cx) = workbench_with_fixture("labels", cx);
+    let (fixture, workbench, cx) = workbench_with_fixture("labels", cx);
     let labels = run(&workbench, cx, "_zed.completionLabels", json!({ "completions": [{ "detail": "i32", "kind": 3, "label": "name" }], "extensionId": "zed.fixture", "server": "fixture-ls" })).unwrap();
     assert_eq!(labels, json!([{ "detail": ": i32", "filterRange": [0, 4], "label": "name", "text": "name: i32" }]));
     let adapter = run(&workbench, cx, "_zed.debugAdapter", json!({ "adapter": "fixture-debug", "configuration": { "name": "Run", "request": "launch", "type": "fixture-debug" }, "extensionId": "zed.fixture" })).unwrap();
     assert_eq!((adapter["request"].clone(), adapter["configuration"]["name"].clone(), adapter["connection"]["host"].clone()), (json!("launch"), json!("Run"), json!("127.0.0.1")));
-    assert!(adapter["command"].as_str().unwrap().ends_with("globalStorage/zed.fixture/adapter/run"), "{adapter}");
-    set(&workbench, cx, "fixture-debug.binary.path", json!("/opt/fixture/adapter"));
+    assert!(Path::new(adapter["command"].as_str().unwrap()).ends_with("globalStorage/zed.fixture/adapter/run"), "{adapter}");
+    let installed = json!(fixture.dir.join("adapter"));
+    set(&workbench, cx, "fixture-debug.binary.path", installed.clone());
     let attach = run(&workbench, cx, "_zed.debugAdapter", json!({ "adapter": "fixture-debug", "configuration": { "name": "Attach", "processId": 7, "type": "fixture-debug" }, "extensionId": "zed.fixture" })).unwrap();
-    assert_eq!((attach["request"].clone(), attach["configuration"]["request"].clone(), attach["command"].clone()), (json!("attach"), json!("attach"), json!("/opt/fixture/adapter")));
+    assert_eq!((attach["request"].clone(), attach["configuration"]["request"].clone(), attach["command"].clone()), (json!("attach"), json!("attach"), installed));
     let schemas = run(&workbench, cx, "_zed.languageServerSchemas", json!({ "extensionId": "zed.fixture", "server": "fixture-ls" })).unwrap();
     assert_eq!(schemas, json!({ "initializationOptions": null, "workspaceConfiguration": null }));
 }
@@ -387,7 +388,7 @@ fn alive(pid: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('Z')))
 }
 
-/// The bridge (port/extensions/zed-support) in a real extension host, through the `_zed.*` commands: the fixture
+/// The bridge (extensions/builtin/zed-support) in a real extension host, through the `_zed.*` commands: the fixture
 /// extension's server starts for a TOML file of the workspace folder and for a loose one, each with its folder as
 /// root, the user's options merged over the extension's and the language id of the manifest's `language_ids`; it gets
 /// its configuration on request and after `initialized`, and its hover reaches `_executeHoverProvider` and the
@@ -424,7 +425,7 @@ fn the_bridge_starts_a_zed_server_with_the_extension_s_options_and_configuration
 
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut extensions = workbench.read_with(cx, |workbench, _| workbench.extensions.clone());
-    extensions.push(exthost::scan::scan_extension(&checkout.join("port/extensions/zed-support"), true).unwrap());
+    extensions.push(exthost::scan::scan_extension(&checkout.join("extensions/builtin/zed-support"), true).unwrap());
     let user_data = fixture.dir.join("host-data");
     let workspace = config::workspace::Workspace::folder(folder.clone());
     let paths = SessionPaths { app_root: Path::new(env!("VSCODE_SRC")), user_data: &user_data, workspace: Some(&workspace) };

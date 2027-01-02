@@ -88,6 +88,10 @@ jobs:
           $user = "$env:LOCALAPPDATA\Programs\RSCode"
           $system = "$env:ProgramFiles\RSCode"
           $appKey = 'Software\Microsoft\Windows\CurrentVersion\App Paths\rscode.exe'
+          $userProtocol = 'HKCU:\Software\Classes\rscode'
+          $systemProtocol = 'HKLM:\Software\Classes\rscode'
+          $command = '"{0}\rscode.exe" --open-url -- "%1"'
+          if ((Test-Path $userProtocol) -or (Test-Path $systemProtocol)) { throw 'Expected a clean runner for protocol tests' }
           $machineEnv = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
           $machinePath = { $machineEnv.GetValue('Path', $null, 'DoNotExpandEnvironmentNames') }
           $type = $machineEnv.GetValueKind('Path')
@@ -101,25 +105,56 @@ jobs:
             if ((Start-Process "$directory\unins000.exe" -ArgumentList $flags[0..2] -PassThru -Wait).ExitCode -or
                 (Test-Path "$directory\rscode.exe")) { throw "Uninstall failed in $directory" }
           }
+          function Assert-Protocol($key, $expected) {
+            $root = Get-Item -LiteralPath $key
+            if ($root.GetValue('') -cne 'URL:rscode' -or $root.GetValue('URL Protocol') -cne '' -or
+                (Get-Item "$key\shell\open\command").GetValue('') -cne $expected) { throw "Wrong protocol registration in $key" }
+          }
           # Inno's exit code 7 means PrepareToInstall rejected the destination, before copying files.
           if (Install-Setup User) { throw 'User setup failed' }
           if ((Install-Setup System $user) -ne 7) { throw 'System setup did not reject the user installation folder' }
           if (Install-Setup System) { throw 'System setup failed' }
+          Assert-Protocol $userProtocol ($command -f $user)
+          Assert-Protocol $systemProtocol ($command -f $system)
           $installed = & $machinePath
           if ((Get-Item "HKLM:\$appKey").GetValue('') -ne "$system\rscode.exe" -or
               ($installed -split ';') -notcontains "$system\bin" -or
               $machineEnv.GetValueKind('Path') -ne $type) { throw 'Missing system registration or PATH type changed' }
           Remove-Setup $user
+          if (Test-Path $userProtocol) { throw 'User uninstall left the protocol key' }
+          Assert-Protocol $systemProtocol ($command -f $system)
           if ((Install-Setup User $system) -ne 7 -or (& $machinePath) -cne $installed) { throw 'User setup touched the system installation' }
           if (Install-Setup User) { throw 'User setup failed beside SystemSetup' }
           Remove-Setup $system
+          if (Test-Path $systemProtocol) { throw 'System uninstall left the protocol key' }
+          Assert-Protocol $userProtocol ($command -f $user)
           if ((& $machinePath) -cne $before -or $machineEnv.GetValueKind('Path') -ne $type -or (Test-Path "HKLM:\$appKey") -or
               (Get-Item "HKCU:\$appKey").GetValue('') -ne "$user\rscode.exe") { throw 'System uninstall changed the original PATH or user registration' }
           $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
           $version = rscode --version
           if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'rscode --version failed' }
+          # A new owner can even use the same executable with a different command.
+          $replacement = '"{0}\rscode.exe" --other-handler "%1"' -f $user
+          Set-Item -LiteralPath "$userProtocol\shell\open\command" -Value $replacement
+          if (Install-Setup User) { throw 'User upgrade failed' }
+          Assert-Protocol $userProtocol $replacement
           Remove-Setup $user
           if ([Environment]::GetEnvironmentVariable('Path', 'User') -like '*RSCode\bin*') { throw 'the uninstall left the user PATH entry' }
+          Assert-Protocol $userProtocol $replacement
+          Remove-Item -LiteralPath $userProtocol -Recurse
+          # Exercise protocol cleanup without a PATH entry, preserving other values and subkeys.
+          $flags[3] = '/MERGETASKS=!runcode,!addtopath'
+          if ((Install-Setup System) -or (& $machinePath) -cne $before) { throw 'System setup without PATH failed' }
+          Assert-Protocol $systemProtocol ($command -f $system)
+          Set-Item -LiteralPath $systemProtocol -Value 'Other description'
+          New-ItemProperty -LiteralPath "$systemProtocol\shell" -Name Other -Value 'keep' -PropertyType String | Out-Null
+          New-Item -Path "$systemProtocol\other" | Out-Null
+          Remove-Setup $system
+          $remaining = Get-Item -LiteralPath $systemProtocol
+          if ($remaining.GetValue('') -cne 'Other description' -or (Get-Item "$systemProtocol\shell").GetValue('Other') -cne 'keep' -or
+              $remaining.GetValueNames() -contains 'URL Protocol' -or (Test-Path "$systemProtocol\shell\open") -or
+              !(Test-Path "$systemProtocol\other")) { throw 'System uninstall mishandled shared protocol data' }
+          Remove-Item -LiteralPath $systemProtocol -Recurse
       # updateService.win32.ts on the runner: the same build one release lower, installed and reading a local feed
       # that names the setup above, checks, downloads, restarts to update and comes back as the setup's release.
       - name: update the user setup in place

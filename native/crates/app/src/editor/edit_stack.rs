@@ -15,7 +15,9 @@ use crate::undo_redo::{Split, UndoRedoService};
 pub type UndoService = Rc<RefCell<UndoRedoService<UndoElement>>>;
 
 /// editStack.ts: the label of the `undoredo.textBufferEdit` elements that model edits open.
-pub const TYPING_LABEL: &str = "Typing";
+pub fn typing_label() -> std::borrow::Cow<'static, str> {
+    crate::nls::localize_key(Some("vs/editor/common/model/editStack#edit"), "Typing")
+}
 
 pub enum UndoElement {
     Model(SingleModelEditStackElement),
@@ -44,6 +46,8 @@ pub struct SingleModelEditStackElement {
     /// Shared by the model's elements: a typing session holds thousands (issue 116).
     pub resource: Rc<ModelResource>,
     pub(super) is_open: bool,
+    /// `code` is `undoredo.textBufferEdit`: typing's own element, not a bulk edit's.
+    pub typing: bool,
     pub(super) before_version_id: u32,
     pub(super) after_version_id: u32,
     pub(super) before_eol: &'static str,
@@ -81,6 +85,7 @@ impl SingleModelEditStackElement {
         SingleModelEditStackElement {
             resource,
             is_open: true,
+            typing: false,
             before_version_id: alternative_version_id,
             after_version_id: alternative_version_id,
             before_eol: eol,

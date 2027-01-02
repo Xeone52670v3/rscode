@@ -129,7 +129,14 @@ impl Glob {
             }
             Matcher::AnyOf { globs, pattern } => globs.iter().any(|glob| glob.test(path, basename, None, None).is_some()).then_some(pattern.as_str()),
             Matcher::Path { target, match_path_ends, pattern } => {
-                let hit = self.equals(path, target) || (*match_path_ends && self.ends_with(path, &format!("/{target}")));
+                let normalized;
+                let candidate = if cfg!(windows) && path.contains('\\') {
+                    normalized = path.replace('\\', "/");
+                    normalized.as_str()
+                } else {
+                    path
+                };
+                let hit = self.equals(candidate, target) || (*match_path_ends && self.ends_with(candidate, &format!("/{target}")));
                 hit.then_some(pattern.as_str())
             }
             Matcher::Regex { regex, pattern } => regex.is_match(path).then_some(pattern.as_str()),
@@ -179,7 +186,11 @@ impl Glob {
 }
 
 fn path_basename(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+    if cfg!(windows) {
+        path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default()
+    } else {
+        path.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+    }
 }
 
 /// posix `extname`: from the last dot of the basename, unless the basename starts with it.
@@ -1727,5 +1738,20 @@ mod tests {
             [cs(&many, "az"), cs(&many, "a_middle_z"), cs(&many, "a/z"), cs(&many, &"a".repeat(40)), cs("a*?b", "ab"), cs("a*?b", "axb"), cs("a*[*]*", "a1*2"), cs("a*[*]*", "a12")],
             [true, true, false, false, false, true, true, false]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_matcher_and_basename_handle_backslashes() {
+        assert!(pattern("foo/bar", "foo\\bar", None));
+        assert!(pattern("**/foo/bar", "a\\foo\\bar", None));
+        assert!(trimmed_pattern("**/foo/bar/**", "a\\foo\\bar", None));
+        assert!(!trimmed_pattern("**/foo/bar/**", "a\\foo\\bar\\baz", None));
+        assert!(match_pattern("FOO/Bar", "foo\\bar", Options { ignore_case: true, ..Options::default() }));
+
+        let has_sibling = siblings(&["foo.ts", "dir.d\\file.ts"]);
+        let expression = parsed(json!({ "**/*.js": { "when": "$(basename).ts" } }));
+        assert_eq!(expression.matches("src\\foo.js", None, Some(&has_sibling)), Some("**/*.js"));
+        assert_eq!(expression.matches("dir.d\\file", None, Some(&has_sibling)), None);
     }
 }

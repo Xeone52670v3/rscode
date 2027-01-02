@@ -6,6 +6,50 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Value, json};
 
+/// POSIX `normalize` of an absolute path: `.` and `..` resolved, a trailing slash kept.
+pub fn normalize_path(path: &str) -> String {
+    normalize_below(path, 0)
+}
+
+/// resources.ts `normalizePath` of a `file` URI's path, which on Windows is that of its `fsPath`: `..` stops at the
+/// drive, or at the share of a UNC path (`authority` is its host).
+pub fn normalize_file_path(authority: &str, path: &str) -> String {
+    normalize_file_path_on(authority, path, cfg!(windows))
+}
+
+fn normalize_file_path_on(authority: &str, path: &str, windows: bool) -> String {
+    if !windows {
+        return normalize_path(path);
+    }
+    let path = path.replace('\\', "/");
+    let root = path.split('/').find(|segment| !segment.is_empty()).unwrap_or_default();
+    let is_drive = matches!(root.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    let has_root = is_drive || (!authority.is_empty() && !root.is_empty());
+    let mut normalized = normalize_below(&path, usize::from(has_root));
+    // The root itself ends with a slash.
+    if has_root && normalized.len() == root.len() + 1 {
+        normalized.push('/');
+    }
+    normalized
+}
+
+/// `normalize_path`, whose first `root` segments no `..` removes.
+fn normalize_below(path: &str, root: usize) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => segments.truncate(segments.len().saturating_sub(1).max(root)),
+            _ => segments.push(segment),
+        }
+    }
+    let mut result = format!("/{}", segments.join("/"));
+    if path.ends_with('/') && !segments.is_empty() {
+        result.push('/');
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests;
 

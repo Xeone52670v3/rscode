@@ -83,13 +83,13 @@ fn indent_levels_and_keybindings_of_kinds() {
 }
 
 /// The test's own folder: tests run in parallel threads named after them, and share no files.
-fn test_dir() -> PathBuf {
+pub(in crate::workbench) fn test_dir() -> PathBuf {
     let test = std::thread::current().name().unwrap_or("main").replace("::", "-");
     std::env::temp_dir().join(format!("code-gpui-code-actions-{}-{test}", std::process::id()))
 }
 
 /// A folder with `a.ts` holding `text`, open with the cursor at its start, with one code action provider.
-fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext, Receiver<HostMessage>) {
+pub(in crate::workbench) fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext, Receiver<HostMessage>) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
@@ -112,7 +112,7 @@ fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>,
 }
 
 /// Answers the code action requests sent since the last answer; returns their contexts.
-fn answer(receiver: &Receiver<HostMessage>, actions: Value, cx: &mut VisualTestContext) -> Vec<Value> {
+pub(in crate::workbench) fn answer(receiver: &Receiver<HostMessage>, actions: Value, cx: &mut VisualTestContext) -> Vec<Value> {
     let mut contexts = Vec::new();
     for message in receiver.try_iter().filter(|message| message.method == "$provideCodeActions") {
         contexts.push(message.args[3].clone());
@@ -122,7 +122,27 @@ fn answer(receiver: &Receiver<HostMessage>, actions: Value, cx: &mut VisualTestC
     contexts
 }
 
-fn edit_action(title: &str, text: &str) -> Value {
+#[gpui::test]
+fn execute_code_action_provider_returns_a_resolved_command_without_an_edit(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = open("a", cx);
+    let outcome = workbench.update_in(cx, |w, window, cx| {
+        drop(w.language_features.unregister(7));
+        w.language_features.register(REGISTER, vec![json!(7), json!("*"), json!({}), json!("test"), json!("test.ext"), json!(true)]);
+        let uri = w.editors.active().unwrap().document().uri();
+        let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 2 });
+        w.execute_command("_executeCodeActionProvider", vec![uri, range, json!("source.organizeImports"), json!(1)], window, cx)
+    });
+    let Outcome::Pending(mut result) = outcome else { panic!("expected a provider request") };
+    answer(&host, json!([{ "title": "Organize imports", "kind": "source.organizeImports", "cacheId": [1, 0] }]), cx);
+    let resolve = host.try_iter().find(|m| m.method == "$resolveCodeAction").unwrap();
+    assert!(resolve.cancellable);
+    let command = json!({ "id": "ext.organize", "arguments": [1] });
+    resolve.reply.unwrap().send(Ok(json!({ "command": command, "edit": null }))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(result.try_recv().unwrap().unwrap().unwrap()[0]["command"], command);
+}
+
+pub(in crate::workbench) fn edit_action(title: &str, text: &str) -> Value {
     let path = test_dir().join("a.ts");
     let resource = json!({ "scheme": "file", "path": path.to_string_lossy() });
     json!({ "title": title, "kind": "quickfix", "edit": { "edits": [{ "resource": resource, "textEdit": { "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 }, "text": text } }] } })
@@ -165,6 +185,24 @@ fn a_glyph_on_line_1_keeps_the_light_bulb_inline(cx: &mut TestAppContext) {
     workbench.update(cx, |workbench, _| {
         let uri = workbench.editors.active().unwrap().document().uri();
         workbench.debug.model.add_breakpoints(&uri, vec![crate::debug::BreakpointData::at(1)]);
+    });
+    answer(&receiver, json!([edit_action("Add a", "a")]), cx);
+    workbench.read_with(cx, |workbench, _| {
+        let lightbulb = workbench.code_actions.lightbulb.as_ref().expect("an action shows the light bulb");
+        assert_eq!((lightbulb.line, lightbulb.column), (0, Some(0)));
+    });
+}
+
+/// An extension's gutter icon is such a glyph (rscode#2090): the light bulb does not cover a bookmark.
+#[gpui::test]
+fn a_gutter_icon_on_line_1_keeps_the_light_bulb_inline(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver) = open("let x\nlet y", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let id = crate::host_sync::snapshot_id(workbench.editors.active().unwrap());
+        let options = json!({ "gutterIconPath": { "scheme": "data", "path": "image/svg+xml,<svg width='16' height='16'/>" } });
+        for (method, args) in [("$registerTextEditorDecorationType", vec![json!("probe"), json!("icon"), options]), ("$trySetDecorationsFast", vec![json!(id), json!("icon"), json!([1, 1, 1, 1])])] {
+            workbench.answer_host_request("MainThreadTextEditors", method, &args, window, cx).unwrap();
+        }
     });
     answer(&receiver, json!([edit_action("Add a", "a")]), cx);
     workbench.read_with(cx, |workbench, _| {
@@ -502,6 +540,54 @@ fn on_code_skips_an_empty_selection_between_whitespace() {
     assert!(requested("\u{e9}\u{e9} ", 1), "columns count chars, not bytes");
     let long = format!("{} x", "a".repeat(200_000));
     assert!(requested(&long, 200_000) && !requested(&format!("{long} "), long.chars().count() + 1));
+}
+
+/// extHostLanguageFeatures.ts `resolveCodeAction(handle, id, token)`: the provider reads the token, so the request goes
+/// out as a cancellable call. Without one the provider gets `undefined` and throws (rscode#1527).
+#[gpui::test]
+fn applying_an_action_that_needs_resolving_sends_a_cancellation_token(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver) = open("let x\n", cx);
+    workbench.update(cx, |workbench, _| {
+        workbench.language_features.unregister(7);
+        workbench.language_features.register(REGISTER, vec![json!(7), json!("*"), json!({}), json!("test"), json!("test.ext"), json!(true)]);
+    });
+    let unresolved = json!({ "title": "Add a", "kind": "quickfix", "cacheId": [1, 0] });
+    answer(&receiver, json!([unresolved.clone(), unresolved]), cx);
+    workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("editor.action.quickFix", vec![], window, cx));
+    cx.run_until_parked();
+    let unresolved = json!({ "title": "Add a", "kind": "quickfix", "cacheId": [1, 0] });
+    answer(&receiver, json!([unresolved.clone(), unresolved]), cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        _ = workbench.execute_command("selectNextCodeAction", vec![], window, cx);
+        _ = workbench.execute_command("acceptSelectedCodeAction", vec![], window, cx);
+    });
+    cx.run_until_parked();
+    let sent: Vec<HostMessage> = receiver.try_iter().collect();
+    let methods: Vec<&str> = sent.iter().map(|message| message.method).collect();
+    let resolve = sent.iter().find(|message| message.method == "$resolveCodeAction").unwrap_or_else(|| panic!("the action is resolved: {methods:?}"));
+    assert!(resolve.cancellable, "$resolveCodeAction receives a CancellationToken");
+}
+
+#[gpui::test]
+fn resolving_actions_for_the_execute_provider_command_sends_a_cancellation_token(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver) = open("let x\n", cx);
+    workbench.update(cx, |workbench, _| {
+        workbench.language_features.unregister(7);
+        workbench.language_features.register(REGISTER, vec![json!(7), json!("*"), json!({}), json!("test"), json!("test.ext"), json!(true)]);
+    });
+    // The automatic request opening the file is answered with nothing, so only the command's own requests are left.
+    answer(&receiver, json!([]), cx);
+    receiver.try_iter().for_each(drop);
+    let uri = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri());
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 });
+    workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("_executeCodeActionProvider", vec![uri, range, Value::Null, json!(1)], window, cx));
+    cx.run_until_parked();
+    let unresolved = json!({ "title": "Add a", "kind": "quickfix", "cacheId": [1, 0] });
+    answer(&receiver, json!([unresolved]), cx);
+    let sent: Vec<HostMessage> = receiver.try_iter().collect();
+    let methods: Vec<&str> = sent.iter().map(|message| message.method).collect();
+    let resolve = sent.iter().find(|message| message.method == "$resolveCodeAction").unwrap_or_else(|| panic!("the action is resolved: {methods:?}"));
+    assert!(resolve.cancellable, "$resolveCodeAction receives a CancellationToken");
 }
 
 /// codeAction.ts `_executeCodeActionProvider`: an extension's range past the model's end is validated before the

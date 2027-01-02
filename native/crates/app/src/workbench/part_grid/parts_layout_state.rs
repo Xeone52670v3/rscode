@@ -147,7 +147,7 @@ impl Workbench {
         let sizes = PartSizes { side_bar: state.side_bar.size, panel: state.panel.size, auxiliary_bar: state.auxiliary_bar.size };
         let arrangement = Arrangement { panel: state.panel_position, ..self.arrangement() };
         let is_visible = |part: Part| part == Part::ActivityBar && activity_bar_visible || hidden.iter().any(|&(hidden_part, hidden)| hidden_part == part && !hidden);
-        self.part_grid.grid = Some(Grid::new(width, height, sizes, arrangement, is_visible));
+        self.part_grid.grid = Some(Grid::new(width, height, sizes, arrangement, self.layout_settings(), is_visible));
         self.part_grid.hovered = None;
         self.part_grid.hover = None;
         self.store_part_layout();

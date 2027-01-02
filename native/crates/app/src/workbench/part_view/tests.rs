@@ -51,6 +51,96 @@ fn view_renders(workbench: &gpui::Entity<Workbench>, part: CachedPart, cx: &mut 
     workbench.read_with(cx, |workbench, cx| workbench.part_view_entity(part).expect("the part draws").read(cx).renders)
 }
 
+#[gpui::test]
+fn modern_ui_switches_extension_counts_and_file_decorations_in_the_same_window(cx: &mut TestAppContext) {
+    use crate::decorations::Decoration;
+    use gpui::Styled;
+    let (dir, workbench, cx) = explorer("badge-styles", cx);
+    let file = Decoration { letter: Some("M".into()), ..Default::default() };
+    let folder = Decoration { bubbled: true, ..Default::default() };
+    workbench.update(cx, |w, cx| w.show_extensions_views(false, cx));
+    for modern in [true, false, true] {
+        workbench.update(cx, |w, cx| {
+            w.update_setting("workbench.experimental.modernUI", serde_json::json!(modern));
+            cx.notify();
+        });
+        draw(cx);
+        workbench.read_with(cx, |w, _| {
+            let mut count = w.extensions_view_badge("workbench.views.extensions.installed").unwrap();
+            let style = count.style();
+            assert_eq!(style.min_size.width, Some(px(if modern { 19. } else { 18. }).into()));
+            assert_eq!(style.margin.right, Some(px(if modern { 6. } else { 12. }).into()));
+            assert_eq!(style.padding.left, Some(px(if modern { 6. } else { 5. }).into()));
+            assert_eq!(style.text.font_size, Some(px(if modern { 10. } else { 11. }).into()));
+            let mut letter = w.decoration_badge(Some(&file), w.color("foreground")).unwrap();
+            assert_eq!(letter.style().margin.right, Some(px(if modern { 8. } else { 16. }).into()));
+            assert_eq!(letter.style().text.font_size, Some(px(if modern { 11. } else { 11.7 }).into()));
+            let mut bubble = w.decoration_badge(Some(&folder), w.color("foreground")).unwrap();
+            assert_eq!(bubble.style().margin.right, Some(px(if modern { 8. } else { 14. }).into()));
+            assert_eq!(bubble.style().size.width, Some(px(if modern { 11. } else { 14. }).into()));
+        });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// modernUI.contribution.ts applies the whole set to existing windows. The saved
+/// density, header preference and theme colors must survive a round trip through classic.
+#[gpui::test]
+fn modern_ui_switches_the_live_shell_without_overwriting_its_preferences(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let (dir, workbench, cx) = explorer("modern-ui-round-trip", cx);
+    let setting = "workbench.experimental.modernUI";
+    workbench.update(cx, |workbench, cx| {
+        workbench.theme.set_customizations(&json!({
+            "sideBar.background": "#010203",
+            "modernSideBar.background": "#abcdef",
+            "modernUI.shellBackground": "#11223388"
+        }), &json!({}));
+        workbench.update_setting("window.density.layout", json!("compact"));
+        workbench.update_setting("workbench.experimental.modernUIUppercaseViewHeaders", json!(false));
+        workbench.update_setting("workbench.activityBar.compact", json!(false));
+        cx.notify();
+    });
+
+    for modern in [true, false, true] {
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting(setting, json!(modern));
+            assert_eq!(workbench.modern_ui(), modern, "a command can inspect the new value before paint");
+            cx.notify();
+        });
+        draw(cx);
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.compact_density(), modern);
+            assert_eq!(workbench.setting("window.density.layout"), "compact");
+            assert_eq!(workbench.setting("workbench.experimental.modernUIUppercaseViewHeaders"), false);
+            assert_eq!(workbench.view_header_text("a project", true), if modern { "a project" } else { "A PROJECT" });
+            assert_eq!(workbench.color("sideBar.background"), gpui::rgb(if modern { 0xabcdef } else { 0x010203 }));
+            assert_eq!(workbench.theme.glass(), modern);
+            assert_eq!(workbench.status_bar_height(), if modern { 26. } else { 22. });
+            assert_eq!(workbench.terminal_scrollbar_width(), if modern { 10. } else { 14. });
+            if !modern {
+                assert!(!workbench.frosted_glass_enabled());
+                assert_eq!(workbench.status_label_spacing(false, true), (0., 8.));
+                assert_eq!(workbench.pane_row_inset(), 0.);
+            }
+        });
+        let rail = cx.debug_bounds("workbench.view.explorer").expect("the vertical activity bar is visible");
+        assert_eq!(rail.size.height, px(if modern { 36. } else { 48. }));
+        let label = cx.debug_bounds("side-bar-title-label").expect("the explorer title is visible");
+        assert_eq!(label.size.height, px(if modern { 32. } else { 35. }));
+    }
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_setting(setting, json!(false));
+        workbench.update_setting("workbench.activityBar.compact", json!(true));
+        cx.notify();
+    });
+    draw(cx);
+    let rail = cx.debug_bounds("workbench.view.explorer").unwrap();
+    assert_eq!(rail.size.width, px(36.));
+    assert_eq!(rail.size.height, px(28.));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// GridView's LeafNode::layout skips a view whose bounds did not change during a sash drag.
 #[gpui::test]
 fn a_side_bar_sash_drag_draws_only_the_parts_that_resize(cx: &mut TestAppContext) {
@@ -163,6 +253,104 @@ fn the_other_parts_stay_cached_through_a_side_bar_scroll(cx: &mut TestAppContext
     assert!(part_renders(&workbench, Part::ActivityBar, cx) > activity_bar, "a workbench change draws the activity bar");
     assert!(view_renders(&workbench, CachedPart::TitleBar, cx) > title_bar, "a workbench change draws the title bar");
     assert!(part_renders(&workbench, Part::AuxiliaryBar, cx) > auxiliary_bar, "a workbench change draws the secondary side bar");
+    // Windows cannot remove a folder while the live workbench holds a file in it.
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The pointer moving over an editor's text, with no button or modifier held and before the hover delay ends, draws no
+/// part and leaves the workbench unnotified: upstream's mouse move over `.view-lines` changes nothing on screen
+/// (rscode#1225).
+#[gpui::test]
+fn a_mouse_move_over_the_editor_text_draws_nothing(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = explorer("mouse-move", cx);
+    cx.update(|window, _| window.activate_window());
+    let file = dir.join("long.txt");
+    std::fs::write(&file, "line\n".repeat(500)).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file, true, window, cx));
+    cx.run_until_parked();
+    let notified = Rc::new(Cell::new(0));
+    let _observer = {
+        let notified = notified.clone();
+        cx.update(|_, cx| cx.observe(&workbench, move |_, _| notified.set(notified.get() + 1)))
+    };
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let position = point(viewport.width * 0.7, viewport.height * 0.5);
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+
+    let counts = |cx: &mut VisualTestContext| {
+        let parts = [CachedPart::Grid(Part::Editor), CachedPart::Grid(Part::SideBar), CachedPart::Grid(Part::ActivityBar), CachedPart::TitleBar, CachedPart::StatusBar];
+        (parts.map(|part| view_renders(&workbench, part, cx)), notified.get())
+    };
+    let before = counts(cx);
+    for step in 1..=10 {
+        cx.simulate_mouse_move(position + point(px(step as f32 * 3.), px(0.)), None, Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+    }
+    assert_eq!(counts(cx), before, "(editor, side bar, activity bar, title bar, status bar renders), notifications along a line");
+    // Down over ten lines: the hovered line changes, which only the editor's rows read.
+    for step in 1..=10 {
+        cx.simulate_mouse_move(position + point(px(30.), px(step as f32 * 20.)), None, Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+    }
+    let (renders, notifications) = counts(cx);
+    assert_eq!((renders[1..].to_vec(), notifications), (before.0[1..].to_vec(), before.1), "(side bar, activity bar, title bar, status bar renders), notifications across lines");
+    // Windows cannot remove a folder while the live workbench holds a file in it.
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// paneview.css `.pane:hover`: the pointer over the Explorer list's scrollbar keeps the pane hovered, though the track
+/// blocks the mouse for the pane under it, so the header actions stay.
+#[gpui::test]
+fn the_pointer_over_a_panes_scrollbar_keeps_the_pane_hovered(cx: &mut TestAppContext) {
+    use crate::workbench::view_panes::{FILE_VIEW, PaneContainer};
+    let (dir, workbench, cx) = explorer("pane-scrollbar", cx);
+    let bounds = workbench.read_with(cx, |workbench, _| workbench.list_scroller(ListId::Explorer).bounds());
+    let hovered = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.pane_hovered(PaneContainer::Explorer, FILE_VIEW));
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(hovered(cx), "over the list");
+    cx.simulate_mouse_move(point(bounds.right() - px(4.), bounds.center().y), None, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(hovered(cx), "over the list's scrollbar");
+    // Windows cannot remove a folder while the live workbench holds a file in it.
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `.pane:hover` follows a layout change under a still pointer: collapsing the Explorer's file view moves the next pane
+/// under the pointer, and the hover goes to it without a pointer move.
+#[gpui::test]
+fn a_pane_moving_under_a_still_pointer_takes_the_hover(cx: &mut TestAppContext) {
+    use crate::workbench::view_panes::{FILE_VIEW, PaneContainer};
+    let (dir, workbench, cx) = explorer("pane-layout", cx);
+    let bounds = workbench.read_with(cx, |workbench, _| workbench.list_scroller(ListId::Explorer).bounds());
+    let hovered = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            let ids = workbench.panes(PaneContainer::Explorer).view.as_ref().map(|view| view.ids().to_vec()).unwrap_or_default();
+            ids.into_iter().find(|id| workbench.pane_hovered(PaneContainer::Explorer, id))
+        })
+    };
+    cx.simulate_mouse_move(point(bounds.left() + px(40.), bounds.top() + px(6.)), None, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(hovered(cx), Some(FILE_VIEW));
+    let next = workbench.update(cx, |workbench, cx| {
+        let ids = workbench.panes(PaneContainer::Explorer).view.as_ref().unwrap().ids().to_vec();
+        let index = ids.iter().position(|id| *id == FILE_VIEW).unwrap();
+        workbench.set_pane_expanded(PaneContainer::Explorer, index, false, cx);
+        ids[index + 1]
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+        draw(cx);
+    }
+    assert_eq!(hovered(cx), Some(next), "the pane under the pointer after the collapse");
     // Windows cannot remove a folder while the live workbench holds a file in it.
     let _ = std::fs::remove_dir_all(dir);
 }

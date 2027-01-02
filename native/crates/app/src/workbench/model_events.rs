@@ -95,6 +95,9 @@ impl Workbench {
             return Some(true);
         };
         let shown = self.editors.active().is_some_and(|editor| Rc::ptr_eq(&editor.model, &change.model));
+        if shown && self.editors.active().is_some_and(crate::editor::OpenEditor::needs_model_sync) {
+            self.sync_editors(cx);
+        }
         self.send_model_change(&change, shown, cursor.source);
         let search_view = self.model_listeners(&change, cx);
         if shown {

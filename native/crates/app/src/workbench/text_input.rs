@@ -18,7 +18,7 @@ use serde_json::json;
 use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::editor::save_participants::SaveParticipants;
-use crate::editor::edit_stack::{TYPING_LABEL, UndoElement};
+use crate::editor::edit_stack::UndoElement;
 use crate::editor::{Position, Selection, uri_string, utf16_column};
 use crate::local_history;
 
@@ -110,7 +110,7 @@ impl Workbench {
             let key = model.undo_key();
             match undo_redo.last_element_and_label(&key) {
                 // Only typing's elements are `undoredo.textBufferEdit`: a plain save.
-                Some((UndoElement::Model(_), TYPING_LABEL)) => None,
+                Some((UndoElement::Model(element), _)) if element.typing => None,
                 Some((_, label)) => Some(label.to_owned()),
                 None if undo_redo.has_elements(&key) => Some("undoRedo.source".to_owned()),
                 None => None,

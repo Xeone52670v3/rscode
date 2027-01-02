@@ -579,6 +579,17 @@ pub trait Platform: 'static {
 
     fn should_auto_hide_scrollbars(&self) -> bool;
 
+    /// Some backends have to wait for a selection owner, possibly on this very UI thread.
+    /// Return no task for synchronous backends. A failed or superseded read resolves to `None`.
+    #[cfg(target_os = "linux")]
+    fn read_selection_async(
+        &self,
+        _primary: bool,
+        _fallback: Option<&'static str>,
+    ) -> Option<Task<Option<ClipboardOffer>>> {
+        None
+    }
+
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
@@ -597,6 +608,10 @@ pub trait Platform: 'static {
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, item: ClipboardItem);
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn mirror_clipboard(&self, _item: ClipboardItem) -> Option<String> {
+        None
+    }
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     fn write_clipboard_format(&self, _format: &str, _data: Vec<u8>, _beside_text: bool) {}
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
@@ -3305,6 +3320,49 @@ pub enum CursorStyle {
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
 }
+
+/// The result of reading text with an optional fallback format from a selection.
+#[derive(Debug)]
+pub enum ClipboardSelection {
+    /// The selection's text, empty when neither format is present.
+    Text(String),
+    /// The requested format's bytes when the selection has no text.
+    Fallback(Vec<u8>),
+}
+
+/// A selection whose owner may change while a previous command is pending.
+pub struct ClipboardOffer {
+    /// Data fetched under one owner.
+    pub selection: ClipboardSelection,
+    /// A blocking owner check that also holds the backend's read slot until
+    /// the consumer has finished with the data, including any confirmation.
+    pub still_owned: Option<Box<dyn Fn() -> bool + Send>>,
+}
+
+impl From<ClipboardSelection> for ClipboardOffer {
+    fn from(selection: ClipboardSelection) -> Self {
+        Self { selection, still_owned: None }
+    }
+}
+
+impl ClipboardOffer {
+    /// Discard data from a replaced offer without querying the display on the UI thread.
+    pub fn revalidate(self, executor: &BackgroundExecutor) -> Task<Option<Self>> {
+        if self.still_owned.is_none() {
+            return Task::ready(Some(self));
+        }
+        executor.spawn(async move {
+            let current = self.still_owned.as_ref().is_some_and(|check| check());
+            current.then_some(self)
+        })
+    }
+}
+
+/// Total time to wait for an asynchronous selection read, including time queued behind another read.
+pub const CLIPBOARD_SELECTION_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Maximum bytes in an asynchronous selection, including all chunks of one transfer.
+pub const MAX_CLIPBOARD_SELECTION_BYTES: usize = 4 * 1024 * 1024;
 
 /// A clipboard item that should be copied to the clipboard
 #[derive(Clone, Debug, Eq, PartialEq)]

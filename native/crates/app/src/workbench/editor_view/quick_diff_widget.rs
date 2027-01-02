@@ -1,14 +1,18 @@
 //! The quick diff peek (quickDiffWidget.ts): `QuickDiffEditorController` opens a `QuickDiffWidget`, a peek view
 //! (peekView.ts) in a view zone (zoneWidget.ts) below a change, with the change drawn as an inline diff.
 
-use gpui::{AnyElement, ClickEvent, Context, Div, PathBuilder, Window, canvas, div, point, prelude::*, px};
+use std::sync::Arc;
+
+use gpui::{AnyElement, ClickEvent, Context, Div, PathBuilder, Task, Window, canvas, div, point, prelude::*, px};
 use serde_json::{Value, json};
 
+use super::diff_editor_view::visible_original_lines;
 use super::quick_diff::{ChangeKind, QuickDiffChange};
 use super::{EditorMetrics, LineNumbers, Workbench};
 use crate::editor::Reveal;
 use crate::workbench::model_events::Cursor;
 use crate::commands::Outcome;
+use crate::diff_editor::{ComputedDiff, diff_snapshot};
 use crate::editor::{OpenEditor, PeekOwner, Position, Selection, VerticalReveal, Viewport};
 use crate::menus::{MenuAction, MenuId};
 use crate::workbench::hover::HoverOptions;
@@ -25,10 +29,34 @@ pub(in crate::workbench) struct PeekWidget {
     index: usize,
     /// `providerId`: the quick diff of the shown change, an index into the entry's quick diffs.
     provider: usize,
-    /// The original lines (`QuickDiffModel.originalTextModels`) and the inline diff the embedded editor computes.
-    diff: diff::LinesDiff,
+    /// The embedded editor has its own diff options. Navigating among changes of one provider keeps its result
+    /// and any running task. Closing the widget or switching originals drops the task.
+    source: PeekDiffSource,
+    diff: Option<Arc<ComputedDiff>>,
+    pending: Option<Task<()>>,
     /// The embedded editor's view zones of deleted lines, with the index of their change in `diff`.
     deleted_zones: Vec<(u32, usize)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PeekDiffSource {
+    original_id: u32,
+    versions: (u32, u32),
+    tab_size: usize,
+}
+
+impl PeekDiffSource {
+    fn of(original: &OpenEditor, modified: &OpenEditor) -> Self {
+        Self { original_id: original.model_id, versions: (original.text_model().version_id, modified.text_model().version_id), tab_size: modified.document().indentation.tab_size }
+    }
+}
+
+impl PeekWidget {
+    /// The embedded editor has no indicators or sticky scroll even while waiting for the first diff.
+    fn lines(&self) -> &diff::LinesDiff {
+        static EMPTY: diff::LinesDiff = diff::LinesDiff { changes: Vec::new(), moves: Vec::new(), hit_timeout: false };
+        self.diff.as_ref().map_or(&EMPTY, |computed| &computed.diff)
+    }
 }
 
 /// quickDiffWidget.ts renderTitle picks the plural from all changes and counts only this provider.
@@ -231,7 +259,7 @@ impl Workbench {
         let Some(change) = entry.changes.get(index).copied() else { return };
         let original = &entry.quick_diffs[change.provider].original;
         let Some(original) = self.editors.model(&original.scheme, &original.path) else { return };
-        let diff = inline_diff(original, editor);
+        let source = PeekDiffSource::of(original, editor);
         let model_id = editor.model_id;
         let editor_lines = (viewport.height / viewport.line_height).floor() as usize;
         let height_in_lines = (change_height(&change) + 2 + 6).min(editor_lines / 3);
@@ -248,7 +276,13 @@ impl Workbench {
                 editor.add_view_zone(Some(position), height)
             }
         };
-        let deleted_zones = self.show_quick_diff_editor(&key, &diff, old.map(|widget| widget.deleted_zones));
+        self.editors.show_in_peek_editor(PeekOwner::QuickDiff, &key.0, &key.1, || unreachable!("the outer editor's model is open"));
+        let widget = match old {
+            Some(old) if old.model_id == model_id => PeekWidget { zone_id, index, provider: change.provider, ..old },
+            _ => PeekWidget { model_id, zone_id, index, provider: change.provider, source, diff: None, pending: None, deleted_zones: Vec::new() },
+        };
+        self.quick_diffs.widget = Some(widget);
+        self.refresh_quick_diff_editor(cx);
         self.reveal_quick_diff_change(&change, height);
         // The picker's items: one command per quick diff of the model (`QuickDiffPickerBaseAction`).
         let quick_diff_count = self.quick_diffs.entries.get(&key).map_or(0, |entry| entry.quick_diffs.len());
@@ -258,7 +292,6 @@ impl Workbench {
                 Outcome::done()
             });
         }
-        self.quick_diffs.widget = Some(PeekWidget { model_id, zone_id, index, provider: change.provider, diff, deleted_zones });
         if use_position {
             let editor = self.editors.pane_editor_mut().expect("checked above");
             editor.set_selections(vec![Selection::caret(position)]);
@@ -268,22 +301,6 @@ impl Workbench {
             self.editor_scrolled(cx);
         }
         cx.notify();
-    }
-
-    /// `_fillBody` and `diffEditor.setModel`: the embedded inline diff editor (`EmbeddedDiffEditorWidget`) edits the
-    /// model `key` itself, with `diff`'s deleted lines in its view zones.
-    fn show_quick_diff_editor(&mut self, key: &(String, std::path::PathBuf), diff: &diff::LinesDiff, old_zones: Option<Vec<(u32, usize)>>) -> Vec<(u32, usize)> {
-        let line_height = self.editors.viewport.line_height;
-        let peek = self.editors.show_in_peek_editor(PeekOwner::QuickDiff, &key.0, &key.1, || unreachable!("the outer editor's model is open"));
-        for (zone, _) in old_zones.unwrap_or_default() {
-            peek.editor.remove_view_zone(zone);
-        }
-        let mut deleted_zones = Vec::new();
-        for (index, mapping) in diff.changes.iter().enumerate().filter(|(_, mapping)| !mapping.original.is_empty()) {
-            let anchor = (mapping.modified.start - 1).checked_sub(1).map(|line| Position::new(line, 0));
-            deleted_zones.push((peek.editor.add_view_zone(anchor, mapping.original.len() as f32 * line_height), index));
-        }
-        deleted_zones
     }
 
     /// `revealChange`: the embedded editor centers the lines around the change, in a peek `height` high, and puts its
@@ -305,19 +322,73 @@ impl Workbench {
         peek.editor.set_selections(vec![Selection::caret(line(change.start))]);
     }
 
-    /// The embedded diff editor recomputes its diff after an edit that leaves the quick diff's changes as they were.
+    /// quickDiffWidget.ts fixes `ignoreTrimWhitespace` to false and `diffAlgorithm` to advanced-wasm. Compute the
+    /// embedded editor's mappings and width together, only for the provider the peek actually shows.
     fn refresh_quick_diff_editor(&mut self, cx: &mut Context<Self>) {
         let Some(widget) = self.quick_diffs.widget.as_ref() else { return };
-        let Some(editor) = self.editors.pane_editor() else { return };
-        let key = (editor.document().scheme.clone(), editor.document().path.clone());
-        let Some(original) = self.quick_diffs.entries.get(&key).map(|entry| &entry.quick_diffs[widget.provider].original) else { return };
-        let Some(original) = self.editors.model(&original.scheme, &original.path) else { return };
-        let diff = inline_diff(original, editor);
-        let old_zones = std::mem::take(&mut self.quick_diffs.widget.as_mut().expect("checked above").deleted_zones);
-        let deleted_zones = self.show_quick_diff_editor(&key, &diff, Some(old_zones));
+        let Some(editor) = self.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id) else { return };
+        let Some(original) = self.quick_diff_original(widget) else { return };
+        let source = PeekDiffSource::of(original, editor);
+        if source == widget.source && widget.pending.is_some() {
+            return;
+        }
+        let (original, modified) = (original.model.clone(), editor.model.clone());
         let widget = self.quick_diffs.widget.as_mut().expect("checked above");
-        (widget.diff, widget.deleted_zones) = (diff, deleted_zones);
-        cx.notify();
+        if source.original_id != widget.source.original_id {
+            let Some(peek) = self.editors.peek_editors.iter_mut().find(|peek| peek.owner == PeekOwner::QuickDiff) else { return };
+            peek.editor.remove_view_zones(widget.deleted_zones.drain(..).map(|zone| zone.0));
+            widget.diff = None;
+        }
+        widget.source = source;
+        if widget.diff.as_ref().is_some_and(|diff| diff.versions == source.versions && diff.tab_size == source.tab_size) {
+            widget.pending = None;
+            return;
+        }
+        let previous = widget.diff.clone();
+        widget.pending = Some(cx.spawn(async move |workbench, cx| {
+            let (original_version, original) = diff_snapshot(Some(original)).await;
+            let (modified_version, modified) = diff_snapshot(Some(modified)).await;
+            let computed = cx.background_spawn(async move {
+                let options = diff::DiffOptions { max_computation_time_ms: 5000, ..Default::default() };
+                ComputedDiff::compute(&original, &modified, (original_version, modified_version), options, source.tab_size, previous.as_deref())
+            }).await;
+            let _ = workbench.update(cx, |workbench, cx| workbench.quick_diff_editor_computed(source, computed, cx));
+        }));
+    }
+
+    fn quick_diff_editor_computed(&mut self, source: PeekDiffSource, computed: ComputedDiff, cx: &mut Context<Self>) {
+        let Some(widget) = self.quick_diffs.widget.as_mut().filter(|widget| widget.source == source) else { return };
+        widget.pending = None;
+        let Some(editor) = self.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id) else { return };
+        let widget = self.quick_diffs.widget.as_ref().expect("checked above");
+        let Some(original) = self.quick_diff_original(widget) else { return };
+        let current = PeekDiffSource::of(original, editor);
+        if current.original_id != source.original_id || current.tab_size != source.tab_size || current.versions != computed.versions {
+            return;
+        }
+        let reveal = if widget.diff.is_none() {
+            self.quick_diff_changes(editor).get(widget.index).copied().zip(editor.view_zone(widget.zone_id).map(|zone| zone.height))
+        } else {
+            None
+        };
+        let Some(embedded) = self.editors.peek_editor(PeekOwner::QuickDiff) else { return };
+        let viewport = self.code_editor_viewport(embedded.model_id);
+        let Some(peek) = self.editors.peek_editors.iter_mut().find(|peek| peek.owner == PeekOwner::QuickDiff) else { return };
+        let widget = self.quick_diffs.widget.as_mut().expect("checked above");
+        peek.editor.remove_view_zones(widget.deleted_zones.drain(..).map(|zone| zone.0));
+        for (index, mapping) in computed.diff.changes.iter().enumerate().filter(|(_, mapping)| !mapping.original.is_empty()) {
+            let anchor = (mapping.modified.start - 1).checked_sub(1).map(|line| Position::new(line, 0));
+            let id = peek.editor.add_wide_view_zone(anchor, mapping.original.len() as f32 * viewport.line_height, computed.deleted_columns);
+            widget.deleted_zones.push((id, index));
+        }
+        widget.source = current;
+        widget.diff = Some(Arc::new(computed));
+        if let Some((change, height)) = reveal
+            && peek.editor.selection() == Selection::caret(Position::new(change.start.max(1) - 1, 0))
+        {
+            self.reveal_quick_diff_change(&change, height);
+        }
+        self.notify_editor_view(cx);
     }
 
     /// The embedded editor's view zone `id`: a change's deleted lines.
@@ -325,22 +396,22 @@ impl Workbench {
         let widget = self.quick_diffs.widget.as_ref()?;
         self.editors.peek_editor(PeekOwner::QuickDiff).filter(|peek| peek.model_id == editor.model_id)?;
         let &(_, change) = widget.deleted_zones.iter().find(|(zone, _)| *zone == id)?;
-        let original = self.quick_diff_original(widget)?;
-        let mapping = &widget.diff.changes[change];
-        Some(self.deleted_lines(original, mapping.original, mapping, false, self.editors.viewport.line_height, content_left, editor.scroll.left))
+        let original = self.quick_diff_original(widget).filter(|original| original.model_id == widget.source.original_id)?;
+        let mapping = &widget.lines().changes[change];
+        Some(self.deleted_lines(original, editor, id, mapping.original, mapping, false, content_left))
     }
 
     /// The original model of the shown quick diff.
     fn quick_diff_original(&self, widget: &PeekWidget) -> Option<&OpenEditor> {
         let outer = self.editors.editor_by_id(widget.model_id)?;
-        let original = &self.quick_diff_entry(outer)?.quick_diffs[widget.provider].original;
+        let original = &self.quick_diff_entry(outer)?.quick_diffs.get(widget.provider)?.original;
         self.editors.model(&original.scheme, &original.path)
     }
 
     /// The embedded editor's inline diff, when `editor` is it.
     pub(super) fn quick_diff_editor_diff(&self, editor: &OpenEditor) -> Option<&diff::LinesDiff> {
         self.editors.peek_editor(PeekOwner::QuickDiff).filter(|peek| peek.model_id == editor.model_id)?;
-        Some(&self.quick_diffs.widget.as_ref()?.diff)
+        Some(self.quick_diffs.widget.as_ref()?.lines())
     }
 
     /// `QuickDiffEditorController.close`.
@@ -356,10 +427,16 @@ impl Workbench {
     /// The controller's listeners, run when the quick diff updates: another model closes the widget
     /// (`onDidChangeModel`); new changes move it on when they start at or before the shown one, else redraw it
     /// (`onDidModelChange`), and the embedded editor's diff follows the edit.
-    pub(in crate::workbench) fn follow_quick_diff_widget(&mut self, old_changes: Option<Vec<QuickDiffChange>>, cx: &mut Context<Self>) {
+    pub(in crate::workbench) fn follow_quick_diff_widget(&mut self, diffed: Option<(&(String, std::path::PathBuf), Vec<QuickDiffChange>)>, cx: &mut Context<Self>) {
         let Some(widget) = &self.quick_diffs.widget else { return };
         let Some(editor) = self.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id) else { return self.close_quick_diff(cx) };
-        let Some(old_changes) = old_changes else { return };
+        let is_shown = |(scheme, path): &(String, std::path::PathBuf)| *scheme == editor.document().scheme && *path == editor.document().path;
+        let Some((_, old_changes)) = diffed.filter(|(key, _)| is_shown(key)) else {
+            if editor.document().indentation.tab_size != widget.source.tab_size {
+                self.refresh_quick_diff_editor(cx);
+            }
+            return;
+        };
         let changes = self.quick_diff_changes(editor).to_vec();
         if changes.is_empty() {
             return self.close_quick_diff(cx);
@@ -619,7 +696,7 @@ impl Workbench {
     fn quick_diff_body(&self, height: f32, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = div().id("quick-diff-body").relative().h(px(height)).flex().overflow_hidden().border_t(px(1.)).border_color(self.color("peekView.border")).bg(self.color("editor.background"));
         let (Some(widget), Some(embedded)) = (self.quick_diffs.widget.as_ref(), self.editors.peek_editor(PeekOwner::QuickDiff)) else { return body };
-        let body = body.children(self.quick_diff_original(widget).map(|original| self.quick_diff_original_numbers(original, embedded, &widget.diff, height, window)));
+        let body = body.children(self.quick_diff_original(widget).map(|original| self.quick_diff_original_numbers(original, embedded, widget.lines(), height, window)));
         body.child(self.embedded_code_editor(embedded, window, cx).min_w_0())
     }
 
@@ -628,18 +705,21 @@ impl Workbench {
     fn quick_diff_original_numbers(&self, original: &OpenEditor, embedded: &OpenEditor, diff: &diff::LinesDiff, height: f32, window: &mut Window) -> Div {
         let metrics = EditorMetrics::measure(window, self.editor_font(original, window), original.document().lines.len(), LineNumbers::On);
         let line_height = metrics.line_height;
-        let added_below = |line: usize| diff.changes.iter().filter(|change| change.original.end - 1 == line).map(|change| change.modified.len()).sum::<usize>() as f32 * line_height;
-        let scroll_top = embedded.scroll.top;
+        let count = original.document().lines.len();
+        let gaps = diff.changes.iter().filter(|change| !change.modified.is_empty()).map(|change| (change.original.end - 1, change.modified.len()));
         let mut rows = Vec::new();
-        let mut top = added_below(0);
-        for index in 0..original.document().lines.len() {
-            if top > scroll_top + height {
+        let mut top = -embedded.scroll.top;
+        let mut start = 0;
+        for (after, added) in gaps.chain([(count, 0)]) {
+            let end = after.min(count);
+            for (line, y) in visible_original_lines(start..end, top, line_height, height) {
+                rows.push(self.original_line_number(Some(diff), original, line, metrics).absolute().top(px(y)).left_0().right_0());
+            }
+            top += (end - start + added) as f32 * line_height;
+            if top >= height {
                 break;
             }
-            if top + line_height >= scroll_top {
-                rows.push(self.original_line_number(Some(diff), original, index, metrics).absolute().top(px(top - scroll_top)).left_0().right_0());
-            }
-            top += line_height + added_below(index + 1);
+            start = end;
         }
         div()
             .w(px(metrics.line_numbers_width.max(5.)))
@@ -653,12 +733,6 @@ impl Workbench {
             .line_height(px(line_height))
             .children(rows)
     }
-}
-
-/// quickDiffWidget.ts fixes `ignoreTrimWhitespace` to false and `diffAlgorithm` to advanced-wasm.
-fn inline_diff(original: &OpenEditor, modified: &OpenEditor) -> diff::LinesDiff {
-    let options = diff::DiffOptions { max_computation_time_ms: 5000, ..Default::default() };
-    diff::compute_diff(&original.document().lines, &modified.document().lines, options)
 }
 
 #[cfg(test)]
@@ -718,23 +792,120 @@ mod tests {
         let (sender, _receiver) = std::sync::mpsc::channel();
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
-        workbench.update_in(cx, |workbench, window, cx| {
-            workbench.open_file(file.clone(), true, window, cx);
-            let mut quick_diffs = Vec::new();
-            for &(reference, text, kind, id) in originals {
-                let original = json!({ "scheme": "git", "path": file.to_string_lossy(), "query": format!("{{\"ref\":\"{reference}\"}}") });
-                workbench.try_open_document(&original, &Value::Null, &json!(text), false, cx).unwrap();
-                let (scheme, path) = crate::workbench::host_requests::uri_parts(&original).map(|(scheme, path)| (scheme.to_string(), path)).unwrap();
-                quick_diffs.push(QuickDiff { id: id.into(), label: "Git".into(), kind, original: crate::diff_editor::Side { scheme, path } });
-            }
-            let generation = Some(workbench.quick_diffs.generation);
-            let model = std::rc::Rc::downgrade(&workbench.editors.active().unwrap().model);
-            let entry = super::super::quick_diff::Entry { model, quick_diffs, generation, ..Default::default() };
-            workbench.quick_diffs.entries.insert(("file".into(), file.clone()), entry);
-            workbench.update_quick_diff(cx);
-        });
+        workbench.update_in(cx, |workbench, window, cx| open_with_originals(workbench, &file, originals, window, cx));
         cx.run_until_parked();
         (workbench, cx)
+    }
+
+    fn open_with_originals(workbench: &mut Workbench, file: &std::path::Path, originals: &[(&str, &str, QuickDiffKind, &str)], window: &mut Window, cx: &mut Context<Workbench>) {
+        workbench.open_file(file.to_path_buf(), true, window, cx);
+        let mut quick_diffs = Vec::new();
+        for &(reference, text, kind, id) in originals {
+            let original = json!({ "scheme": "git", "path": file.to_string_lossy(), "query": format!("{{\"ref\":\"{reference}\"}}") });
+            workbench.try_open_document(&original, &Value::Null, &json!(text), false, cx).unwrap();
+            let (scheme, path) = crate::workbench::host_requests::uri_parts(&original).map(|(scheme, path)| (scheme.to_string(), path)).unwrap();
+            quick_diffs.push(QuickDiff { id: id.into(), label: "Git".into(), kind, original: crate::diff_editor::Side { scheme, path } });
+        }
+        let generation = Some(workbench.quick_diffs.generation);
+        let model = std::rc::Rc::downgrade(&workbench.editors.active().unwrap().model);
+        let entry = super::super::quick_diff::Entry { model, quick_diffs, generation, ..Default::default() };
+        workbench.quick_diffs.entries.insert(("file".into(), file.to_path_buf()), entry);
+        workbench.update_quick_diff(cx);
+    }
+
+    /// quickDiffWidget.ts onDidChangeGutterAction: the hovered glyph's :before extends the hit area into the margin.
+    #[gpui::test]
+    fn quick_diff_glyph_expands_on_hover_and_opens_the_peek_on_click(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "glyph-hover", "one\nTWO\nthree\nnew\nfour\nfive\nseven", &[("", "zero\none\ntwo\nthree\nfour\nfive\nsix\nseven", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting("workbench.reduceMotion", json!("on"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (glyph, key) in [
+            ("quick-diff-glyph-0", "editorGutter.deletedBackground"),
+            ("quick-diff-glyph-1", "editorGutter.modifiedBackground"),
+            ("quick-diff-glyph-3", "editorGutter.addedBackground"),
+            ("quick-diff-glyph-5", "editorGutter.deletedBackground"),
+        ] {
+            let bounds = cx.debug_bounds(glyph).unwrap();
+            let color = workbench.read_with(cx, |workbench, _| gpui::Hsla::from(workbench.color(key)));
+            let expanded = |cx: &mut gpui::VisualTestContext| cx.update(|window, _| {
+                let probe = gpui::Bounds::new(point(bounds.left() - px(3.), bounds.top()), gpui::size(px(2.), bounds.size.height)).scale(window.scale_factor());
+                window.painted_quads().iter().any(|quad| quad.background == color.into() && quad.bounds.intersect(&quad.content_mask.bounds).intersects(&probe))
+            });
+            let extension = point(bounds.left() - px(2.), bounds.center().y);
+            cx.simulate_mouse_move(extension, None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(!expanded(cx), "{glyph} should start with a narrow hit area");
+            cx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(expanded(cx), "{glyph} should extend past the left edge");
+            cx.simulate_mouse_move(extension, None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(expanded(cx), "{glyph} should stay expanded over its wider bar");
+            cx.simulate_mouse_move(point(bounds.left() - px(4.), bounds.center().y), None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(!expanded(cx), "{glyph} should retract on leave");
+        }
+        for action in ["none", "diff"] {
+            workbench.update(cx, |workbench, cx| {
+                workbench.update_setting("scm.diffDecorationsGutterAction", json!(action));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let glyph = cx.debug_bounds("quick-diff-glyph-1").unwrap();
+            cx.simulate_mouse_move(glyph.center(), None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(workbench.read_with(cx, |workbench, _| workbench.quick_diffs.hovered_glyph.is_some()), action == "diff");
+            let target = if action == "diff" { point(glyph.left() - px(2.), glyph.center().y) } else { glyph.center() };
+            cx.simulate_click(target, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(workbench.read_with(cx, |workbench, _| workbench.quick_diffs.widget.is_some()), action == "diff");
+            cx.simulate_mouse_move(point(px(0.), px(0.)), None, gpui::Modifiers::none());
+        }
+    }
+
+    /// quickDiffDecorator.ts: both patterns fill the wider :before, even when the gutter is narrower than one pixel.
+    #[gpui::test]
+    fn quick_diff_subpixel_patterns_paint_six_clipped_columns_on_hover(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "pattern-hover", "one\nTWO\nthree\nnew\nfour", &[("", "one\ntwo\nthree\nfour", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        cx.simulate_scale_factor_change(2.);
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting("workbench.reduceMotion", json!("on"));
+            workbench.update_setting("scm.diffDecorationsGutterWidth", json!(0.5));
+            workbench.update_setting("scm.diffDecorationsGutterPattern", json!({"added": true, "modified": true}));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (glyph, key) in [("quick-diff-glyph-1", "editorGutter.modifiedBackground"), ("quick-diff-glyph-3", "editorGutter.addedBackground")] {
+            let idle = cx.debug_bounds(glyph).unwrap();
+            assert_eq!(idle.size.width, px(0.5));
+            cx.simulate_mouse_move(idle.center(), None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            let color = workbench.read_with(cx, |workbench, _| gpui::Hsla::from(workbench.color(key)));
+            cx.update(|window, _| {
+                let scale = window.scale_factor();
+                let bar = gpui::Bounds::new(point(idle.left() - px(3.), idle.top()), gpui::size(px(6.), idle.size.height));
+                let mask = bar.scale(scale);
+                // At a 0.5px period every pixel center samples the foreground.
+                let mut painted: Vec<_> = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| q.content_mask.bounds == mask && q.background == color.into())
+                    .map(|q| q.bounds)
+                    .collect();
+                painted.sort_by_key(|bounds| (bounds.top(), bounds.left()));
+                let mut expected = Vec::new();
+                for y in 0..f32::from(bar.size.height).ceil() as usize {
+                    for x in 0..6 {
+                        let origin = bar.origin + point(px(x as f32), px(y as f32));
+                        expected.push(gpui::Bounds::new(origin, gpui::size(px(1.), px(1.))).scale(scale));
+                    }
+                }
+                assert_eq!(painted, expected, "{glyph}");
+            });
+        }
     }
 
     /// quickDiffModel.ts `_diffDelayer`: a diff waits 200 ms after the last edit; until then the changes move with the
@@ -798,6 +969,59 @@ mod tests {
         assert_eq!(drawn(cx), 0);
     }
 
+    fn markdown_over_quick_diff<'a>(cx: &'a mut gpui::TestAppContext, name: &str, value: &str) -> (gpui::Entity<Workbench>, gpui::Point<gpui::Pixels>, &'a mut gpui::VisualTestContext) {
+        use crate::workbench::hover::{HoverContent, HoverOptions};
+
+        let (workbench, cx) = quick_diff_window(cx, name, "one\nTWO\nthree", &[("", "one\ntwo\nthree", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let marker = workbench.read_with(cx, |workbench, _| workbench.painted_hover_bounds(&"quick-diff-glyph-hover-1".into()).unwrap().center());
+        let target = gpui::Bounds::new(marker - point(px(60.), px(11.)), gpui::size(px(20.), px(22.)));
+        let content = HoverContent::Markdown(json!({ "value": value }));
+        workbench.update_in(cx, |workbench, window, cx| workbench.show_managed_hover("commit", content, HoverOptions::history_item(), target, window, cx));
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                drop(window.draw(cx));
+            });
+        }
+        workbench.read_with(cx, |workbench, _| assert_eq!(workbench.hovers.shown_text(), Some(value)));
+        cx.simulate_mouse_move(marker, None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        (workbench, marker, cx)
+    }
+
+    /// hoverWidget.ts tracks the pointer over a linked commit hover, even where it covers the editor gutter.
+    #[gpui::test]
+    fn a_history_item_hover_keeps_the_quick_diff_marker_under_it_inactive(cx: &mut gpui::TestAppContext) {
+        let (workbench, _, cx) = markdown_over_quick_diff(cx, "history-hover", "Commit details\n\n[abc1234](command:git.viewCommit)");
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            let shown = workbench.hovers.shown_text();
+            assert!(shown.is_some_and(|text| text.contains("abc1234")), "expected the commit hover, got {shown:?}");
+            assert!(workbench.hovers.mouse_in_hover);
+            assert!(workbench.quick_diffs.hovered_glyph.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn an_html_link_in_markdown_keeps_the_quick_diff_marker_inactive(cx: &mut gpui::TestAppContext) {
+        let (workbench, _, cx) = markdown_over_quick_diff(cx, "html-hover", "Commit details\n\n<a href=\"https://example.com\">abc1234</a>");
+        workbench.read_with(cx, |workbench, _| {
+            assert!(workbench.hovers.mouse_in_hover);
+            assert!(workbench.quick_diffs.hovered_glyph.is_none());
+        });
+    }
+
+    /// hoverWidget.ts defaults to hideOnHover for Markdown without a link.
+    #[gpui::test]
+    fn markdown_without_links_lets_the_quick_diff_marker_receive_clicks(cx: &mut gpui::TestAppContext) {
+        let (workbench, marker, cx) = markdown_over_quick_diff(cx, "unlinked-hover", "Commit details\n\n**abc1234**");
+        assert!(workbench.read_with(cx, |workbench, _| workbench.quick_diffs.hovered_glyph.is_some()));
+        cx.simulate_click(marker, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.quick_diffs.widget.is_some()));
+    }
+
     #[gpui::test]
     fn quick_diff_peek_shows_next_changes_and_closes(cx: &mut gpui::TestAppContext) {
         // The index (primary) has the staged `TWO`; HEAD (secondary) still has `two`. Both have `eight`.
@@ -831,6 +1055,28 @@ mod tests {
         // From line 8 the only visible earlier change is hidden, so it falls back to the last change, as upstream.
         assert_eq!(run("workbench.action.editor.previousChange", cx), None);
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection().head.line), 7);
+    }
+
+    /// quickDiffWidget.ts follows its own `QuickDiffModel`: the late diff of another file leaves the peek and the cursor.
+    #[gpui::test]
+    fn the_diff_of_one_file_leaves_the_peek_of_another(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "two-files", "one\ntwo\nTHREE", &[("", "one\ntwo\nthree", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let first = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
+        let second = first.with_file_name("b.txt");
+        std::fs::write(&second, "a\nB\nc\nD").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.editors.active_mut().unwrap().type_text("zero\n").unwrap();
+            workbench.update_quick_diff(cx);
+            open_with_originals(workbench, &second, &[("", "a\nb\nc\nd", QuickDiffKind::Primary, "git.quickDiffProvider")], window, cx);
+        });
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.dirtydiff.next", Vec::new(), window, cx)));
+        let peek = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.quick_diffs.widget.as_ref().map(|widget| widget.index), workbench.editors.active().unwrap().selection().head.line));
+        let changes = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diffs.entries[&("file".to_string(), first.clone())].changes.len());
+        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 1));
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 2), "the first file has its new diff, the second its peek");
     }
 
     /// quickDiffWidget.ts `_fillBody`: the body is an inline diff editor of the file's own model, the deleted lines in
@@ -871,6 +1117,121 @@ mod tests {
         assert_ne!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().model_id), embedded);
         run("closeQuickDiff", cx);
         assert!(workbench.read_with(cx, |workbench, _| workbench.editors.peek_editor(PeekOwner::QuickDiff).is_none()));
+    }
+
+    /// viewLayout.ts `_computeContentWidth` counts the `minWidthInPx` renderLines.ts gives the zone of the deleted
+    /// lines: the embedded editor scrolls to the end of a deleted line longer than all of its own (rscode#1297).
+    #[gpui::test]
+    fn the_quick_diff_peek_scrolls_to_the_end_of_a_long_deleted_line(cx: &mut gpui::TestAppContext) {
+        let original = format!("one\n{}\nthree", "d".repeat(300));
+        let (workbench, cx) = quick_diff_window(cx, "deleted-end", "one\nTWO\nthree", &[("", &original, QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let run = |command: &'static str, args: Vec<Value>, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, args, window, cx)));
+            cx.run_until_parked();
+        };
+        let columns = |cx: &mut gpui::VisualTestContext| {
+            workbench.read_with(cx, |workbench, _| {
+                let embedded = workbench.editors.peek_editor(PeekOwner::QuickDiff).expect("the peek is shown");
+                let viewport = workbench.code_editor_viewport(embedded.model_id);
+                embedded.scroll_width(viewport) / viewport.char_width
+            })
+        };
+        run("editor.action.dirtydiff.next", Vec::new(), cx);
+        assert_eq!(columns(cx).round(), 304., "300 columns and `scrollBeyondLastColumn`");
+        run("toggleQuickDiffWidgetFocus", Vec::new(), cx);
+        run("cursorTop", Vec::new(), cx);
+        // An edit in the changed line leaves the changes as they were (`refresh_quick_diff_editor`), one above them does not.
+        for (moved, lines) in [("cursorDown", "one\nxTWO\nthree"), ("cursorTop", "xone\nxTWO\nthree")] {
+            run(moved, Vec::new(), cx);
+            run("type", vec![json!({ "text": "x" })], cx);
+            cx.executor().advance_clock(std::time::Duration::from_millis(200));
+            cx.run_until_parked();
+            assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.peek_editor(PeekOwner::QuickDiff).map(|peek| peek.document().lines.join("\n"))).as_deref(), Some(lines), "the peek stays and shows the edit");
+            assert_eq!(columns(cx).round(), 304., "after {moved} and its edit");
+        }
+    }
+
+    #[gpui::test]
+    fn quick_diff_draws_the_middle_of_a_tall_deletion_after_an_earlier_change(cx: &mut gpui::TestAppContext) {
+        let original = format!("old\none\ntwo\nthree\nhead\n{}tail", "removed\n".repeat(4096));
+        let (workbench, cx) = quick_diff_window(cx, "peek-deleted-middle", "new\none\ntwo\nthree\nhead\ntail", &[("", &original, QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        for command in ["editor.action.dirtydiff.next", "toggleQuickDiffWidgetFocus"] {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+            cx.run_until_parked();
+        }
+        workbench.update(cx, |workbench, cx| {
+            let embedded = workbench.editors.peek_editor(PeekOwner::QuickDiff).unwrap().model_id;
+            let viewport = workbench.code_editor_viewport(embedded);
+            let editor = workbench.editors.active_mut().unwrap();
+            assert_eq!(editor.model_id, embedded);
+            editor.set_scroll(2000. * viewport.line_height, 0., viewport);
+            workbench.editor_scrolled(cx);
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-deleted-line-2001").is_some());
+        assert!(cx.debug_bounds("diff-original-number-2001").is_some());
+        assert!(cx.debug_bounds("diff-deleted-line-6").is_none());
+    }
+
+    #[gpui::test]
+    fn quick_diff_navigation_keeps_the_worker_result_until_the_tab_size_changes(cx: &mut gpui::TestAppContext) {
+        let originals = [("", "one\n\tdd\nthree\nfour\nfive\nsix\nseven\nx", QuickDiffKind::Primary, "git.quickDiffProvider")];
+        let (workbench, cx) = quick_diff_window(cx, "peek-width-cache", "one\nTWO\nthree\nfour\nfive\nsix\nseven\nEIGHT", &originals);
+        let next = |cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.dirtydiff.next", Vec::new(), window, cx)));
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| workbench.quick_diffs.widget.as_ref().unwrap().diff.clone().unwrap())
+        };
+        let first = next(cx);
+        assert_eq!(first.deleted_columns, 10.);
+        let second = next(cx);
+        assert!(Arc::ptr_eq(&first, &second), "navigating the same provider reuses the inline diff");
+        workbench.update(cx, |workbench, cx| {
+            workbench.editors.active_mut().unwrap().document_mut().indentation.tab_size = 8;
+            workbench.update_quick_diff(cx);
+            let widget = workbench.quick_diffs.widget.as_ref().unwrap();
+            assert!(widget.pending.is_some());
+            assert!(Arc::ptr_eq(&first, widget.diff.as_ref().unwrap()));
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            let widget = workbench.quick_diffs.widget.as_ref().unwrap();
+            let updated = widget.diff.as_ref().unwrap();
+            assert_eq!(updated.versions, first.versions);
+            assert_eq!(updated.deleted_columns, 14.);
+            assert!(widget.pending.is_none());
+            assert_eq!(widget.deleted_zones.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn switching_quick_diff_providers_rejects_a_late_result_with_the_same_versions(cx: &mut gpui::TestAppContext) {
+        let wide = format!("one\n{}\nthree", "x".repeat(300));
+        let modified = "one\nTWO\nthree";
+        let originals = [("", wide.as_str(), QuickDiffKind::Primary, "git.quickDiffProvider"), ("HEAD", "one\nshort\nthree", QuickDiffKind::Secondary, "git.secondaryQuickDiffProvider")];
+        let (workbench, cx) = quick_diff_window(cx, "peek-width-provider", modified, &originals);
+        workbench.update(cx, |workbench, cx| {
+            let changes = workbench.quick_diff_changes(workbench.editors.pane_editor().unwrap());
+            let index = |provider| changes.iter().position(|change| change.provider == provider).unwrap();
+            let (primary, secondary) = (index(0), index(1));
+            workbench.show_quick_diff_change(primary, true, cx);
+            let first = workbench.quick_diffs.widget.as_ref().unwrap().source;
+            workbench.show_quick_diff_change(secondary, false, cx);
+            let next = workbench.quick_diffs.widget.as_ref().unwrap().source;
+            assert_ne!(first.original_id, next.original_id);
+            assert_eq!(first.versions, next.versions);
+            let late = ComputedDiff::of(&wide, modified, first.versions, diff::DiffOptions::default(), first.tab_size);
+            workbench.quick_diff_editor_computed(first, late, cx);
+            let widget = workbench.quick_diffs.widget.as_ref().unwrap();
+            assert!(widget.pending.is_some() && widget.diff.is_none() && widget.deleted_zones.is_empty());
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            let widget = workbench.quick_diffs.widget.as_ref().unwrap();
+            assert_eq!(widget.diff.as_ref().unwrap().deleted_columns, 9.);
+            assert_eq!(widget.deleted_zones.len(), 1);
+        });
     }
 
     /// #349944: quickDiffWidget.ts `_fillBody` no longer pins `verticalScrollbarSize` to 14, the embedded diff editor

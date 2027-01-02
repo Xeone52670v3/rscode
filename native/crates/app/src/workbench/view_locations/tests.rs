@@ -368,6 +368,8 @@ fn a_header_dropped_on_another_container_takes_the_drop_position(cx: &mut TestAp
     cx.run_until_parked();
     assert_eq!(explorer_panes(&workbench, cx), [crate::workbench::view_panes::EMPTY_VIEW, TIMELINE_VIEW, OUTLINE_VIEW, MARKERS_VIEW_ID]);
     assert!(workbench.read_with(cx, |workbench, _| workbench.generated_containers().is_empty() && !workbench.generated_panes.contains_key(container)));
+    // The last frame's hover probe can still report the pointer leaving the removed container.
+    workbench.update(cx, |workbench, cx| workbench.set_pane_hover(pane_container(container), OUTLINE_VIEW, false, cx));
 }
 
 #[gpui::test]
@@ -569,7 +571,7 @@ fn a_moved_container_tab_shows_its_progress_badge(cx: &mut TestAppContext) {
     let extensions = crate::workbench::extensions_view::VIEWLET_ID;
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.execute_command(&format!("moveViewContainerTo{}", location_code(Part::Panel)), vec![json!(extensions)], window, cx));
-        workbench.start_activity_progress(1, &json!(5), None, None, window, cx);
+        workbench.start_activity_progress(1, &json!(5), None, None, cx);
     });
     cx.executor().advance_clock(std::time::Duration::from_millis(400));
     cx.run_until_parked();

@@ -227,7 +227,7 @@ impl Workbench {
             .child(measure);
         let answer = self.inspect_tokens.semantic.as_ref().filter(|request| request.position == position).and_then(|request| request.answer.as_ref());
         let widget = match answer {
-            None => widget.child("Loading..."),
+            None => widget.child(crate::nls::localize_key(Some("vs/workbench/contrib/codeEditor/browser/inspectEditorTokens/inspectEditorTokens#inspectTMScopesWidget.loading"), "Loading...").into_owned()),
             Some((semantic, textmate)) => match inspect(&editor.document(), position, &self.theme, semantic.as_ref(), textmate.clone()) {
                 None => widget.child("No grammar or semantic tokens available."),
                 Some(inspection) => widget.children(self.inspection_content(inspection, window)),

@@ -3,6 +3,7 @@
 //! of notificationsCommands.ts, over the model of notifications.rs.
 
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
@@ -30,23 +31,17 @@ pub(super) const NEVER_SHOW_AGAIN_COMMAND: &str = "workbench.notification.neverS
 
 /// `NotificationsToasts.MAX_WIDTH`; the center has the same width.
 const WIDTH: f32 = 450.;
-/// `COMPACT_NOTIFICATION_ROW_HEIGHT`, the row height the workbench sets.
-const ROW_HEIGHT: f32 = 34.;
+/// notificationsViewer.ts, switched live by ModernUIContribution.applyNotificationRowHeight.
+const DEFAULT_NOTIFICATION_ROW_HEIGHT: f32 = 42.;
+const COMPACT_NOTIFICATION_ROW_HEIGHT: f32 = 34.;
 const LINE_HEIGHT: f32 = 22.;
 const MAX_TOASTS: usize = 3;
 /// `SPAM_PROTECTION`: at most 3 toasts per 800ms.
 const SPAM_INTERVAL: Duration = Duration::from_millis(800);
 const SPAM_LIMIT: usize = 3;
-/// The 1.147 floating layout: the toasts end 4px above the status bar, the center 8px.
-const TOASTS_OFFSET: f32 = 4.;
-const CENTER_OFFSET: f32 = 8.;
 /// window.ts `DEFAULT_CUSTOM_TITLEBAR_HEIGHT`.
 const TITLE_BAR_HEIGHT: f32 = 35.;
 const CENTER_HEADER_HEIGHT: f32 = 35.;
-/// The center's 8px corners inside its 1px border, which clip its header and rows.
-const CENTER_INNER_RADIUS: f32 = 7.;
-/// The status bar's 28px, its 24px items and 2px padding.
-const STATUS_BAR_HEIGHT: f32 = 28.;
 /// `NotificationsCenter.MAX_DIMENSIONS` height.
 const CENTER_MAX_HEIGHT: f32 = 400.;
 const GLOBAL_FILTER_KEY: &str = "notifications.doNotDisturbMode";
@@ -57,10 +52,16 @@ const SOURCE_FILTER_KEY: &str = "notifications.perSourceDoNotDisturbMode";
 pub(crate) struct NotificationsUi {
     pub model: Notifications,
     pub center_visible: bool,
+    /// The one list GPUI draws, in its window's coordinates, for native children underneath.
+    pub(super) overlay: Rc<crate::webview::Overlay>,
     /// Newest first; a toast past `MAX_TOASTS` waits hidden until one above it goes.
     toasts: Vec<Toast>,
+    /// Prefix that fits the viewport. Hidden entries stay in the center and can reappear after resize.
+    shown: usize,
     /// Added since the last render, newest last; the render turns them into toasts.
     new_toasts: Vec<u64>,
+    /// Bumped by every notification added or replaced, so a caller can tell the model changed under it.
+    generation: u64,
     recent_toasts: VecDeque<Instant>,
     /// `newNotificationsCount` of notificationsStatus.ts.
     unread: usize,
@@ -71,7 +72,10 @@ pub(crate) struct NotificationsUi {
     pub(super) focused: Option<u64>,
     hovered: Option<u64>,
     pub(super) focus: FocusHandle,
-    purge: Option<Task<()>>,
+    /// The active webview editor eligible to regain focus when the list closes.
+    pub(super) webview_to_return: Option<super::webview_panels::NotificationWebview>,
+    /// One wake-up for the earliest deadline, shared across animation frames.
+    purge: Option<(Instant, Task<()>)>,
     /// The open dropdown's items, command and arguments, run by the `_notifications.menuItem.<index>` commands.
     menu_items: Vec<(String, Vec<Value>)>,
     menu_slots: usize,
@@ -97,8 +101,11 @@ impl NotificationsUi {
         NotificationsUi {
             model: Notifications::default(),
             center_visible: false,
+            overlay: Rc::default(),
             toasts: Vec::new(),
+            shown: 0,
             new_toasts: Vec::new(),
+            generation: 0,
             recent_toasts: VecDeque::new(),
             unread: 0,
             sources: Vec::new(),
@@ -106,6 +113,7 @@ impl NotificationsUi {
             focused: None,
             hovered: None,
             focus: cx.focus_handle(),
+            webview_to_return: None,
             purge: None,
             menu_items: Vec::new(),
             menu_slots: 0,
@@ -114,11 +122,23 @@ impl NotificationsUi {
     }
 
     pub fn toasts_visible(&self) -> bool {
-        !self.toasts.is_empty()
+        self.shown != 0 && !self.toasts.is_empty()
     }
 
     pub fn toast_shown(&self, key: u64) -> bool {
-        self.toasts.iter().take(MAX_TOASTS).any(|toast| toast.key == key)
+        self.toasts.iter().take(self.shown).any(|toast| toast.key == key)
+    }
+
+    fn clear_toasts(&mut self) {
+        self.toasts.clear();
+        self.shown = 0;
+        self.new_toasts.clear();
+        self.hovered = None;
+        self.purge = None;
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -247,6 +267,7 @@ impl Workbench {
             }
         }
         let added = ui.model.add(notification)?;
+        ui.generation = ui.generation.wrapping_add(1);
         if let Some(replaced) = added.replaced {
             ui.toasts.retain(|toast| toast.key != replaced.key);
             if let Some(reply) = ui.replies.remove(&replaced.key) {
@@ -300,7 +321,6 @@ impl Workbench {
         if !ui.center_visible && ui.unread > 0 {
             ui.unread -= 1;
         }
-        let had_focus = ui.focus.is_focused(window);
         ui.new_toasts.retain(|toast| *toast != key);
         if let Some(index) = ui.toasts.iter().position(|toast| toast.key == key) {
             ui.toasts.remove(index);
@@ -316,10 +336,8 @@ impl Workbench {
                 ui.center_visible = false;
             }
         }
-        let center_or_toasts = ui.center_visible || !ui.toasts.is_empty();
-        if had_focus && !center_or_toasts {
-            ui.focused = None;
-            window.focus(&self.editor_focus, cx);
+        if !ui.center_visible && ui.toasts.is_empty() && ui.new_toasts.is_empty() {
+            self.return_notification_focus(window, cx);
         }
         cx.notify();
     }
@@ -352,13 +370,39 @@ impl Workbench {
         }
     }
 
+    fn focus_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.notifications.focus.is_focused(window) {
+            self.notifications.webview_to_return = self.borrow_notification_webview(window, cx);
+            window.focus(&self.notifications.focus, cx);
+        }
+    }
+
+    /// notificationsCenter.ts and notificationsToasts.ts return focus to the editor group only when
+    /// the list still owns it. A native page has its own keyboard, separate from the text editor's.
+    fn return_notification_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications.focused = None;
+        let previous = self.notifications.webview_to_return.take();
+        if !self.notifications.focus.is_focused(window) {
+            return;
+        }
+        // focus_group can activate a different window. Dismissal may only target the current one.
+        if !window.is_window_active() || !window.is_visible() || self.auxiliary_part_of_window(window) != self.auxiliary_windows.active()
+            || self.group_window(self.editors.id) != Some(window.window_handle())
+        {
+            window.blur(cx);
+        } else if !self.restore_notification_webview(previous, window, cx) {
+            window.focus(&self.editor_focus, cx);
+        }
+    }
+
     fn show_notifications_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hide_toasts(window, cx);
         let ui = &mut self.notifications;
+        // Transfer a focused toast to the center without briefly focusing the page in between.
+        ui.clear_toasts();
         ui.center_visible = true;
         ui.unread = 0;
         ui.focused = ui.model.items.first().map(|item| item.key);
-        window.focus(&ui.focus, cx);
+        self.focus_notifications(window, cx);
         cx.notify();
     }
 
@@ -369,10 +413,7 @@ impl Workbench {
         }
         ui.center_visible = false;
         ui.unread = 0;
-        if ui.focus.is_focused(window) {
-            ui.focused = None;
-            window.focus(&self.editor_focus, cx);
-        }
+        self.return_notification_focus(window, cx);
         cx.notify();
     }
 
@@ -388,23 +429,20 @@ impl Workbench {
     /// `NotificationsToasts.hide`: every toast goes; the notifications stay in the center.
     fn hide_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &mut self.notifications;
-        let had_focus = ui.focus.is_focused(window) && !ui.center_visible;
-        ui.toasts.clear();
-        ui.new_toasts.clear();
-        if had_focus {
-            ui.focused = None;
-            window.focus(&self.editor_focus, cx);
+        ui.clear_toasts();
+        if !ui.center_visible {
+            self.return_notification_focus(window, cx);
         }
         cx.notify();
     }
 
     fn focus_toast(&mut self, pick: impl Fn(&[u64], Option<usize>) -> Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &mut self.notifications;
-        let visible: Vec<u64> = ui.toasts.iter().take(MAX_TOASTS).map(|toast| toast.key).collect();
+        let visible: Vec<u64> = ui.toasts.iter().take(ui.shown).map(|toast| toast.key).collect();
         let index = ui.focused.and_then(|key| visible.iter().position(|toast| *toast == key));
         let Some(key) = pick(&visible, index) else { return };
         ui.focused = Some(key);
-        window.focus(&ui.focus, cx);
+        self.focus_notifications(window, cx);
         cx.notify();
     }
 
@@ -462,15 +500,18 @@ impl Workbench {
     /// Turns new notifications into toasts and removes the toasts whose timeout ended (`purgeNotification`):
     /// never a sticky one, the focused one or the one under the pointer.
     fn sync_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        let active = window.is_window_active();
         let ui = &mut self.notifications;
+        if ui.new_toasts.is_empty() && ui.toasts.is_empty() {
+            ui.purge = None;
+            return;
+        }
+        let now = cx.background_executor().now();
+        let active = window.is_window_active();
         for key in std::mem::take(&mut ui.new_toasts) {
             let Some(item) = ui.model.item(key) else { continue };
             ui.toasts.insert(0, Toast { key, timer: PurgeTimer::Running(now + purge_timeout(item.severity)) });
         }
         let focused = ui.focus.is_focused(window).then_some(ui.focused).flatten();
-        let mut removed = false;
         let model = &ui.model;
         ui.toasts.retain_mut(|toast| {
             let Some(item) = model.item(toast.key) else { return false };
@@ -480,58 +521,107 @@ impl Workbench {
                     toast.timer = timer;
                     true
                 }
-                None => {
-                    removed = true;
-                    false
-                }
+                None => false,
             }
         });
-        if removed && ui.toasts.is_empty() && ui.focus.is_focused(window) && !ui.center_visible {
-            ui.focused = None;
-            window.focus(&self.editor_focus, cx);
-        }
         let next = ui.toasts.iter().filter_map(|toast| match toast.timer {
             PurgeTimer::Running(deadline) => Some(deadline),
             PurgeTimer::WaitingForFocus => None,
         }).min();
-        ui.purge = next.map(|deadline| {
-            cx.spawn(async move |workbench, cx| {
-                cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
-                let _ = workbench.update(cx, |_, cx| cx.notify());
-            })
-        });
+        if ui.purge.as_ref().map(|(deadline, _)| *deadline) != next {
+            ui.purge = next.map(|deadline| {
+                let timer = cx.background_executor().timer(deadline.saturating_duration_since(now));
+                let task = cx.spawn(async move |workbench, cx| {
+                    timer.await;
+                    let _ = workbench.update(cx, |workbench, cx| {
+                        workbench.notifications.purge = None;
+                        cx.notify();
+                    });
+                });
+                (deadline, task)
+            });
+        }
     }
 
     /// The toasts above the status bar, newest on top, and the center when it shows.
     pub(super) fn notifications_widget(&mut self, viewport: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.sync_toasts(window, cx);
+        let Some(list) = self.notification_list(viewport, window, cx) else {
+            self.notifications.overlay.set(window, None, cx);
+            if self.notifications.focused.is_some() || self.notifications.focus.is_focused(window) {
+                self.return_notification_focus(window, cx);
+            }
+            return None;
+        };
+        if crate::webview::DRAWN_BY_GPUI && !cfg!(test) {
+            return Some(list);
+        }
+        // Use the laid-out list, including its position, margins and expanded rows. A passive toast must
+        // leave the page and its keyboard in place, even when it overlaps a native child (rscode#1489).
+        let overlay = self.notifications.overlay.clone();
+        Some(div().absolute().inset_0().child(list).on_children_prepainted(move |bounds, window, cx| {
+            overlay.set(window, bounds.first().copied(), cx);
+        }).into_any_element())
+    }
+
+    fn notification_list(&mut self, viewport: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let position = self.notifications_position();
+        let modern = self.modern_ui();
+        let radius = if modern { 8. } else { 4. };
         if self.notifications.center_visible {
             let center = self.notifications_center(viewport, window, cx);
-            return Some(place(center, position, CENTER_OFFSET, self.is_status_bar_visible()).into_any_element());
+            return Some(self.place_notifications(center, position, false, window).into_any_element());
         }
         if self.notifications.toasts.is_empty() {
+            self.notifications.shown = 0;
             return None;
         }
-        let keys: Vec<u64> = self.notifications.toasts.iter().take(MAX_TOASTS).map(|toast| toast.key).collect();
-        let last = keys.len() - 1;
+        // notificationsToasts.ts layoutContainer gives one toast the full height and a stack
+        // 61.8% of it. The two borders and the outer margins must fit as well as the content.
+        let available = self.notifications_available_height(viewport, window);
+        let mut visible = [(0, 0.); MAX_TOASTS];
+        let mut count = 0;
+        let mut used = 0.;
+        for toast in self.notifications.toasts.iter().take(MAX_TOASTS) {
+            let Some(item) = self.notifications.model.item(toast.key) else { break };
+            let row = self.notification_height(item, window);
+            used += row + 2. + if modern && count != 0 { 4. } else { 8. };
+            let limit = if count == 0 { available } else { (available * 0.618).round() };
+            if used > limit {
+                break;
+            }
+            visible[count] = (toast.key, row);
+            count += 1;
+        }
+        let ui = &mut self.notifications;
+        ui.shown = count;
+        if ui.hovered.is_some_and(|key| !ui.toast_shown(key)) {
+            ui.hovered = None;
+        }
+        if ui.focused.is_some_and(|key| !ui.toast_shown(key)) {
+            ui.focused = count.checked_sub(1).map(|index| visible[index].0);
+        }
+        // The wrapper returns focus to the previous native page or editor
+        // whenever no list is drawn, including a resize below one toast.
+        let last = count.checked_sub(1)?;
         let animate = !self.is_motion_reduced();
-        let toasts = keys.into_iter().enumerate().filter_map(|(index, key)| {
+        let toasts = visible.into_iter().take(count).enumerate().filter_map(|(index, (key, row))| {
             let item = self.notifications.model.item(key)?.clone();
-            let height = self.notification_height(&item, window) + 2.;
-            let toast = self.notification_row(&item, false, false, window, cx);
+            let height = row + 2.;
+            let toast = self.notification_row(&item, row, false, false, window, cx);
             let hovered_key = key;
             let element = div()
                     .id(("notification-toast", key))
+                    .debug_selector(move || format!("notification-toast-{key}"))
                     .mx(px(4.))
                     .mt(px(4.))
-                    .when(index == last, |toast| toast.mb(px(4.)))
+                    .when(!modern || index == last, |toast| toast.mb(px(4.)))
                     .w(px(WIDTH + 2.))
                     .border_1()
                     .border_color(self.color("notificationToast.border"))
-                    .rounded(px(8.))
+                    .rounded(px(radius))
                     .relative()
-                    .child(self.frosted_glass("notifications.background", 8.))
+                    .child(self.frosted_glass("notifications.background", radius))
                     .shadow(vec![shadow()])
                     .overflow_hidden()
                     .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| {
@@ -568,8 +658,11 @@ impl Workbench {
             .flex_col()
             .occlude()
             .track_focus(&self.notifications.focus)
+            // Rows explicitly borrow focus on a left press. The 4px gaps and margins have no row to
+            // focus, so suppress track_focus's automatic focus transfer for unhandled presses.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .children(toasts);
-        Some(place(container, position, TOASTS_OFFSET, self.is_status_bar_visible()).into_any_element())
+        Some(self.place_notifications(container, position, true, window).into_any_element())
     }
 
     /// `getNotificationsPosition`.
@@ -581,9 +674,19 @@ impl Workbench {
         }
     }
 
+    /// notificationsCenter.ts layout and notificationsToasts.ts getMaxDimensions
+    /// reserve 22px for each visible bar even in Modern UI, plus 12px at each end.
+    fn notifications_available_height(&self, viewport: Size<Pixels>, window: &Window) -> f32 {
+        let status = if self.is_status_bar_visible() { 22. } else { 0. };
+        let title = if self.shows_custom_title_bar(window) { 22. } else { 0. };
+        (f32::from(viewport.height) - status - title - 24.).max(0.)
+    }
+
     fn notifications_center(&mut self, viewport: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let items = self.notifications.model.items.clone();
-        let available = f32::from(viewport.height) - STATUS_BAR_HEIGHT - TITLE_BAR_HEIGHT - 24. - CENTER_HEADER_HEIGHT;
+        let modern = self.modern_ui();
+        let radius = if modern { 8. } else { 4. };
+        let available = (self.notifications_available_height(viewport, window) - CENTER_HEADER_HEIGHT).max(0.);
         let top_right = self.notifications_position() == Position::TopRight;
         let list_height: f32 = items.iter().map(|item| self.notification_height(item, window)).sum::<f32>().min(CENTER_MAX_HEIGHT.min(available));
         // notificationsCenter.ts "No new notifications", which Modern UI's fontRamp.css shows `text-transform: capitalize`.
@@ -596,13 +699,13 @@ impl Workbench {
         let header = div()
             .h(px(CENTER_HEADER_HEIGHT))
             .pl(px(8.))
-            .pr(px(2.))
+            .pr(px(if modern { 2. } else { 5. }))
             .flex()
             .items_center()
             .bg(self.color("notificationCenterHeader.background"))
-            // The center clips its content to its 7px inner corners (overflow hidden); GPUI clips to rectangles only.
-            .rounded_t(px(CENTER_INNER_RADIUS))
-            .when(items.is_empty(), |header| header.rounded_b(px(CENTER_INNER_RADIUS)))
+            // Clip the header and last row inside the center's 1px border. GPUI clips to rectangles only.
+            .rounded_t(px(radius - 1.))
+            .when(items.is_empty(), |header| header.rounded_b(px(radius - 1.)))
             .when_some(self.theme.color("notificationCenterHeader.foreground"), |header, color| header.text_color(color))
             .child(div().flex_1().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(title.into_owned()))
             .child(self.notification_toolbar_button(
@@ -638,52 +741,62 @@ impl Workbench {
         let focused = self.notifications.focus.is_focused(window).then_some(self.notifications.focused).flatten();
         // notificationsList.css: every row but the last has a bottom border inside its height.
         let rows = items.iter().enumerate().map(|(index, item)| {
-            let row = self.notification_row(item, true, focused == Some(item.key), window, cx);
+            let height = self.notification_height(item, window);
+            let row = self.notification_row(item, height, true, focused == Some(item.key), window, cx);
             row.when(index + 1 < items.len(), |row| row.border_b_1().border_color(self.color("notifications.border")))
-                .when(index + 1 == items.len(), |row| row.rounded_b(px(CENTER_INNER_RADIUS)))
+                .when(index + 1 == items.len(), |row| row.rounded_b(px(radius - 1.)))
         }).collect::<Vec<_>>();
         div()
             .id("notifications-center")
+            .debug_selector(|| "notifications-center".into())
             .w(px(WIDTH + 2.))
             .border_1()
             .border_color(self.color("notificationCenter.border"))
-            .rounded(px(8.))
+            .rounded(px(radius))
             .overflow_hidden()
             .shadow(vec![shadow()])
             .relative()
-            .child(self.frosted_glass("notifications.background", 8.))
+            .child(self.frosted_glass("notifications.background", radius))
             .text_color(self.color("notifications.foreground"))
             .occlude()
             .role(gpui::Role::List)
             .aria_label(crate::nls::localize_key(Some("vs/workbench/browser/parts/notifications/notificationsList#notificationsList"), "Notifications List").into_owned())
             .track_focus(&self.notifications.focus)
+            // Only a row press borrows focus. A press on the header must not revive an old page's return.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .child(header)
             .child(self.scrollable("notifications-center-list", None, div().id("notifications-center-list").children(rows), cx).h(px(list_height)))
     }
 
+    fn notification_row_height(&self) -> f32 {
+        if self.modern_ui() { COMPACT_NOTIFICATION_ROW_HEIGHT } else { DEFAULT_NOTIFICATION_ROW_HEIGHT }
+    }
+
     /// `NotificationsListDelegate.getHeight`: a row, plus the message's extra lines and the details row when expanded.
     fn notification_height(&self, item: &Item, window: &Window) -> f32 {
+        let row_height = self.notification_row_height();
         if !item.expanded {
-            return ROW_HEIGHT;
+            return row_height;
         }
         let actions = usize::from(!item.has_active_progress()) + usize::from(item.can_collapse()) + usize::from(!item.secondary.is_empty());
         let width = WIDTH - (10. + 30. + actions as f32 * 30. - actions.saturating_sub(1) as f32 * 4.);
         let lines = message_lines(&item.message.text(), width, window);
-        let mut height = ROW_HEIGHT + (lines - 1) as f32 * LINE_HEIGHT;
+        let mut height = row_height + (lines - 1) as f32 * LINE_HEIGHT;
         if item.source.is_some() || !item.primary.is_empty() {
-            height += ROW_HEIGHT;
+            height += row_height;
         }
         height
     }
 
     /// `NotificationTemplateRenderer`: the main row (icon, message, toolbar) over the details row (source, buttons).
-    fn notification_row(&mut self, item: &Item, in_center: bool, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn notification_row(&mut self, item: &Item, height: f32, in_center: bool, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let key = item.key;
-        let height = self.notification_height(item, window);
         // An item whose rows fit one line is not expandable (`collapse(true)` in getHeight).
-        let expanded = item.expanded && height > ROW_HEIGHT;
+        let modern = self.modern_ui();
+        let expanded = item.expanded && height > self.notification_row_height();
         let hovered = self.notifications.hovered == Some(key) || in_center && self.notifications.focus.is_focused(window) || focused;
-        let message_width = WIDTH - 4. - 30.;
+        // The two paddings and icon column occupy 4+30px in Modern UI and 10+24px in classic.
+        let message_width = WIDTH - 34.;
         let overflows = !expanded && text_width(&item.message.text(), window) > message_width - toolbar_width(item, true);
         let icon_color = self.color(match item.severity {
             Severity::Info => "notificationsInfoIcon.foreground",
@@ -694,18 +807,20 @@ impl Workbench {
         let main_row = div()
             .flex_1()
             .flex()
-            .child(self.icon(item.severity.codicon(), 16., 16., icon_color).h(px(LINE_HEIGHT)).ml(px(6.)).mr(px(8.)))
+            .child(self.icon(item.severity.codicon(), 16., if modern { 16. } else { 18. }, icon_color)
+                .h(px(LINE_HEIGHT)).ml(px(if modern { 6. } else { 4. })).mr(px(if modern { 8. } else { 4. })))
             .child(self.notification_message(item, expanded, cx))
             .children(toolbar);
         let details = (expanded && (item.source.is_some() || !item.primary.is_empty())).then(|| {
             let buttons = item.primary.iter().enumerate().map(|(index, action)| self.notification_button(key, index, action, cx));
             div()
-                .h(px(26.))
+                .h(px(if modern { 26. } else { 34. }))
                 .pl(px(5.))
                 .flex()
                 .items_center()
                 .overflow_hidden()
-                .child(div().flex_1().ml(px(24.)).text_size(px(12.)).text_color(self.color("descriptionForeground")).truncate().children(
+                .child(div().flex_1().text_size(px(12.))
+                    .when(modern, |source| source.ml(px(24.)).text_color(self.color("descriptionForeground"))).truncate().children(
                     item.source.as_ref().map(|source| crate::nls::localize_args("vs/workbench/browser/parts/notifications/notificationsViewer#notificationSource", "Source: {0}", &[source])),
                 ))
                 .child(div().flex().children(buttons))
@@ -717,14 +832,14 @@ impl Workbench {
             .aria_label(self.notification_aria_label(item, window))
             .when(focused, |row| row.aria_active_descendant())
             .h(px(height))
-            .px(px(2.))
-            .py(px(6.))
+            .px(px(if modern { 2. } else { 5. }))
+            .py(px(if modern { 6. } else { 10. }))
             .flex()
             .flex_col()
             .rounded(px(4.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, _: &MouseDownEvent, window, cx| {
                 workbench.notifications.focused = Some(key);
-                window.focus(&workbench.notifications.focus, cx);
+                workbench.focus_notifications(window, cx);
                 cx.notify();
             }))
             .on_click(cx.listener(move |workbench, event: &ClickEvent, _, cx| {
@@ -890,9 +1005,10 @@ impl Workbench {
         let hover_color = self.color(hover);
         div()
             .id(("notification-button", key * 64 + index as u64))
+            .debug_selector(move || format!("notification-button-{key}-{index}"))
             .h(px(26.))
             .px(px(8.))
-            .mr(px(4.))
+            .map(|button| if self.modern_ui() { button.mr(px(4.)) } else { button.mx(px(5.)).my(px(4.)) })
             .flex()
             .items_center()
             .rounded(px(4.))
@@ -1016,7 +1132,7 @@ impl Workbench {
             (false, dot) => (if dot { "bell-dot" } else { "bell" }, self.notifications_tooltip(in_progress)),
         };
         // floatingPanels.css: the right edge label's padding is 4px in compact density.
-        let size = if !left && self.compact_density() { 24. } else { 28. };
+        let size = if left { 28. } else { 16. + 2. * self.status_label_spacing(false, true).1 };
         let item = self
             .status_item_icon(icon, size, foreground)
             .id("status.notifications")
@@ -1073,17 +1189,32 @@ enum Position {
     TopRight,
 }
 
-/// The toasts and the center sit `offset` from the window corner of `position`, clear of the status or title bar.
-/// modernUI notificationsDialogs.css: the center sits 36px from the window's bottom (`.nostatusbar` 32px) or, at the
-/// top right, its top; the toasts 4px less.
-fn place<E: Styled>(element: E, position: Position, offset: f32, status_bar_visible: bool) -> E {
-    let element = element.absolute();
-    let bottom = px(if status_bar_visible { STATUS_BAR_HEIGHT } else { 24. } + offset);
-    match position {
-        Position::BottomRight => element.right(px(offset)).bottom(bottom),
-        Position::BottomLeft => element.left(px(offset)).bottom(bottom),
-        Position::TopRight => element.right(px(offset)).top(px(28. + offset)),
+impl Workbench {
+    fn place_notifications<E: Styled>(&self, element: E, position: Position, toasts: bool, window: &Window) -> E {
+        let modern = self.modern_ui();
+        let title = !modern && position == Position::TopRight && self.shows_custom_title_bar(window);
+        let (inline, block) = notification_insets(position, modern, toasts, self.is_status_bar_visible(), title);
+        let element = element.absolute();
+        match position {
+            Position::BottomRight => element.right(px(inline)).bottom(px(block)),
+            Position::BottomLeft => element.left(px(inline)).bottom(px(block)),
+            Position::TopRight => element.right(px(inline)).top(px(block)),
+        }
     }
+}
+
+/// notificationsCenter.css, notificationsToasts.css and the top offsets in their controllers.
+/// notificationsDialogs.css replaces all three insets together. Each toast also has a 4px outer margin.
+fn notification_insets(position: Position, modern: bool, toasts: bool, status: bool, title: bool) -> (f32, f32) {
+    let edge = if modern { 8. } else { 7. } - if toasts { 4. } else { 0. };
+    let bar = match (modern, position, status) {
+        (true, Position::TopRight, _) | (true, _, true) => 28.,
+        (true, _, false) => 24.,
+        (false, Position::TopRight, _) => if title { TITLE_BAR_HEIGHT } else { 0. },
+        (false, _, true) => 22.,
+        (false, _, false) => if toasts { 0. } else { 4. },
+    };
+    (edge, bar + edge)
 }
 
 /// One check of `purgeNotification`'s timer: the timer after `now`, or `None` when the toast goes. A timeout that
@@ -1092,7 +1223,7 @@ fn next_purge_timer(timer: PurgeTimer, now: Instant, active: bool, kept: bool, t
     match timer {
         PurgeTimer::WaitingForFocus if active => Some(PurgeTimer::Running(now + timeout)),
         PurgeTimer::Running(deadline) if deadline <= now && !active => Some(PurgeTimer::WaitingForFocus),
-        PurgeTimer::Running(deadline) if deadline <= now && kept => Some(PurgeTimer::Running(deadline + timeout)),
+        PurgeTimer::Running(deadline) if deadline <= now && kept => Some(PurgeTimer::Running(now + timeout)),
         PurgeTimer::Running(deadline) if deadline <= now => None,
         timer => Some(timer),
     }

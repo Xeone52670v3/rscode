@@ -18,7 +18,10 @@ pub fn fixture(name: &str) -> PathBuf {
         let status = std::process::Command::new("bash")
             .arg(root.join("port/tools/build/build-zed-fixtures"))
             .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
             .env_remove("RUSTFLAGS")
+            // Windows looks in System32, whose bash is WSL's, before the parent's PATH, but after a PATH set here.
+            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
             .stdout(std::process::Stdio::null())
             .status()
             .expect("running port/tools/build/build-zed-fixtures");
@@ -60,6 +63,7 @@ pub fn rscode_component() -> PathBuf {
             }
             let status = cargo
                 .current_dir(&native)
+                .env_remove("CARGO_BUILD_BUILD_DIR")
                 .env_remove("RUSTFLAGS")
                 .args([
                     "build",

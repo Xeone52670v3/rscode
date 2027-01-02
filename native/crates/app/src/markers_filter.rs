@@ -13,6 +13,7 @@ use crate::markers::{ERROR, INFO, Marker, WARNING};
 static SOURCE_FILTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(!)?@source:("[^"]*"|[^\s,]+)(\s*)"#).unwrap());
 
 /// The `files.exclude` expressions of the "Hide Excluded Files" filter: per workspace folder, or global without one.
+#[derive(Clone, PartialEq)]
 pub enum FilesExclude {
     ByRoot(Vec<(String, Map<String, Value>)>),
     Global(Map<String, Value>),

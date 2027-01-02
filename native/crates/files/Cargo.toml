@@ -12,12 +12,17 @@ config = { path = "../config" }
 # iconv-lite's role: the encodings of files.encoding.
 encoding_rs = "0.8"
 regex = "1"
+# Whether a copy's target is its source under another name.
+same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
+# The folder a copy is made in before it replaces its target.
+tempfile = "3"
 # FSEvents on macOS, as upstream's @parcel/watcher.
 notify = "9"
 # NSFileManager trashItemAtURL, as Electron's shell.trashItem.
 trash = "5"
+stdio = { path = "../stdio" }
 
 [target.'cfg(unix)'.dependencies]
 # errno.h's EMFILE, which std's io::ErrorKind names only on nightly.

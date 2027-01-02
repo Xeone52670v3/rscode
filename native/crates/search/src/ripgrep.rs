@@ -125,6 +125,21 @@ fn read_stderr(stderr: impl Read, count_symlink_loops: bool, cancellation: &Canc
     (text, false)
 }
 
+/// rawSearchService.ts `join(match.base, match.relativePath)` and ripgrepTextSearchEngine.ts `URI.joinPath(this.root,
+/// matchPath)`: the path of a result, its folder and the names of its `/`-separated relative path. On Windows
+/// `Path::join` would keep the `/`: the path then differs, as text, from the one the Explorer builds for the same
+/// file, and an editor looked up by that text opened the file a second time (rscode#1629).
+pub fn absolute_path(folder: &Path, relative_path: &str) -> PathBuf {
+    if !cfg!(windows) {
+        return folder.join(relative_path);
+    }
+    // Allocated once: Quick Open keeps one path for each file of the folders.
+    let mut path = PathBuf::with_capacity(folder.as_os_str().len() + 1 + relative_path.len());
+    path.push(folder);
+    path.extend(relative_path.split('/'));
+    path
+}
+
 /// `anchorGlob`: ripgrep globs without a leading `**` or `/` match at any depth, VS Code globs only at the root.
 pub fn anchor_glob(glob: &str) -> String {
     if glob.starts_with("**") || glob.starts_with('/') { glob.to_string() } else { format!("/{glob}") }
@@ -255,6 +270,14 @@ mod tests {
         .unwrap();
         assert!(finished.too_many_symlink_loops);
         assert_eq!(lines, ["a.txt"]);
+    }
+
+    #[test]
+    fn an_absolute_path_has_the_platform_s_separator_between_its_names() {
+        for folder in [Path::new("root").join("folder"), PathBuf::from(std::path::MAIN_SEPARATOR_STR)] {
+            // As text: `Path` equality reads `/` and `\` alike on Windows.
+            assert_eq!(absolute_path(&folder, "sub/deep/a.txt").as_os_str(), folder.join("sub").join("deep").join("a.txt").as_os_str(), "{folder:?}");
+        }
     }
 
     #[test]

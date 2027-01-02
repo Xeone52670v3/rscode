@@ -339,4 +339,27 @@ test('paste_script skips insertText fallback when uncanceled paste handler moves
 
 	runInNewContext(script, { document: hostDoc, window: activeFrameWin });
 	expect(inserted).toEqual([]);
+
+	const steadyInserted: string[] = [];
+	const steadyDoc: any = {
+		activeElement: null,
+		body: null,
+		execCommand: (_cmd: string, _ui: boolean, text: string) => steadyInserted.push(text),
+	};
+	const steadyField = {
+		tagName: 'INPUT',
+		dispatchEvent: () => true,
+	};
+	steadyDoc.activeElement = steadyField;
+	steadyDoc.body = steadyField;
+	const steadyWin = {
+		DataTransfer: FakeDataTransfer,
+		ClipboardEvent: FakeClipboardEvent,
+		document: steadyDoc,
+	};
+	const steadyHostDoc = {
+		getElementById: (id: string) => (id === 'active-frame' ? { contentWindow: steadyWin } : null),
+	};
+	runInNewContext(script, { document: steadyHostDoc, window: steadyWin });
+	expect(steadyInserted).toEqual(['SECRET']);
 });

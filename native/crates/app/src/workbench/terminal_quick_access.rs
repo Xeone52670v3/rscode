@@ -26,7 +26,7 @@ impl Workbench {
                 let Some(instance) = self.terminal_view.instance(id) else { continue };
                 let index = if group.len() > 1 { format!("{}.{}", group_index + 1, terminal_index + 1) } else { format!("{}", group_index + 1) };
                 let icon = instance.icon();
-                let label = format!("$({icon}) {index}: {}", instance.title());
+                let label = format!("$({icon}) {index}: {}", self.terminal_title(instance));
                 let Some(highlights) = matches_fuzzy_icon_aware(filter, &parse_label_with_icons(&label)) else { continue };
                 let buttons = vec![
                     button(RENAME_BUTTON, "edit", &crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/quickAccess/browser/terminalQuickAccess#renameTerminal"), "Rename Terminal")),

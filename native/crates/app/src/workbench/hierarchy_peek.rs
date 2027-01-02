@@ -119,7 +119,7 @@ impl Workbench {
             }
         }
         for (id, kind) in [("_executePrepareCallHierarchy", HierarchyKind::Calls), ("_executePrepareTypeHierarchy", HierarchyKind::Types)] {
-            self.commands.register(id, move |workbench, args, _, cx| workbench.api_prepare_hierarchy(kind, &args, cx));
+            self.register_model_command(id, move |workbench, args, cx| workbench.api_prepare_hierarchy(kind, &args, cx));
         }
         for (id, kind, direction) in [
             ("_executeProvideIncomingCalls", HierarchyKind::Calls, Direction::CallsTo),

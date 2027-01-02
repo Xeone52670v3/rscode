@@ -126,21 +126,31 @@ pub fn install_windows(mapper: Option<WindowsKeyboardMapper>) {
 }
 
 /// The layout info and settings the installed mapper was made for.
-static INSTALLED_FOR: Mutex<Option<(Value, bool, bool)>> = Mutex::new(None);
+type LayoutSignature = (Value, bool, bool);
+static INSTALLED_FOR: Mutex<Option<LayoutSignature>> = Mutex::new(None);
 
 /// Installs the mapper of the current input source unless the installed one was made for it with the same
 /// settings; returns whether it changed.
 pub fn refresh(dispatch_key_code: bool, map_alt_gr_to_ctrl_alt: bool) -> bool {
     let signature = (crate::keyboard_layout::current_layout_info(), dispatch_key_code, map_alt_gr_to_ctrl_alt);
     let mut installed_for = INSTALLED_FOR.lock().expect("the keyboard mapper lock is never poisoned");
+    refresh_with(&mut installed_for, signature, crate::keyboard_layout::current_raw_mapping, |layout, mapping| match OS {
+        Os::Windows => install_windows((!dispatch_key_code).then(|| WindowsKeyboardMapper::new(layout["name"] == "00000409", mapping, map_alt_gr_to_ctrl_alt))),
+        _ => install(for_layout(layout, mapping, dispatch_key_code, map_alt_gr_to_ctrl_alt)),
+    })
+}
+
+fn refresh_with(installed_for: &mut Option<LayoutSignature>, signature: LayoutSignature, read: impl FnOnce() -> Value, install: impl FnOnce(&Value, &Value)) -> bool {
     if installed_for.as_ref() == Some(&signature) {
         return false;
     }
-    let raw_mapping = crate::keyboard_layout::current_raw_mapping();
-    match OS {
-        Os::Windows => install_windows((!dispatch_key_code).then(|| WindowsKeyboardMapper::new(signature.0["name"] == "00000409", &raw_mapping, map_alt_gr_to_ctrl_alt))),
-        _ => install(for_layout(&signature.0, &raw_mapping, dispatch_key_code, map_alt_gr_to_ctrl_alt)),
+    let (_, dispatch_key_code, _) = signature;
+    let mapping = if dispatch_key_code { Value::Null } else { read() };
+    if !dispatch_key_code && mapping.is_null() {
+        // A Windows dead key deferred the read. Keep both the old mapper and its signature until the next key.
+        return false;
     }
+    install(&signature.0, &mapping);
     *installed_for = Some(signature);
     true
 }
@@ -686,10 +696,10 @@ impl KeyboardMapper {
 }
 
 /// `ModifierLabelProvider.toLabel`: chords joined by a space, none when a key cannot be expressed.
-fn to_label(chords: &[ScanCodeChord], labels: [&str; 4], separator: &str, key_label: impl Fn(&ScanCodeChord) -> Option<String>) -> Option<String> {
+fn to_label(chords: &[ScanCodeChord], labels: [impl AsRef<str>; 4], separator: &str, key_label: impl Fn(&ScanCodeChord) -> Option<String>) -> Option<String> {
     let mut parts = Vec::new();
     for chord in chords {
-        parts.push(with_modifiers(chord.modifiers(), labels, separator, &key_label(chord)?));
+        parts.push(with_modifiers(chord.modifiers(), labels.each_ref(), separator, &key_label(chord)?));
     }
     Some(parts.join(" "))
 }

@@ -456,7 +456,8 @@ impl Workbench {
                 let text = &editor.document().lines[line];
                 text.chars().position(|character| !character.is_whitespace()).unwrap_or(text.chars().count())
             };
-            let left = content_left + editor.column_x_of(line, first) * char_width - editor.scroll.left;
+            // contentWidgets.ts `_layoutBoxInViewport`: keep the lens out of the gutter when its anchor scrolls offscreen.
+            let left = content_left + (editor.column_x_of(line, first) * char_width - editor.scroll.left).max(0.);
             let mut widget = div()
                 .absolute()
                 .left(px(left))

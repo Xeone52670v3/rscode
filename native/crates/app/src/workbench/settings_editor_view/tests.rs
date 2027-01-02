@@ -743,3 +743,84 @@ fn editing_a_setting_of_an_inactive_layout_follows_the_language_pack(cx: &mut Te
     let messages: Vec<String> = workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().map(|item| item.message.raw.clone()).collect());
     assert!(messages.contains(&"Das Layout dieser Einstellungsdatei ist nicht aktiv. Wechsle zum Layout, um hier Einstellungen zu ändern.".to_owned()), "{messages:?}");
 }
+
+fn natural_language_registry() -> Registry {
+    let mut registry = Registry::core();
+    let mut properties = serde_json::Map::new();
+    properties.insert("nl.zebra.stripes".into(), json!({ "type": "string", "default": "", "description": "Paint the zebra stripes" }));
+    properties.insert("nl.giraffe.neck".into(), json!({ "type": "string", "default": "", "description": "Stretch the giraffe neck" }));
+    for index in 0..200 {
+        properties.insert(format!("filler.setting{index}"), json!({ "type": "string", "default": "", "description": "Filler" }));
+    }
+    registry.register_configuration("pub.nl", &json!({ "contributes": { "configuration": { "title": "Natural Language", "properties": Value::Object(properties) } } }));
+    registry.finish();
+    registry
+}
+
+fn install_natural_language_settings(workbench: &mut Workbench, cx: &mut Context<Workbench>) {
+    drop(workbench.settings.lock().unwrap().set_registry(natural_language_registry()));
+    workbench.settings_editor_configuration_changed(cx);
+}
+
+fn settings_result_keys(workbench: &Workbench) -> Option<Vec<String>> {
+    let editor = &workbench.settings_editor;
+    editor.results.as_ref().map(|results| results.iter().map(|&index| editor.model.settings[index].key.clone()).collect())
+}
+
+#[gpui::test]
+fn natural_language_search_updates_results_rows_toc_and_setting(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    workbench.update(cx, |workbench, cx| install_natural_language_settings(workbench, cx));
+    cx.simulate_input("zebra neck");
+    cx.executor().advance_clock(SEARCH_DELAY);
+    cx.run_until_parked();
+    let results = workbench.read_with(cx, |workbench, _| {
+        let editor = &workbench.settings_editor;
+        let keys = settings_result_keys(workbench).expect("search results");
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&"nl.zebra.stripes".to_string()));
+        assert!(keys.contains(&"nl.giraffe.neck".to_string()));
+        assert_eq!(editor.rows.len(), 2);
+        assert!(editor.rows.iter().all(|row| matches!(row, Row::Setting(index, _) if editor.results.as_ref().unwrap().contains(index))));
+        assert!(editor.toc.iter().any(|row| row.label == "Natural Language" && row.count == 2));
+        keys
+    });
+    assert_eq!(results.len(), 2);
+    assert!(cx.debug_bounds("setting-title-nl.zebra.stripes").is_some(), "the remote setting's row is drawn");
+    assert!(cx.debug_bounds("settings-result-count").is_some(), "the result count badge is drawn");
+    workbench.update_in(cx, |workbench, window, cx| {
+        let editor = &workbench.settings_editor;
+        let zebra = editor.model.index_of("nl.zebra.stripes").expect("the remote setting");
+        let row = editor.rows.iter().position(|row| matches!(row, Row::Setting(index, _) if *index == zebra)).expect("the remote row");
+        workbench.focus_settings_tree(Some(row), window, cx);
+        assert_eq!(workbench.settings_editor.focused_setting(), Some(zebra));
+        workbench.write_setting(zebra, Some(json!("updated")), false, cx);
+    });
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.setting("nl.zebra.stripes")), json!("updated"));
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_user_setting("workbench.settings.enableNaturalLanguageSearch", json!(false));
+        workbench.settings_editor_configuration_changed(cx);
+    });
+    assert_eq!(workbench.read_with(cx, |workbench, _| settings_result_keys(workbench)), Some(Vec::new()));
+    assert_eq!(workbench.read_with(cx, |workbench, _| (workbench.settings_editor.rows.len(), workbench.settings_editor.toc.len())), (0, 0));
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_user_setting("workbench.settings.enableNaturalLanguageSearch", json!(true));
+        workbench.settings_editor_configuration_changed(cx);
+    });
+    assert_eq!(workbench.read_with(cx, |workbench, _| settings_result_keys(workbench)).map(|keys| keys.len()), Some(2));
+}
+
+#[gpui::test]
+fn natural_language_search_filter_query_does_not_call_tfidf(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    workbench.update(cx, |workbench, cx| install_natural_language_settings(workbench, cx));
+    cx.simulate_input("@modified");
+    cx.executor().advance_clock(SEARCH_DELAY);
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.settings_editor.results.is_some());
+        assert_eq!(workbench.settings_editor.tf_idf.index_builds(), 0, "a filter-only query never runs TF-IDF");
+    });
+}

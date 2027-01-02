@@ -1,7 +1,8 @@
 //! The workspace a window opens (platform/workspace/common/workspace.ts and platform/workspaces/common/workspaces.ts):
 //! one folder, or the folders a `.code-workspace` file lists.
 
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde_json::Value;
 
@@ -60,9 +61,105 @@ impl WorkspaceFolder {
     }
 
     /// `extUri.isEqualOrParent(URI.file(path), folder.uri)`, as `isInsideWorkspace` and `getWorkspaceFolder` compare a
-    /// local path: only a `file` folder holds it, by path components (case-sensitive, as the Linux disk provider).
+    /// local path: only a `file` folder holds it, by path components (case-insensitive on Windows).
     pub fn holds_file(&self, path: &Path) -> bool {
-        self.local_path().is_some_and(|folder| path.starts_with(folder))
+        self.local_path().is_some_and(|folder| path_is_equal_or_parent(path, folder))
+    }
+
+    /// Normalized component depth of this folder's path, for ranking nested workspace roots.
+    pub fn depth(&self) -> usize {
+        path_depth(&self.fs_path)
+    }
+}
+
+/// Normalized component depth of `path` (stripping any Windows `\\?\` verbatim prefix).
+pub fn path_depth(path: &Path) -> usize {
+    strip_verbatim_prefix(path).components().count()
+}
+
+/// Strips the Windows extended-length prefix (`\\?\`) for local paths when comparing paths.
+pub fn strip_verbatim_prefix(path: &Path) -> &Path {
+    strip_verbatim_prefix_on(path, cfg!(windows))
+}
+
+fn strip_verbatim_prefix_on(path: &Path, windows: bool) -> &Path {
+    if windows
+        && let Some(text) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+        && !text.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+    {
+        return Path::new(text);
+    }
+    path
+}
+
+/// Compares two path components using platform rules (case-insensitive on Windows).
+pub fn component_eq(a: &Component, b: &Component) -> bool {
+    component_eq_on(a, b, cfg!(windows))
+}
+
+/// strings.ts `compareIgnoreCase`: ASCII first, `toLowerCase` for the rest. A name that is not valid Unicode keeps its bytes.
+fn os_eq_ignore_case(a: &OsStr, b: &OsStr) -> bool {
+    a.as_encoded_bytes().eq_ignore_ascii_case(b.as_encoded_bytes())
+        || matches!((a.to_str(), b.to_str()), (Some(a), Some(b)) if !(a.is_ascii() && b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
+}
+
+fn component_eq_on(a: &Component, b: &Component, windows: bool) -> bool {
+    if !windows {
+        return a == b;
+    }
+    match (a, b) {
+        (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+            (Prefix::Disk(a), Prefix::Disk(b))
+            | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b))
+            | (Prefix::Disk(a), Prefix::VerbatimDisk(b))
+            | (Prefix::VerbatimDisk(a), Prefix::Disk(b)) => a.eq_ignore_ascii_case(&b),
+            (Prefix::UNC(server_a, share_a), Prefix::UNC(server_b, share_b))
+            | (Prefix::VerbatimUNC(server_a, share_a), Prefix::VerbatimUNC(server_b, share_b)) => {
+                os_eq_ignore_case(server_a, server_b) && os_eq_ignore_case(share_a, share_b)
+            }
+            (Prefix::DeviceNS(a), Prefix::DeviceNS(b)) | (Prefix::Verbatim(a), Prefix::Verbatim(b)) => os_eq_ignore_case(a, b),
+            _ => false,
+        },
+        (Component::Normal(a), Component::Normal(b)) => os_eq_ignore_case(a, b),
+        _ => a == b,
+    }
+}
+
+/// Platform-aware `path.starts_with(parent)`: case-insensitive and `\\?\`-tolerant on Windows.
+pub fn path_is_equal_or_parent(path: &Path, parent: &Path) -> bool {
+    path_is_equal_or_parent_on(path, parent, cfg!(windows))
+}
+
+fn path_is_equal_or_parent_on(path: &Path, parent: &Path, windows: bool) -> bool {
+    strip_prefix_platform_on(path, parent, windows).is_some()
+}
+
+/// Platform-aware path equality: case-insensitive and `\\?\`-tolerant on Windows.
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    paths_equal_on(a, b, cfg!(windows))
+}
+
+fn paths_equal_on(a: &Path, b: &Path, windows: bool) -> bool {
+    strip_prefix_platform_on(a, b, windows).is_some_and(|rest| rest.as_os_str().is_empty())
+}
+
+/// Platform-aware `path.strip_prefix(prefix)`: case-insensitive and `\\?\`-tolerant on Windows.
+pub fn strip_prefix_platform(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    strip_prefix_platform_on(path, prefix, cfg!(windows)).map(Path::to_path_buf)
+}
+
+fn strip_prefix_platform_on<'a>(path: &'a Path, prefix: &Path, windows: bool) -> Option<&'a Path> {
+    if windows {
+        let mut path_components = strip_verbatim_prefix_on(path, true).components();
+        for base in strip_verbatim_prefix_on(prefix, true).components() {
+            let next = path_components.next()?;
+            if !component_eq_on(&next, &base, true) {
+                return None;
+            }
+        }
+        Some(path_components.as_path())
+    } else {
+        path.strip_prefix(prefix).ok()
     }
 }
 
@@ -128,7 +225,7 @@ impl Workspace {
         self.folders
             .iter()
             .filter(|folder| resource.starts_with(&local_folder_key(folder.fs_path())))
-            .max_by_key(|folder| folder.fs_path().components().count())
+            .max_by_key(|folder| folder.depth())
     }
 
     /// `Workspace.getFolder` of a resource of `scheme` at `path`: the closest folder of that scheme, as
@@ -143,7 +240,7 @@ impl Workspace {
                 Some(folder) => key.starts_with(&local_folder_key(folder)),
                 None => path.starts_with(folder.fs_path()),
             })
-            .max_by_key(|folder| folder.fs_path().components().count())
+            .max_by_key(|folder| folder.depth())
     }
 
     /// virtualWorkspace.ts `getVirtualWorkspaceLocation`: the first folder's URI when every folder is virtual. The
@@ -330,9 +427,20 @@ pub fn rewrite_for_new_location(content: &str, source: &Path, target: &Path) -> 
 
 /// Node's `path.relative(from, to)` for absolute paths.
 fn relative_path(from: &Path, to: &Path) -> String {
-    let from: Vec<Component> = from.components().collect();
-    let to: Vec<Component> = to.components().collect();
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let from: Vec<Component> = strip_verbatim_prefix(from).components().collect();
+    let to_stripped = strip_verbatim_prefix(to);
+    let to: Vec<Component> = to_stripped.components().collect();
+    if let (Some(Component::Prefix(_)), Some(Component::Prefix(to_prefix))) = (from.first(), to.first())
+        && !component_eq(&from[0], &to[0])
+    {
+        let text = to_stripped.to_string_lossy();
+        return if to_prefix.kind().is_verbatim() || matches!(to_prefix.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::DeviceNS(..)) {
+            text.into_owned()
+        } else {
+            text.replace('\\', "/")
+        };
+    }
+    let common = from.iter().zip(&to).take_while(|(a, b)| component_eq(a, b)).count();
     let mut parts: Vec<String> = vec!["..".to_owned(); from.len() - common];
     parts.extend(to[common..].iter().map(|component| component.as_os_str().to_string_lossy().into_owned()));
     parts.join("/")
@@ -643,5 +751,52 @@ mod tests {
         assert_eq!(rewritten, "{\n\t\"folders\": [\n\t\t{\n\t\t\t\"path\": \"a\"\n\t\t}\n\t],\n\t\"settings\": {}\n}");
         let saved = rewrite_for_new_location(&content, Path::new("/src/w.code-workspace"), Path::new("/other/w.code-workspace"));
         assert!(saved.contains(&format!("\"path\": {path}")), "an absolute path of a saved workspace stays absolute: {saved}");
+    }
+
+    #[test]
+    fn windows_path_comparisons_strip_verbatim_and_ignore_case() {
+        assert_eq!(strip_verbatim_prefix_on(Path::new(r"\\?\C:\Work\File.rs"), true), Path::new(r"C:\Work\File.rs"));
+        assert_eq!(strip_verbatim_prefix_on(Path::new(r"\\?\UNC\server\share\a"), true), Path::new(r"\\?\UNC\server\share\a"));
+        assert!(path_is_equal_or_parent_on(Path::new("/Work/Src/main.rs"), Path::new("/work/src"), true));
+        assert!(!path_is_equal_or_parent_on(Path::new("/Work/Src/main.rs"), Path::new("/work/src"), false));
+        assert!(paths_equal_on(Path::new("/Work/Src"), Path::new("/work/src"), true));
+        assert!(path_is_equal_or_parent_on(Path::new("/Études/a.txt"), Path::new("/études"), true));
+        assert!(!paths_equal_on(Path::new("/Études"), Path::new("/etudes"), true));
+        #[cfg(windows)]
+        {
+            let folder = WorkspaceFolder::file(PathBuf::from(r"C:\Work\Repo"), "Repo".into());
+            assert!(folder.holds_file(Path::new(r"c:\work\repo\src\lib.rs")));
+            assert!(folder.holds_file(Path::new(r"\\?\C:\Work\Repo\src\lib.rs")));
+            let unc_slash = WorkspaceFolder::file(PathBuf::from("//server/share"), "share".into());
+            assert!(unc_slash.holds_file(Path::new(r"\\server\share\a.txt")));
+            assert!(unc_slash.holds_file(Path::new(r"\\SERVER\Share\a.txt")));
+            assert!(!unc_slash.holds_file(Path::new(r"\\other\share\a.txt")));
+            assert!(paths_equal(Path::new("//server/share"), Path::new(r"\\SERVER\Share")));
+            assert_eq!(relative_path(Path::new(r"C:\Work\App"), Path::new(r"c:\work\lib")), "../lib");
+            assert_eq!(relative_path(Path::new(r"C:\Work\App"), Path::new(r"D:\Other\Lib")), "D:/Other/Lib");
+            assert_eq!(path_depth(Path::new(r"\\?\C:\repo")), path_depth(Path::new(r"C:\repo")));
+            assert!(path_depth(Path::new(r"C:\repo\x")) > path_depth(Path::new(r"\\?\C:\repo")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_comparisons_distinguish_unpaired_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let path_with_unit = |prefix: &str, unit: u16| {
+            let mut wide: Vec<u16> = prefix.encode_utf16().collect();
+            wide.push(unit);
+            PathBuf::from(OsString::from_wide(&wide))
+        };
+        let a = path_with_unit(r"C:\dir\", 0xD800);
+        let b = path_with_unit(r"C:\dir\", 0xD801);
+        let a_lower = path_with_unit(r"c:\DIR\", 0xD800);
+
+        assert!(!paths_equal(&a, &b));
+        assert!(!path_is_equal_or_parent(&a, &b));
+        assert!(!path_is_equal_or_parent(&b, &a));
+        assert!(paths_equal(&a, &a_lower));
     }
 }

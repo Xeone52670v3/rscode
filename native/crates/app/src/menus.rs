@@ -37,6 +37,8 @@ pub enum MenuId {
     MenubarHelpMenu,
     MenubarPreferencesMenu,
     MenubarAppearanceMenu,
+    /// `MenuId.EditorRenderWhitespaceSubmenu` (toggleRenderWhitespace.ts).
+    EditorRenderWhitespaceSubmenu,
     /// `MenuId.EditorTabsBarShowTabsSubmenu`, its zen mode variant and `MenuId.EditorActionsPositionSubmenu`.
     EditorTabsBarShowTabsSubmenu,
     EditorTabsBarShowTabsZenModeSubmenu,
@@ -470,6 +472,8 @@ const WORKBENCH_MENUS: &[Row] = &[
     (MenuId::MenubarAppearanceMenu, Some(MenuId::EditorTabsBarShowTabsSubmenu), "", "Tab Bar", "3_workbench_layout_move", 10., Some("!inZenMode && !isSessionsWindow"), None),
     (MenuId::MenubarAppearanceMenu, Some(MenuId::EditorTabsBarShowTabsZenModeSubmenu), "", "Tab Bar", "3_workbench_layout_move", 10., Some("inZenMode"), None),
     (MenuId::MenubarAppearanceMenu, Some(MenuId::EditorActionsPositionSubmenu), "", "Editor Actions Position", "3_workbench_layout_move", 11., Some("!isSessionsWindow"), None),
+    // toggleRenderWhitespace.ts: the Render Whitespace submenu of Appearance.
+    (MenuId::MenubarAppearanceMenu, Some(MenuId::EditorRenderWhitespaceSubmenu), "", "Render Whitespace", "4_editor", 4., None, None),
     (MenuId::MenubarViewMenu, None, "workbench.view.explorer", "&&Explorer", "3_sidebar", 0., Some("viewContainer.workbench.view.explorer.enabled"), Some("viewContainer.workbench.view.explorer.enabled")),
     (MenuId::MenubarViewMenu, None, "workbench.view.search", "&&Search", "3_sidebar", 1., Some("workbench.view.search.active"), Some("workbench.view.search.active")),
     (MenuId::MenubarViewMenu, None, "workbench.view.scm", "Source &&Control", "3_sidebar", 2., Some("workbench.scm.active"), Some("workbench.scm.active")),
@@ -582,10 +586,14 @@ const WORKBENCH_MENUS: &[Row] = &[
     // codeActionCommands.ts `contextKeyForSupportedActions`: shown when a provider offers the kind.
     (MenuId::EditorContext, None, "editor.action.refactor", "Refactor...", "1_modification", 2., Some("!editorReadonly && supportedCodeAction =~ /(\\s|^)refactor\\b/"), Some("!editorReadonly && editorHasCodeActionsProvider")),
     (MenuId::EditorContext, None, "editor.action.sourceAction", "Source Action...", "1_modification", 2.1, Some("!editorReadonly && supportedCodeAction =~ /(\\s|^)source\\b/"), Some("!editorReadonly && editorHasCodeActionsProvider")),
+    // Port feature (Artur), no upstream counterpart.
+    (MenuId::EditorContext, None, crate::editor::BLOCK_COMMENT_LINES, "Toggle Block Comment Around Lines", "1_modification", 3., Some("!editorReadonly"), None),
     (MenuId::EditorContext, None, "editor.action.clipboardCutAction", "Cut", "9_cutcopypaste", 1., Some("!editorReadonly"), None),
     (MenuId::EditorContext, None, "editor.action.clipboardCopyAction", "Copy", "9_cutcopypaste", 2., None, None),
     (MenuId::EditorContext, None, "editor.action.clipboardPasteAction", "Paste", "9_cutcopypaste", 4., Some("!editorReadonly"), None),
     // webview.contribution.ts.
+    // mediaPreviewActions.ts `CopyImageAction`: the image viewer lives in a webview here.
+    (MenuId::WebviewContext, None, "imagePreview.copyImage", "Copy", "navigation", 1., Some("webviewId == 'imagePreview.previewEditor' && webviewSection == 'image'"), None),
     (MenuId::WebviewContext, None, "editor.action.clipboardCutAction", "Cut", "5_cutcopypaste", 1., Some("!preventDefaultContextMenuItems"), None),
     (MenuId::WebviewContext, None, "editor.action.clipboardCopyAction", "Copy", "5_cutcopypaste", 2., Some("!preventDefaultContextMenuItems"), None),
     (MenuId::WebviewContext, None, "editor.action.clipboardPasteAction", "Paste", "5_cutcopypaste", 3., Some("!preventDefaultContextMenuItems"), None),
@@ -928,7 +936,7 @@ const WORKBENCH_MENUS: &[Row] = &[
 /// windowActions.ts, layoutActions.ts, auxiliaryBarActions.ts, panelActions.ts, activitybarPart.ts, toggleMinimap.ts, stickyScrollActions.ts and
 /// toggleRenderControlCharacter.ts: the Appearance items the port has, checked by their `toggled`.
 type ToggleRow = (MenuId, &'static str, &'static str, &'static str, f64, &'static str, &'static str);
-const APPEARANCE_TOGGLES: [ToggleRow; 35] = [
+const APPEARANCE_TOGGLES: [ToggleRow; 40] = [
     (MenuId::MenubarAppearanceMenu, "workbench.action.toggleZenMode", "Zen Mode", "1_toggle_view", 2., "!isSessionsWindow", "inZenMode"),
     (MenuId::MenubarAppearanceMenu, "workbench.action.toggleCenteredLayout", "&&Centered Layout", "1_toggle_view", 3., "!isSessionsWindow", "isCenteredLayout"),
     (MenuId::MenubarAppearanceMenu, "workbench.action.toggleStatusbarVisibility", "S&&tatus Bar", "2_workbench_layout", 3., "!isSessionsWindow", "config.workbench.statusBar.visible == true"),
@@ -955,6 +963,12 @@ const APPEARANCE_TOGGLES: [ToggleRow; 35] = [
     (MenuId::MenubarAppearanceMenu, "breadcrumbs.toggle", "&&Breadcrumbs", "4_editor", 2., "", "config.breadcrumbs.enabled"),
     (MenuId::MenubarAppearanceMenu, "editor.action.toggleStickyScroll", "&&Sticky Scroll", "4_editor", 3., "", "config.editor.stickyScroll.enabled"),
     (MenuId::MenubarAppearanceMenu, "editor.action.toggleRenderControlCharacter", "Render &&Control Characters", "4_editor", 5., "", "config.editor.renderControlCharacters"),
+    // toggleRenderWhitespace.ts: the five Set Render Whitespace actions, checked by the setting.
+    (MenuId::EditorRenderWhitespaceSubmenu, "editor.action.renderWhitespace.none", "Set Render Whitespace to None", "1_config", 1., "", "config.editor.renderWhitespace == 'none'"),
+    (MenuId::EditorRenderWhitespaceSubmenu, "editor.action.renderWhitespace.boundary", "Set Render Whitespace to Boundary", "1_config", 2., "", "config.editor.renderWhitespace == 'boundary'"),
+    (MenuId::EditorRenderWhitespaceSubmenu, "editor.action.renderWhitespace.selection", "Set Render Whitespace to Selection", "1_config", 3., "", "config.editor.renderWhitespace == 'selection'"),
+    (MenuId::EditorRenderWhitespaceSubmenu, "editor.action.renderWhitespace.trailing", "Set Render Whitespace to Trailing", "1_config", 4., "", "config.editor.renderWhitespace == 'trailing'"),
+    (MenuId::EditorRenderWhitespaceSubmenu, "editor.action.renderWhitespace.all", "Set Render Whitespace to All", "1_config", 5., "", "config.editor.renderWhitespace == 'all'"),
     // editor.contribution.ts: the Tab Bar and Editor Actions Position submenus.
     (MenuId::EditorTabsBarShowTabsSubmenu, "workbench.action.showMultipleEditorTabs", "Multiple Tabs", "1_config", 10., "", "config.workbench.editor.showTabs == 'multiple'"),
     (MenuId::EditorTabsBarShowTabsSubmenu, "workbench.action.showEditorTab", "Single Tab", "1_config", 20., "", "config.workbench.editor.showTabs == 'single'"),
@@ -1263,11 +1277,16 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
             }
             continue;
         }
+        if matches!(&item.entry, Entry::Command { id, .. } if id == "imagePreview.copyImage") {
+            item.title = crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreviewActions#imagePreview.copyImage"), &item.title).into_owned();
+            continue;
+        }
         let scope = format!("{:?}", item.menu);
         let translate = |title: &mut String| {
             // Short titles and stable-only entries absent from the OSS reference's menu dump, and the menus it has
             // no scope for.
             let value = match (item.menu, title.as_str()) {
+                (MenuId::EditorContext, "Toggle Block Comment Around Lines") => crate::nls::localize_key(Some("rscode/editor/comment#blockCommentLines"), title),
                 (MenuId::MenubarAppearanceMenu, "Menu &&Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBar"), title),
                 (MenuId::TitleBarContext | MenuId::TitleBarTitleContext, "Menu Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBarNoMnemonic"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Primary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#primary sidebar mnemonic"), title),
@@ -1275,6 +1294,25 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
                 (MenuId::MenubarAppearanceMenu, "&&Panel") => crate::nls::localize_key(Some("vs/workbench/browser/parts/panel/panelActions#miTogglePanelMnemonic"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Breadcrumbs") => crate::nls::localize_key(Some("vs/workbench/browser/parts/editor/breadcrumbsControl#miBreadcrumbs2"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Sticky Scroll") => crate::nls::localize_key(Some("vs/editor/contrib/stickyScroll/browser/stickyScrollActions#miStickyScroll"), title),
+                // toggleRenderWhitespace.ts: the submenu and its five actions are absent from the reference dump.
+                (MenuId::MenubarAppearanceMenu, "Render Whitespace") => {
+                    crate::nls::localize_key(Some("vs/workbench/contrib/codeEditor/browser/toggleRenderWhitespace#renderWhitespace"), title)
+                }
+                (MenuId::EditorRenderWhitespaceSubmenu, "Set Render Whitespace to None") => {
+                    crate::nls::localize_key(Some("vs/workbench/contrib/codeEditor/browser/toggleRenderWhitespace#renderWhitespace.setNone"), title)
+                }
+                (MenuId::EditorRenderWhitespaceSubmenu, "Set Render Whitespace to Boundary") => {
+                    crate::nls::localize_key(Some("vs/workbench/contrib/codeEditor/browser/toggleRenderWhitespace#renderWhitespace.setBoundary"), title)
+                }
+                (MenuId::EditorRenderWhitespaceSubmenu, "Set Render Whitespace to Selection") => {
+                    crate::nls::localize_key(Some("vs/workbench/contrib/codeEditor/browser/toggleRenderWhitespace#renderWhitespace.setSelection"), title)
+                }
+                (MenuId::EditorRenderWhitespaceSubmenu, "Set Render Whitespace to Trailing") => {
+                    crate::nls::localize_key(Some("vs/workbench/contrib/codeEditor/browser/toggleRenderWhitespace#renderWhitespace.setTrailing"), title)
+                }
+                (MenuId::EditorRenderWhitespaceSubmenu, "Set Render Whitespace to All") => {
+                    crate::nls::localize_key(Some("vs/workbench/contrib/codeEditor/browser/toggleRenderWhitespace#renderWhitespace.setAll"), title)
+                }
                 (MenuId::GlobalActivity, "Keyboard Shortcuts") => crate::nls::localize_key(Some("vs/workbench/contrib/preferences/browser/preferences.contribution#keyboardShortcuts"), title),
                 (MenuId::GlobalActivity, "Snippets") => crate::nls::localize_key(Some("vs/workbench/contrib/snippets/browser/commands/configureSnippets#userSnippets"), title),
                 (MenuId::GlobalActivity, "Show Update Release Notes") => crate::nls::localize_key(Some("vs/workbench/contrib/update/browser/update#showUpdateReleaseNotes"), title),
@@ -1481,7 +1519,8 @@ pub enum CommandIcon {
 pub fn extension_menus(extensions: &[ScannedExtension]) -> Vec<MenuItem> {
     let commands: Vec<_> = extensions.iter().flat_map(crate::command_palette::contributed_commands).collect();
     // MenuRegistry.addCommand: the last registration of an id wins.
-    let find_command = |id: &str| commands.iter().rev().find(|command| command.id == id);
+    let commands_by_id: std::collections::HashMap<&str, _> = commands.iter().map(|command| (command.id.as_str(), command)).collect();
+    let find_command = |id: &str| commands_by_id.get(id).copied();
     let submenus = contributed_submenus(extensions);
     let mut items = Vec::new();
     let mut submenu_items: Vec<(MenuId, MenuId)> = Vec::new();

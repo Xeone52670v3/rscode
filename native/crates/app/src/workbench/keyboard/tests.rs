@@ -101,6 +101,44 @@ fn a_single_chord_keybinding_is_dispatched(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn altgr_leaves_text_to_the_input_and_only_redraws_for_a_pending_chord(cx: &mut TestAppContext) {
+    use gpui::InputPreference::{CharacterInput, KeyBindings};
+
+    let (workbench, cx, calls) = workbench_with(vec![kb_item("cmd+k cmd+i", "myCommand", None)], cx);
+    cx.run_until_parked();
+    let notifications = Rc::new(std::cell::Cell::new(0));
+    let _observer = {
+        let notifications = notifications.clone();
+        cx.update(|_, cx| cx.observe(&workbench, move |_, _| notifications.set(notifications.get() + 1)))
+    };
+    let altgr = |key: &str, preference, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| workbench.leave_altgr_to_input(&crate::parse_keystroke(key).unwrap(), preference, cx))
+    };
+    assert!(altgr("ctrl-alt-q", CharacterInput, cx));
+    assert!(!altgr("ctrl-alt-q", KeyBindings, cx));
+    assert!(!altgr("ctrl-alt-cmd-q", CharacterInput, cx));
+    assert!(!altgr("alt-q", CharacterInput, cx));
+    cx.run_until_parked();
+    assert_eq!(notifications.get(), 0);
+
+    assert_eq!(press(&workbench, "cmd-k", cx, &calls).1, Some(waiting()));
+    notifications.set(0);
+    assert!(altgr("ctrl-alt-q", CharacterInput, cx));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.chord_status().is_none()));
+    assert!(notifications.get() > 0);
+
+    let user = std::env::temp_dir().join(format!("code-gpui-altgr-{}", std::process::id()));
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), r#"{ "keyboard.mapAltGrToCtrlAlt": true }"#).unwrap();
+    workbench.update(cx, |workbench, _| {
+        *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None);
+    });
+    std::fs::remove_dir_all(user).unwrap();
+    assert!(!altgr("ctrl-alt-q", CharacterInput, cx));
+}
+
+#[gpui::test]
 fn a_multi_chord_keybinding_is_dispatched(cx: &mut TestAppContext) {
     let (workbench, cx, calls) = workbench_with(vec![kb_item("cmd+k cmd+i", "myCommand", None)], cx);
     assert_eq!(press(&workbench, "cmd-k", cx, &calls), (vec![], Some(waiting()), None));
@@ -427,20 +465,110 @@ fn a_key_a_webview_takes_runs_its_keybinding_once_through_the_page(cx: &mut Test
     assert_eq!(shift_shift, [vec![], vec!["shiftCommand".to_string()]]);
 }
 
-/// webview.ts `handleKeyEvent`: the key every webview's host page hands back (`did-keydown`) runs its keybinding, the
-/// extension editor's README, an editor inset, a notebook's outputs and the welcome page's media as well as a panel. On
-/// Linux their view takes its keys from GPUI, so a host that dropped `did-keydown` lost Ctrl+P typed into it.
+#[cfg(windows)]
+#[gpui::test]
+fn a_retired_child_cannot_flush_its_replacement_or_dispatch_a_queued_key(cx: &mut TestAppContext) {
+    use crate::webview::Webview;
+    use serde_json::json;
+
+    let (workbench, cx, calls) = workbench_with(vec![kb_item("ctrl+p", "quickOpen", None)], cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let (events, mut queue) = futures::channel::mpsc::unbounded();
+        let old = Webview::for_event_test("h1", window, events.clone());
+        let child = old.view();
+        let key = r#"{"channel":"did-keydown","data":{"key":"p","code":"KeyP","keyCode":80,"ctrlKey":true}}"#;
+        old.receive_for_test(key);
+        old.receive_for_test(r#"{"channel":"webview-ready"}"#);
+        old.receive_for_test(key);
+        drop(old);
+        assert!(child.is_closed());
+        // The panel has gone. This key must not reach the non-panel fallback.
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+
+        let init = json!({ "title": "Replacement", "panelOptions": {}, "webviewOptions": {} });
+        drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({"id":"ext"}), json!("h1"), json!("preview"), init, json!({"viewColumn":0})], window, cx));
+        let mut replacement = Webview::for_event_test("h1", window, events);
+        replacement.send("content", json!({ "contents": "replacement" }));
+        workbench.webview_panel_mut("h1").unwrap().webview = Some(replacement);
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+        let replacement = workbench.webview_panel_mut("h1").unwrap().webview.as_mut().unwrap();
+        assert_eq!(replacement.queued_scripts_for_test().len(), 1);
+        assert!(replacement.queued_scripts_for_test()[0].contains("replacement"));
+        replacement.receive_for_test(r#"{"channel":"webview-ready"}"#);
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+        assert!(workbench.webview_panel_mut("h1").unwrap().webview.as_mut().unwrap().queued_scripts_for_test().is_empty());
+    });
+    cx.run_until_parked();
+    assert!(calls.borrow().is_empty());
+}
+
+#[cfg(windows)]
+#[gpui::test]
+fn a_native_key_belongs_to_one_content_and_focus_generation(cx: &mut TestAppContext) {
+    let (workbench, cx, calls) = workbench_with(vec![kb_item("ctrl+p", "quickOpen", None)], cx);
+    let page = workbench.update_in(cx, |workbench, window, cx| {
+        let (events, mut queue) = futures::channel::mpsc::unbounded();
+        let id = format!("{}1", super::super::editor_insets::INSET_ID_PREFIX);
+        let mut page = crate::webview::Webview::for_event_test(&id, window, events);
+        let key = r#"{"channel":"did-keydown","data":{"key":"p","code":"KeyP","keyCode":80,"ctrlKey":true}}"#;
+        page.receive_for_test(key);
+        page.send("content", Value::Null);
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+        page.receive_for_test(key);
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+        // Replacing the iframe after dequeue must also cancel the deferred dispatch.
+        page.send("content", Value::Null);
+        page.receive_for_test(key);
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+        page
+    });
+    cx.run_until_parked();
+    assert_eq!(calls.borrow().len(), 1);
+    assert_eq!(calls.borrow()[0].0, "quickOpen");
+    let inset = workbench.update_in(cx, |workbench, window, cx| {
+        let (events, mut queue) = futures::channel::mpsc::unbounded();
+        let inset = crate::webview::Webview::for_event_test(page.id(), window, events);
+        inset.receive_for_test(r#"{"channel":"did-keydown","data":{"key":"p","code":"KeyP","keyCode":80,"ctrlKey":true}}"#);
+        window.focus(&workbench.editor_focus, cx);
+        workbench.handle_webview_event(queue.try_recv().unwrap(), window, cx);
+        inset
+    });
+    cx.run_until_parked();
+    assert!(!inset.view().is_closed(), "the focus change alone must cancel the key");
+    assert_eq!(calls.borrow().len(), 1);
+}
+
+#[cfg(windows)]
+#[gpui::test]
+fn a_deferred_webview_key_yields_to_a_new_focus_request(cx: &mut TestAppContext) {
+    let (workbench, cx, calls) = workbench_with(vec![kb_item("ctrl+p", "quickOpen", None)], cx);
+    let key = serde_json::json!({ "key": "p", "code": "KeyP", "keyCode": 80, "ctrlKey": true });
+    workbench.update_in(cx, |workbench, window, cx| {
+        super::super::webview_panels::page_keydown(&key, false, window, cx);
+        window.focus(&workbench.editor_focus, cx);
+    });
+    cx.run_until_parked();
+    assert!(calls.borrow().is_empty());
+    cx.update(|window, cx| super::super::webview_panels::page_keydown(&key, false, window, cx));
+    cx.run_until_parked();
+    assert_eq!(calls.borrow().len(), 1);
+    assert_eq!(calls.borrow()[0].0, "quickOpen");
+}
+
+/// webviewElement.ts `handleKeyEvent` dispatches keys returned by insets, notebook outputs and welcome media.
+/// A retired README cannot reach this fallback. The extension editor tests cover keys from mounted pages.
 #[gpui::test]
 fn a_key_any_webview_hands_back_runs_its_keybinding(cx: &mut TestAppContext) {
     let (workbench, cx, calls) = workbench_with(vec![kb_item("ctrl+p", "quickOpen", None)], cx);
     let event = |id: &str| crate::webview::WebviewEvent {
+        page_source: None,
         id: id.to_string(),
-        instance_id: None,
         channel: "did-keydown".into(),
         data: serde_json::json!({ "key": "p", "code": "KeyP", "keyCode": 80, "ctrlKey": true }),
         read: None,
     };
-    let ids = ["extension-editor-vscode.markdown-language-features".to_string(), format!("{}1", super::super::editor_insets::INSET_ID_PREFIX), format!("{}1", super::super::notebook_editor::WEBVIEW_ID_PREFIX)];
+    let ids = ["extension-editor-retired".to_string(), format!("{}1", super::super::editor_insets::INSET_ID_PREFIX), format!("{}1", super::super::notebook_editor::WEBVIEW_ID_PREFIX)];
     let mut ran = Vec::new();
     for id in &ids {
         workbench.update_in(cx, |workbench, window, cx| workbench.handle_webview_event(event(id), window, cx));
@@ -451,7 +579,7 @@ fn a_key_any_webview_hands_back_runs_its_keybinding(cx: &mut TestAppContext) {
     cx.run_until_parked();
     ran.push(("welcome".into(), calls.borrow_mut().drain(..).map(|(command, _)| command).collect()));
     let once = |id: &str| (id.to_string(), vec!["quickOpen".to_string()]);
-    assert_eq!(ran, [once(&ids[0]), once(&ids[1]), once(&ids[2]), once("welcome")]);
+    assert_eq!(ran, [(ids[0].clone(), vec![]), once(&ids[1]), once(&ids[2]), once("welcome")]);
 }
 
 /// keybindingRepeat.test.ts registers the editorActions.ts defaults and records the commands instead of moving groups.

@@ -12,7 +12,10 @@ use crate::contextkey::Expr;
 use crate::keybindings;
 use crate::keybindings_editor::Row;
 
-const EMPTY_CONTENT: &str = "// Place your key bindings in this file to override the defaults\n[\n]";
+/// `getEmptyContent`: the text of a new `keybindings.json`.
+pub fn empty_content() -> String {
+    format!("// {}\n[\n]", crate::nls::localize_key(Some("vs/workbench/services/keybinding/common/keybindingEditing#emptyKeybindingsHeader"), "Place your key bindings in this file to override the defaults"))
+}
 
 pub enum Change<'a> {
     /// `addKeybinding`: a new user keybinding of the row's command.
@@ -51,7 +54,7 @@ pub fn apply(content: Option<&str>, row: &Row, change: Change, options: &Formatt
 /// `resolveAndValidate`: an empty file gets the header and an array, one with only comments an array.
 fn valid_content(content: &str, options: &FormattingOptions) -> Result<String, String> {
     if content.is_empty() {
-        return Ok(EMPTY_CONTENT.to_string());
+        return Ok(empty_content());
     }
     let mut errors = Vec::new();
     let parsed = json::parse(content, &mut errors, ParseOptions { allow_trailing_comma: true, allow_empty_content: true, ..ParseOptions::default() });

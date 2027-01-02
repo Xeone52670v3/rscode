@@ -141,6 +141,30 @@ fn setting_links_lose_their_hashes_only_when_closed() {
 }
 
 #[test]
+fn modern_ui_settings_use_the_upstream_language_pack_descriptions() {
+    let registry = Registry::core();
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/browser/workbench.contribution": {
+            "modernUI": "Nowoczesny interfejs",
+            "modernUIEditorTabStyle": "Styl kart",
+            "modernUIUppercaseViewHeaders": "Wielkie litery",
+            "modernUIFrostedGlass": "Rozmycie tła",
+            "windowDensityLayout": "Gęstość układu"
+        }
+    }));
+    for (key, expected) in [
+        ("workbench.experimental.modernUI", "Nowoczesny interfejs"),
+        ("workbench.experimental.modernUIEditorTabStyle", "Styl kart"),
+        ("workbench.experimental.modernUIUppercaseViewHeaders", "Wielkie litery"),
+        ("workbench.modernUIFrostedGlass", "Rozmycie tła"),
+        ("window.density.layout", "Gęstość układu"),
+    ] {
+        let setting = super::parse_setting(key, registry.property(key).unwrap(), Target::UserLocal).unwrap();
+        assert_eq!(setting.description, [expected], "{key}");
+    }
+}
+
+#[test]
 fn localized_core_settings_keep_enum_order_and_untranslated_options() {
     let registry = Registry::core();
     let key = "editor.lineNumbers";
@@ -156,4 +180,18 @@ fn localized_core_settings_keep_enum_order_and_untranslated_options() {
     assert_eq!(options[1], "Wyświetl numery");
     assert_eq!(options[0], original[0]);
     assert_eq!(options[2..], original[2..]);
+}
+
+/// port-settings.json's own settings, whose keys start with `rscode/`.
+#[test]
+fn the_port_s_own_settings_are_described_in_the_display_language() {
+    let registry = Registry::core();
+    let gaps = crate::nls::test_pack::gaps("pl");
+    let _pack = crate::nls::test_pack::set(gaps.clone());
+    for key in ["extensions.stores", "window.appIcon", "window.glass.blur", "window.glass.opacity"] {
+        let setting = super::parse_setting(key, registry.property(key).unwrap(), Target::UserLocal).unwrap();
+        assert_eq!(setting.description.join("\n"), gaps["rscode/configuration"][key].as_str().unwrap());
+    }
+    let options = super::parse_setting("window.appIcon", registry.property("window.appIcon").unwrap(), Target::UserLocal).unwrap().enum_descriptions.unwrap();
+    assert_eq!(options[1], "Trzy pochylone gradientowe paski z wcięciami jak wiersze kodu, na czarnym tle.");
 }

@@ -49,6 +49,39 @@ fn a_paste_provider_edit_applies_and_the_widget_switches_edits(cx: &mut TestAppC
     assert!(!workbench.read_with(cx, |workbench, _| workbench.paste_widget_valid()), "a cursor move hides it");
 }
 
+/// mainThreadLanguageFeatures.ts: the `dispose` of a paste result releases the list the provider cached for the
+/// resolve. The post-paste widget keeps it until the widget goes; a paste done with its edits releases it at once.
+#[gpui::test]
+fn a_paste_releases_the_edits_the_provider_cached(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "paste-release", "");
+    let metadata = json!({ "supportsPaste": true, "pasteMimeTypes": ["text/plain"], "providedPasteEditKinds": ["markdown.link"] });
+    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(5), json!("*"), metadata]));
+    let link = |cache_id: u64| json!([{ "title": "Insert Link", "kind": { "value": "markdown.link" }, "insertText": "[bar]()", "_cacheId": [cache_id, 0] }]);
+    let released = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        receiver.try_iter().filter(|message| message.method == "$releasePasteEdits").map(|message| message.args).collect::<Vec<_>>()
+    };
+    cx.write_to_clipboard(ClipboardItem::new_string("bar".into()));
+
+    run(&workbench, cx, "editor.action.clipboardPasteAction");
+    answer(&receiver, "$providePasteEdits", link(3), cx);
+    assert_eq!(text(&workbench, cx), "[bar]()");
+    assert!(released(cx).is_empty(), "the widget can still switch back to the link");
+    run(&workbench, cx, "editor.hidePasteWidget");
+    assert_eq!(released(cx), [vec![json!(5), json!(3)]]);
+
+    run(&workbench, cx, "editor.action.clipboardPasteAction");
+    run(&workbench, cx, "editor.action.selectAll");
+    answer(&receiver, "$providePasteEdits", link(4), cx);
+    assert_eq!(released(cx), [vec![json!(5), json!(4)]], "the answers for a moved selection are dropped");
+
+    // Last, as its quick pick keeps the focus from the editor.
+    run(&workbench, cx, "editor.action.pasteAs");
+    answer(&receiver, "$providePasteEdits", link(5), cx);
+    workbench.update(cx, |workbench, cx| workbench.accept_paste_as_pick(0, cx));
+    assert_eq!(released(cx), [vec![json!(5), json!(5)]], "the pick is done with them once its edit applies");
+}
+
 /// Without a provider for the clipboard's types the editor pastes as before, at once.
 #[gpui::test]
 fn without_a_matching_provider_the_paste_is_the_default_one(cx: &mut TestAppContext) {
@@ -99,7 +132,7 @@ fn paste_as_picks_an_edit_and_paste_as_text_skips_the_providers(cx: &mut TestApp
     cx.write_to_clipboard(ClipboardItem::new_string("bar".into()));
     run(&workbench, cx, "editor.action.pasteAs");
     answer(&receiver, "$providePasteEdits", json!([{ "title": "Insert Link", "kind": { "value": "markdown.link" }, "insertText": "[bar]()" }]), cx);
-    let picked = workbench.read_with(cx, |workbench, _| workbench.paste_edits.pick.as_ref().map(|(edits, _)| edits.iter().map(|edit| edit.title.clone()).collect::<Vec<_>>()));
+    let picked = workbench.read_with(cx, |workbench, _| workbench.paste_edits.pick.as_ref().map(|(edits, _, _)| edits.iter().map(|edit| edit.title.clone()).collect::<Vec<_>>()));
     assert_eq!(picked, Some(vec!["Insert Link".to_owned(), "Insert Plain Text".to_owned()]));
     workbench.update(cx, |workbench, cx| workbench.accept_paste_as_pick(0, cx));
     cx.run_until_parked();
@@ -140,7 +173,7 @@ fn dropped_files_go_through_the_drop_providers(cx: &mut TestAppContext) {
     assert_eq!(calls[0].args[4]["items"][0][1]["fileData"]["name"], json!("c.md"));
     assert_eq!(calls[0].args[4]["items"][1][1]["asString"], json!("file:///elsewhere/c.md"));
     for call in calls {
-        let _ = call.reply.expect("a call").send(Ok(json!([{ "title": "Insert Link", "kind": "markdown.link", "insertText": "[c](c.md)", "yieldTo": [] }])));
+        let _ = call.reply.expect("a call").send(Ok(json!([{ "title": "Insert Link", "kind": "markdown.link", "insertText": "[c](c.md)", "yieldTo": [], "_cacheId": [2, 0] }])));
     }
     cx.run_until_parked();
     assert_eq!(text(&workbench, cx), "a[c](c.md)b");
@@ -150,6 +183,10 @@ fn dropped_files_go_through_the_drop_providers(cx: &mut TestAppContext) {
     workbench.update_in(cx, |workbench, window, cx| workbench.select_paste_edit(1, window, cx));
     cx.run_until_parked();
     assert_eq!(text(&workbench, cx), "a/elsewhere/c.mdb");
+    assert!(receiver.try_iter().all(|message| message.method != "$releaseDocumentOnDropEdits"), "the post-drop widget can still switch back");
+    run(&workbench, cx, "editor.hideDropWidget");
+    let released: Vec<_> = receiver.try_iter().filter(|message| message.method == "$releaseDocumentOnDropEdits").map(|message| message.args).collect();
+    assert_eq!(released, [vec![json!(6), json!(2)]], "mainThreadLanguageFeatures.ts releases the provider's cached list");
 }
 
 /// dataTransfer.ts `toExternalVSDataTransfer` on paste: the clipboard's files go to the providers as file items

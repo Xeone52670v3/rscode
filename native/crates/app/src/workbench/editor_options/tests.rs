@@ -145,6 +145,73 @@ fn open_plaintext<'a>(cx: &'a mut TestAppContext, test: &str, settings: &str) ->
     (workbench, cx, dir)
 }
 
+/// editorOptions.ts `EditorRulers.validate`.
+#[test]
+fn rulers_are_columns_with_a_color_or_without_one() {
+    let ruler = |column: usize, color: Option<&str>| Ruler { column, color: color.map(str::to_owned) };
+    assert_eq!(validate(&RULERS, Value::Null), []);
+    assert_eq!(validate(&RULERS, json!(80)), []);
+    assert_eq!(validate(&RULERS, json!([120, 80.7, "100", null, -1, 20000])), [ruler(0, None), ruler(80, None), ruler(120, None), ruler(10000, None)]);
+    assert_eq!(validate(&RULERS, json!([100, { "column": 80, "color": "#ff0000" }, { "color": "red" }])), [ruler(0, Some("red")), ruler(80, Some("#ff0000")), ruler(100, None)]);
+}
+
+/// rulers.ts: a 1px line at the column, as high as the editor. The lines and the space below them each draw their part,
+/// once, so a translucent ruler has one color.
+#[gpui::test]
+fn the_rulers_are_drawn_at_their_columns(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = open_plaintext(cx, "rulers", r##"{ "editor.rulers": [10, { "column": 5, "color": "var(--vscode-editorError-foreground)" }] }"##);
+    let (model_id, char_width) = workbench.read_with(cx, |workbench, _| (workbench.editors.active().unwrap().model_id, workbench.editors.viewport.char_width));
+    let ruler = |index: usize, part: &str, cx: &mut gpui::VisualTestContext| cx.debug_bounds(format!("ruler-{model_id}-{index}-{part}").leak());
+    let area = cx.debug_bounds(format!("text-area-{model_id}").leak()).unwrap();
+    let lines = cx.debug_bounds("editor-view-lines").unwrap();
+    for (index, column) in [(0, 5.), (1, 10.)] {
+        // The two lines of the file, then the space below them.
+        let parts: Vec<_> = ["line-0", "line-1", "0"].map(|part| ruler(index, part, cx).expect("the ruler is drawn")).into();
+        let mut top = area.top();
+        for bounds in parts {
+            assert!((f32::from(bounds.left() - lines.left()) - column * char_width).abs() < 0.6, "column {column}: {bounds:?}");
+            assert_eq!((bounds.size.width, bounds.top()), (gpui::px(1.), top));
+            top = bounds.bottom();
+        }
+        assert_eq!(top, area.bottom());
+        assert!(ruler(index, "1", cx).is_none());
+    }
+    assert!(ruler(2, "0", cx).is_none());
+    workbench.read_with(cx, |workbench, _| {
+        let colors: Vec<_> = workbench.ruler_columns(workbench.editors.active().unwrap(), 1.).into_iter().map(|(_, color)| color).collect();
+        assert_eq!(colors, [workbench.color("editorError.foreground"), workbench.color("editorRuler.foreground")]);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A wrapped line clips its text, not the rulers right of it.
+#[gpui::test]
+fn the_rulers_show_beside_a_wrapped_line(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = open_plaintext(cx, "rulers-wrap", r#"{ "editor.rulers": [2, 30], "editor.wordWrap": "wordWrapColumn", "editor.wordWrapColumn": 10 }"#);
+    workbench.update(cx, |workbench, cx| {
+        workbench.editors.active_mut().unwrap().type_text("aaaa bbbb cccc dddd eeee ").unwrap();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let (model_id, char_width, view_lines) = workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        (editor.model_id, workbench.editors.viewport.char_width, editor.view_line_count())
+    });
+    assert!(view_lines > 3, "a line in three parts and the empty last one");
+    let lines = cx.debug_bounds("editor-view-lines").unwrap();
+    for view_line in 0..view_lines {
+        for (index, column) in [(0, 2.), (1, 30.)] {
+            // The last part of the line clips nothing right of it, nor does the empty line after it.
+            let part = if index == 1 && view_line + 2 < view_lines { "beside" } else { "line" };
+            let bounds = cx.debug_bounds(format!("ruler-{model_id}-{index}-{part}-{view_line}").leak()).unwrap_or_else(|| panic!("line {view_line} draws the ruler at {column}"));
+            assert!((f32::from(bounds.left() - lines.left()) - column * char_width).abs() < 0.6, "line {view_line}, column {column}: {bounds:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// viewLayout.ts / textEditor.ts: `scrollBeyondLastLine` follows the setting and the language block; the workbench
 /// helper feeds the viewport, overview ruler and minimap.
 #[gpui::test]
@@ -202,7 +269,7 @@ fn the_mouse_find_scroll_and_minimap_options_take_the_language_block(cx: &mut Te
         "editor.minimap.enabled": false, "editor.minimap.side": "left", "editor.minimap.autohide": "scroll", "editor.minimap.renderCharacters": false, "editor.minimap.scale": 2,
         "editor.multiCursorModifier": "ctrlCmd", "editor.scrollOnMiddleClick": true, "editor.stickyScroll.maxLineCount": 2,
         "editor.find.loop": false, "editor.find.findOnType": false, "editor.find.addExtraSpaceOnTop": false, "editor.selectedTextMatchMode": "caseSensitive",
-        "editor.mouseWheelZoom": true, "editor.columnSelection": true, "editor.doubleClickSelectsBlock": false, "editor.smoothScrolling": true,
+        "editor.mouseWheelZoom": true, "editor.cursorSurroundingLines": 3, "editor.cursorSurroundingLinesStyle": "all", "editor.columnSelection": true, "editor.doubleClickSelectsBlock": false, "editor.smoothScrolling": true,
         "editor.contextmenu": false, "editor.definitionLinkOpensInPeek": true, "editor.mouseMiddleClickAction": "openLink"
     } }"#;
     let (workbench, cx, dir) = open_plaintext(cx, "sites", settings);
@@ -224,6 +291,7 @@ fn the_mouse_find_scroll_and_minimap_options_take_the_language_block(cx: &mut Te
             ("find.addExtraSpaceOnTop", !workbench.active_editor_option(&FIND_ADD_EXTRA_SPACE_ON_TOP)),
             ("selectedTextMatchMode", workbench.active_editor_option(&SELECTED_TEXT_MATCH_MODE) == "caseSensitive"),
             ("mouseWheelZoom", workbench.active_editor_option(&MOUSE_WHEEL_ZOOM)),
+            ("cursorSurroundingLines", workbench.editors.viewport.surrounding_lines == (3, true)),
             ("columnSelection", workbench.active_editor_option(&COLUMN_SELECTION)),
             ("doubleClickSelectsBlock", !workbench.active_editor_option(&DOUBLE_CLICK_SELECTS_BLOCK)),
             ("smoothScrolling", workbench.active_editor_option(&SMOOTH_SCROLLING)),
@@ -234,6 +302,38 @@ fn the_mouse_find_scroll_and_minimap_options_take_the_language_block(cx: &mut Te
         let wrong: Vec<_> = checks.iter().filter(|(_, ok)| !ok).map(|(option, _)| *option).collect();
         assert_eq!(wrong, Vec::<&str>::new());
     });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// currentLineHighlight.ts `_shouldRenderInContent` and `_shouldRenderInMargin`.
+#[gpui::test]
+fn the_line_highlight_follows_its_settings(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = open_plaintext(cx, "line-highlight", "{}");
+    let draw = |settings: [(&str, Value); 2], focused: bool, selected: bool, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| {
+            for (key, value) in settings {
+                workbench.update_setting(key, value);
+            }
+            let end = usize::from(selected);
+            let editor = workbench.editors.active_mut().unwrap();
+            editor.set_selections(vec![crate::editor::Selection { anchor: crate::editor::Position::new(0, 0), head: crate::editor::Position::new(0, end) }]);
+            window.activate_window();
+            if focused { window.focus(&workbench.editor_focus, cx) } else { window.blur(cx) }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        (cx.debug_bounds("current-line-content-0").is_some(), cx.debug_bounds("current-line-margin-0").is_some())
+    };
+    let settings = |highlight: &str, only_when_focus: bool| [("editor.renderLineHighlight", json!(highlight)), ("editor.renderLineHighlightOnlyWhenFocus", json!(only_when_focus))];
+    for (highlight, shown) in [("line", (true, false)), ("none", (false, false)), ("gutter", (false, true)), ("all", (true, true))] {
+        assert_eq!(draw(settings(highlight, false), true, false, cx), shown, "{highlight}");
+        assert_eq!(draw(settings(highlight, false), false, false, cx), shown, "{highlight} without the focus");
+        assert_eq!(draw(settings(highlight, true), true, false, cx), shown, "{highlight} only with the focus, which it has");
+        assert_eq!(draw(settings(highlight, true), false, false, cx), (false, false), "{highlight} only with the focus");
+        assert_eq!(draw(settings(highlight, false), true, true, cx), (false, shown.1), "{highlight} with a selection");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -256,6 +356,97 @@ fn ctrl_cmd_adds_a_cursor_with_the_key_of_the_os(cx: &mut TestAppContext) {
             workbench.click_text(1, 0., gpui::Modifiers::command(), false, 1, cx);
             assert_eq!(cursors(workbench), 1, "Super adds no cursor");
         }
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A configuration notification can be followed by revealRange before the next layout.
+#[gpui::test]
+fn a_reveal_uses_changed_margins_before_layout(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = open_plaintext(cx, "surrounding-reload", r#"{ "editor.stickyScroll.enabled": false }"#);
+    let file = dir.join("long.txt");
+    std::fs::write(&file, "x\n".repeat(200)).unwrap();
+    workbench.update_in(cx, |w, window, cx| w.open_file(file, true, window, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, _, cx| {
+        let viewport = w.editors.viewport;
+        assert_eq!(viewport.surrounding_lines, (0, false));
+        let line = (viewport.height / viewport.line_height) as usize - 2;
+        let selection = json!({ "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 1 });
+        std::fs::write(dir.join("User/settings.json"), r#"{ "editor.stickyScroll.enabled": false, "[plaintext]": { "editor.cursorSurroundingLines": 8 } }"#).unwrap();
+        w.reload_changed_settings_files(cx);
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, false));
+        w.reveal_host_range(&selection, &json!(0), cx).unwrap();
+        assert!(w.editors.active().unwrap().scroll.top > 0.);
+        w.update_setting("editor.cursorSurroundingLinesStyle", json!("all"));
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, true));
+        w.set_model_language("file", &dir.join("long.txt"), "other", cx);
+        assert_eq!(w.editors.viewport.surrounding_lines, (0, true));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// mainThreadEditors.ts can reveal again in a background editor before that group has drawn a frame.
+#[gpui::test]
+fn a_background_show_keeps_the_opened_language_margins_without_a_selection(cx: &mut TestAppContext) {
+    let settings = r#"{ "editor.stickyScroll.enabled": false, "editor.cursorSurroundingLines": 0, "[plaintext]": { "editor.cursorSurroundingLines": 8 } }"#;
+    let (workbench, cx, dir) = open_plaintext(cx, "surrounding-background", settings);
+    let file = dir.join("b.other");
+    std::fs::write(&file, "x\n".repeat(200)).unwrap();
+    let uri = crate::editor::uri_value("file", &file);
+    let original = workbench.update_in(cx, |w, window, cx| {
+        let original = w.editors.id;
+        w.try_show_text_document(&uri, &serde_json::json!({ "position": 1, "pinned": true }), window, cx).unwrap();
+        assert_ne!(original, w.editors.id);
+        original
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, window, cx| {
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, false));
+        w.editors.active_mut().unwrap().document_mut().language_id = "other".into();
+        w.activate_group(original);
+        w.editors_changed(cx);
+        let id = w.try_show_text_document(&uri, &serde_json::json!({ "position": 1, "preserveFocus": true, "activation": 2 }), window, cx).unwrap();
+        assert_eq!(w.editors.id, original);
+        w.with_host_editor(&[id], |w| {
+            assert_ne!(w.editors.id, original);
+            let viewport = w.editors.viewport;
+            assert_eq!(viewport.surrounding_lines, (0, false));
+            let line = (viewport.height / viewport.line_height) as usize - 2;
+            let range = serde_json::json!({ "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 1 });
+            w.reveal_host_range(&range, &serde_json::json!(0), cx)?;
+            assert_eq!(w.editors.active().unwrap().scroll.top, 0.);
+            Ok(serde_json::Value::Null)
+        }).unwrap();
+        assert_eq!(w.editors.id, original);
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, false));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A document opened with a selection scrolls by its own language's `cursorSurroundingLines`, not by those of the editor
+/// that was there before.
+#[gpui::test]
+fn an_opened_selection_keeps_the_lines_of_its_own_language(cx: &mut TestAppContext) {
+    let settings = r#"{ "editor.stickyScroll.enabled": false, "editor.cursorSurroundingLines": 0, "[plaintext]": { "editor.cursorSurroundingLines": 8 } }"#;
+    let (workbench, cx, dir) = open_plaintext(cx, "surrounding-opened", settings);
+    let file = dir.join("b.other");
+    std::fs::write(&file, "x\n".repeat(200)).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert_eq!(workbench.editors.viewport.surrounding_lines, (8, false));
+        let uri = crate::editor::uri_value("file", &file);
+        workbench.try_show_text_document(&uri, &serde_json::json!({}), window, cx).unwrap();
+        workbench.editors.active_mut().unwrap().document_mut().language_id = "other".into();
+        // The last line that fits: with lines kept below it the editor would scroll.
+        let viewport = workbench.editors.viewport;
+        let line = (viewport.height / viewport.line_height) as usize - 2;
+        let selection = serde_json::json!({ "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 1 });
+        workbench.try_show_text_document(&uri, &serde_json::json!({ "selection": selection, "selectionRevealType": 1 }), window, cx).unwrap();
+        assert_eq!(workbench.editors.active().unwrap().scroll.top, 0.);
+        // A separate reveal can arrive before another layout.
+        assert_eq!(workbench.editors.viewport.surrounding_lines, (0, false));
+        workbench.reveal_host_range(&selection, &serde_json::json!(0), cx).unwrap();
+        assert_eq!(workbench.editors.active().unwrap().scroll.top, 0.);
     });
     std::fs::remove_dir_all(dir).unwrap();
 }

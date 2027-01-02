@@ -8,10 +8,10 @@ use block2::RcBlock;
 use futures::channel::oneshot;
 use gpui::App;
 use icu_normalizer::ComposingNormalizerBorrowed;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSavePanel, NSTextField, NSView};
+use objc2_app_kit::{NSApplication, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSavePanel, NSTextField, NSView, NSWindow};
 use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 use super::{FileDialog, FileDialogLock, default_location};
@@ -22,12 +22,8 @@ pub(super) fn show_open_dialog(mut dialog: FileDialog, cx: &App) -> oneshot::Rec
         dialog.default_path = None;
     }
     let mtm = MainThreadMarker::new().expect("dialogs open on the main thread");
-    let panel = NSOpenPanel::openPanel(mtm);
-    panel.setCanChooseFiles(dialog.files);
-    panel.setCanChooseDirectories(dialog.folders);
-    panel.setAllowsMultipleSelection(dialog.multiple);
+    let panel = open_panel(&dialog, mtm);
     panel.setCanCreateDirectories(true);
-    panel.setTreatsFilePackagesAsDirectories(dialog.packages_as_directories);
     let format = setup(&panel, &dialog, mtm);
     if format.is_some() {
         panel.setAccessoryViewDisclosed(true);
@@ -37,6 +33,31 @@ pub(super) fn show_open_dialog(mut dialog: FileDialog, cx: &App) -> oneshot::Rec
         true => reader.URLs().iter().filter_map(|url| url_path(&url)).collect(),
         false => Vec::new(),
     })
+}
+
+fn open_panel(dialog: &FileDialog, mtm: MainThreadMarker) -> Retained<NSOpenPanel> {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(dialog.files);
+    panel.setCanChooseDirectories(dialog.folders);
+    panel.setAllowsMultipleSelection(dialog.multiple);
+    panel.setTreatsFilePackagesAsDirectories(dialog.packages_as_directories);
+    panel
+}
+
+/// Chromium's FileSelectHelper in Electron. WebKit supplies the owner outside a GPUI update, so the sheet can
+/// start now. Only workbench dialogs may fall back to a standalone panel.
+pub(crate) fn show_webview_open_panel(window: &NSWindow, dialog: FileDialog, done: impl FnOnce(Option<Retained<NSArray<NSURL>>>) + 'static) -> Option<Retained<NSOpenPanel>> {
+    let Some(lock) = FileDialogLock::acquire(Some(std::ptr::from_ref(window) as usize), &dialog) else {
+        done(None);
+        return None;
+    };
+    let panel = open_panel(&dialog, window.mtm());
+    // Chromium's select_file_dialog_bridge.mm leaves New Folder off for file and folder uploads.
+    panel.setCanCreateDirectories(false);
+    let reader = Weak::from_retained(&panel);
+    let handler = panel_handler(lock, None, move |ok| done(reader.load().filter(|_| ok).map(|panel| panel.URLs())));
+    panel.beginSheetModalForWindow_completionHandler(window, &handler);
+    Some(panel)
 }
 
 pub(super) fn show_save_dialog(dialog: FileDialog, cx: &App) -> oneshot::Receiver<Option<PathBuf>> {
@@ -58,13 +79,8 @@ fn show<T: 'static>(dialog: &FileDialog, panel: &NSSavePanel, format: Option<Ret
         let _ = sender.send(refused);
         return receiver;
     };
-    let sender = Cell::new(Some((sender, crate::dialog::OpenDialog::new(), lock)));
-    let handler = RcBlock::new(move |response: NSModalResponse| {
-        // The Format pop-up's target lives as long as its sheet.
-        let _target = &format;
-        if let Some((sender, _open, _lock)) = sender.take() {
-            let _ = sender.send(read(response == NSModalResponseOK));
-        }
+    let handler = panel_handler(lock, format, move |ok| {
+        let _ = sender.send(read(ok));
     });
     let panel = panel.retain();
     // Begun after this update returns, as the message box sheets are.
@@ -77,6 +93,17 @@ fn show<T: 'static>(dialog: &FileDialog, panel: &NSSavePanel, format: Option<Ret
         })
         .detach();
     receiver
+}
+
+/// Keep the Format picker target, the window lock and the open-dialog count until AppKit replies.
+fn panel_handler(lock: FileDialogLock, format: Option<Retained<FormatHandler>>, done: impl FnOnce(bool) + 'static) -> RcBlock<dyn Fn(NSModalResponse)> {
+    let reply = Cell::new(Some((done, crate::dialog::OpenDialog::new(), lock)));
+    RcBlock::new(move |response: NSModalResponse| {
+        let _target = &format;
+        if let Some((done, _open, _lock)) = reply.take() {
+            done(response == NSModalResponseOK);
+        }
+    })
 }
 
 /// file_dialog_mac.mm `SetupDialog` and `SetAllowedFileTypes`; the Format pop-up's target, if any.
@@ -144,7 +171,7 @@ fn add_format_picker(panel: &NSSavePanel, filters: &[(String, Vec<String>)], typ
     let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 200., 32.));
     let label = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0., 0., 60., 22.));
     label.setEditable(false);
-    label.setStringValue(&NSString::from_str("Format:"));
+    label.setStringValue(&NSString::from_str(&crate::nls::localize_args("rscode/workbench/fileDialog#format", "Format:", &[])));
     label.setBordered(false);
     label.setBezeled(false);
     label.setDrawsBackground(false);
@@ -208,6 +235,23 @@ fn url_path(url: &NSURL) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sheet_replies_once_and_releases_the_window_lock() {
+        let dialog = FileDialog::default();
+        let lock = FileDialogLock::acquire(Some(1), &dialog).unwrap();
+        let replies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = replies.clone();
+        let handler = panel_handler(lock, None, move |ok| record.borrow_mut().push(ok));
+        assert!(crate::dialog::has_open_dialogs());
+        assert!(FileDialogLock::acquire(Some(1), &dialog).is_none());
+
+        handler.call((objc2_app_kit::NSModalResponseCancel,));
+        handler.call((NSModalResponseOK,));
+        assert_eq!(*replies.borrow(), vec![false]);
+        assert!(!crate::dialog::has_open_dialogs());
+        assert!(FileDialogLock::acquire(Some(1), &dialog).is_some());
+    }
 
     #[test]
     fn filters_keep_the_last_extension_part_and_star_allows_all() {

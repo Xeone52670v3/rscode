@@ -469,7 +469,7 @@ impl Workbench {
             if let Some(uri) = &open {
                 let uri = json!({ "scheme": uri.scheme, "authority": uri.authority, "path": uri.path });
                 if let Err(error) = workbench.try_show_text_document(&uri, &options, window, cx) {
-                    workbench.notify_error(error["message"].as_str().unwrap_or("Unable to open the editor").to_owned());
+                    workbench.notify_error(error["message"].as_str().map_or_else(|| crate::nls::localize_args("rscode/workbench/errors#openEditor", "Unable to open the editor", &[]), str::to_owned));
                 }
             }
             cx.notify();

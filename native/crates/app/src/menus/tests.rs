@@ -172,6 +172,20 @@ fn extension_menu_items() {
     assert_eq!(ids(&menu_actions(&items, MenuId::ExplorerContext, &no_context())), ["a.alt"]);
 }
 
+/// `MenuRegistry.addCommand` overwrites: an item and its alt take the last registration of their ids, also one that a
+/// later extension makes.
+#[test]
+fn the_last_registration_of_a_command_fills_the_menus() {
+    let commands = |name: &str| json!([{ "command": "shared.open", "title": format!("Open {name}"), "enablement": name }, { "command": "shared.alt", "title": format!("Alt {name}") }]);
+    let extensions = [
+        extension("a", json!({ "commands": commands("a"), "menus": { "explorer/context": [{ "command": "shared.open", "alt": "shared.alt" }] } })),
+        extension("b", json!({ "commands": commands("b") })),
+    ];
+    let context = HashMap::from([("b".to_string(), json!(true))]);
+    let open = MenuAction::Command { id: "shared.open".into(), title: "Open b".into(), enabled: true, checked: false, alt: Some(("shared.alt".into(), "Alt b".into())) };
+    assert_eq!(menu_actions(&extension_menus(&extensions), MenuId::ExplorerContext, &context), [open]);
+}
+
 /// menusExtensionPoint.ts `apiMenus`: the keys of the menus a view of the port shows.
 #[test]
 fn api_menu_keys_reach_their_menus() {
@@ -370,6 +384,55 @@ fn layout_density_is_in_the_manage_menu_with_the_current_density_checked() {
         _ => unreachable!(),
     }).collect();
     assert_eq!(checked, [("workbench.action.setLayoutDensity.default", false), ("workbench.action.setLayoutDensity.compact", true)]);
+}
+
+/// toggleRenderWhitespace.ts: Render Whitespace sits in Appearance's `4_editor` group between Sticky Scroll and
+/// Render Control Characters, and its five actions are checked by `editor.renderWhitespace`.
+#[test]
+fn render_whitespace_is_in_appearance_with_the_current_value_checked() {
+    let registry = workbench_menus();
+    let context = HashMap::from([("config.editor.renderWhitespace".to_owned(), json!("trailing"))]);
+    let actions = menu_actions(&registry, MenuId::MenubarAppearanceMenu, &context);
+    let appearance = ids(&actions);
+    let at = appearance.iter().position(|id| *id == "Render Whitespace").expect("the submenu");
+    assert_eq!(appearance[at - 1], "editor.action.toggleStickyScroll");
+    assert_eq!(appearance[at + 1], "editor.action.toggleRenderControlCharacter");
+    let options = menu_actions(&registry, MenuId::EditorRenderWhitespaceSubmenu, &context);
+    let checked: Vec<_> = options.iter().map(|action| match action {
+        MenuAction::Command { id, checked, .. } => (id.as_str(), *checked),
+        _ => unreachable!(),
+    }).collect();
+    assert_eq!(checked, [
+        ("editor.action.renderWhitespace.none", false),
+        ("editor.action.renderWhitespace.boundary", false),
+        ("editor.action.renderWhitespace.selection", false),
+        ("editor.action.renderWhitespace.trailing", true),
+        ("editor.action.renderWhitespace.all", false),
+    ]);
+}
+
+/// toggleRenderWhitespace.ts: the submenu is absent from the reference dump's `nlsKeys`, so its titles
+/// resolve by their own keys.
+#[test]
+fn render_whitespace_titles_follow_their_own_keys() {
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/contrib/codeEditor/browser/toggleRenderWhitespace": {
+            "renderWhitespace": "Leerzeichen anzeigen",
+            "renderWhitespace.setNone": "Keine",
+            "renderWhitespace.setBoundary": "Grenze",
+            "renderWhitespace.setSelection": "Auswahl",
+            "renderWhitespace.setTrailing": "Nachlaufend",
+            "renderWhitespace.setAll": "Alle",
+        },
+    }));
+    let registry = workbench_menus();
+    let titles: Vec<_> = registry
+        .iter()
+        .filter(|item| matches!(item.menu, MenuId::MenubarAppearanceMenu | MenuId::EditorRenderWhitespaceSubmenu))
+        .filter(|item| item.title == "Leerzeichen anzeigen" || item.menu == MenuId::EditorRenderWhitespaceSubmenu)
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(titles, ["Leerzeichen anzeigen", "Keine", "Grenze", "Auswahl", "Nachlaufend", "Alle"]);
 }
 
 #[test]

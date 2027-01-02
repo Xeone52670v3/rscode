@@ -73,8 +73,11 @@ pub fn on_battery_power() -> bool {
     unsafe { GetSystemPowerStatus(&mut status) != 0 && status.ACLineStatus == 0 }
 }
 
-/// Chromium's `prefers-reduced-motion` on Windows: client area animations are off.
+/// Chromium's `prefers-reduced-motion` on Windows: client area animations are off (cached once observer runs).
 pub fn animations_disabled() -> bool {
+    if ANIMATIONS_CACHED.load(Ordering::Acquire) {
+        return ANIMATIONS_DISABLED.load(Ordering::Relaxed);
+    }
     !system_parameter(SPI_GETCLIENTAREAANIMATION)
 }
 
@@ -136,21 +139,23 @@ static DISPLAY_CHANGES: Mutex<Vec<UnboundedSender<()>>> = Mutex::new(Vec::new())
 static OBSERVING: Once = Once::new();
 static ON_BATTERY: AtomicBool = AtomicBool::new(false);
 static SCREEN_READER: AtomicBool = AtomicBool::new(false);
+static ANIMATIONS_DISABLED: AtomicBool = AtomicBool::new(false);
+static ANIMATIONS_CACHED: AtomicBool = AtomicBool::new(false);
 
 /// powerMonitor's Windows events as ExtHostPower methods; Electron has no `shutdown` event on Windows.
 pub fn watch(events: UnboundedSender<PowerEvent>) {
-    EVENTS.lock().unwrap().push(events);
+    EVENTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(events);
     observe();
 }
 
 /// Electron's `nativeTheme` `updated`: reduced motion, high contrast or the screen reader flag changed.
 pub fn watch_accessibility_display(changed: UnboundedSender<()>) {
-    DISPLAY_CHANGES.lock().unwrap().push(changed);
+    DISPLAY_CHANGES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(changed);
     observe();
 }
 
 fn send(event: PowerEvent) {
-    EVENTS.lock().unwrap().retain(|events| events.unbounded_send(event.clone()).is_ok());
+    EVENTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|events| events.unbounded_send(event.clone()).is_ok());
 }
 
 /// power_monitor_win.cc's hidden top-level window on a thread of its own: a message-only window gets no
@@ -161,14 +166,26 @@ fn observe() {
         SCREEN_READER.store(system_parameter(SPI_GETSCREENREADER), Ordering::Relaxed);
         std::thread::spawn(|| {
             let class = w!("RSCodePowerMonitorHostWindow");
-            // SAFETY: the class is registered once with a static window procedure; `msg` is alive for each call.
-            unsafe {
+            // SAFETY: the class is registered once with a static window procedure.
+            let window = unsafe {
                 let instance = GetModuleHandleW(std::ptr::null());
                 RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class, ..std::mem::zeroed() });
-                let window = CreateWindowExW(WS_EX_NOACTIVATE, class, std::ptr::null(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
-                if window.is_null() {
-                    return;
+                CreateWindowExW(WS_EX_NOACTIVATE, class, std::ptr::null(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null())
+            };
+            if window.is_null() {
+                return;
+            }
+            ANIMATIONS_DISABLED.store(!system_parameter(SPI_GETCLIENTAREAANIMATION), Ordering::Relaxed);
+            ANIMATIONS_CACHED.store(true, Ordering::Release);
+            struct CacheGuard;
+            impl Drop for CacheGuard {
+                fn drop(&mut self) {
+                    ANIMATIONS_CACHED.store(false, Ordering::Release);
                 }
+            }
+            let _cache_guard = CacheGuard;
+            // SAFETY: `window` is the valid handle created above on this thread; `msg` is alive for each call.
+            unsafe {
                 WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -192,9 +209,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => send(("$onDidResume", Vec::new())),
         (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => send(("$onDidLockScreen", Vec::new())),
         (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => send(("$onDidUnlockScreen", Vec::new())),
-        (WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION | SPI_SETHIGHCONTRAST | SPI_SETSCREENREADER) => {
+        (WM_SETTINGCHANGE, 0 | SPI_SETCLIENTAREAANIMATION | SPI_SETHIGHCONTRAST | SPI_SETSCREENREADER) => {
             SCREEN_READER.store(system_parameter(SPI_GETSCREENREADER), Ordering::Relaxed);
-            DISPLAY_CHANGES.lock().unwrap().retain(|changed| changed.unbounded_send(()).is_ok());
+            ANIMATIONS_DISABLED.store(!system_parameter(SPI_GETCLIENTAREAANIMATION), Ordering::Relaxed);
+            DISPLAY_CHANGES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|changed| changed.unbounded_send(()).is_ok());
         }
         _ => {}
     }

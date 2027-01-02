@@ -32,7 +32,7 @@ pub fn resolve(
     expand(text, context, config, &mut Vec::new())
 }
 
-/// Ports `AbstractVariableResolverService.resolveAsync` for any config: applies the `osx`
+/// Ports `AbstractVariableResolverService.resolveAsync` for any config: applies the active OS
 /// platform keys of the root object like `ConfigurationResolverExpression.applyPlatformSpecificKeys`,
 /// then resolves every string value and object key.
 pub fn resolve_value(
@@ -40,11 +40,22 @@ pub fn resolve_value(
     context: &VariableContext,
     config: &dyn Fn(&str) -> Option<Value>,
 ) -> Result<Value, String> {
+    resolve_value_on(value, context, config, std::env::consts::OS)
+}
+
+/// `resolve_value` for an explicit OS name (`"windows"`, `"macos"`, `"linux"`), so tests cover every overlay on any host.
+fn resolve_value_on(
+    value: &Value,
+    context: &VariableContext,
+    config: &dyn Fn(&str) -> Option<Value>,
+    os: &str,
+) -> Result<Value, String> {
     let Value::Object(root) = value else {
         return resolve_any(value, context, config);
     };
     let mut root = root.clone();
-    if let Some(Value::Object(platform)) = root.get("osx").cloned() {
+    let platform_key = config::variables::platform_section_for(os);
+    if let Some(Value::Object(platform)) = root.get(platform_key).cloned() {
         for (key, value) in platform {
             root.insert(key, value);
         }
@@ -217,10 +228,7 @@ fn evaluate_single_variable(
                 ));
             };
             // Windows names variables in any case (variableResolver.ts lowercases them there).
-            if cfg!(windows) {
-                return Ok(context.env.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.clone()).unwrap_or_default());
-            }
-            Ok(context.env.get(name).cloned().unwrap_or_default())
+            Ok(config::variables::env_var_on(&context.env, name, cfg!(windows)).unwrap_or_default().to_string())
         }
         "config" => {
             let Some(section) = argument else {
@@ -329,7 +337,7 @@ fn workspace_folder_for_file<'a>(
     folders
         .iter()
         .map(|(_, path)| path)
-        .filter(|path| file.starts_with(path))
+        .filter(|path| config::workspace::path_is_equal_or_parent(file, path))
         .max_by_key(|path| path.components().count())
 }
 
@@ -345,17 +353,19 @@ fn js_string(value: &Value) -> String {
     }
 }
 
-/// Ports posix `paths.basename`.
+/// Ports `paths.basename`.
 fn basename(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    path.trim_end_matches(is_sep).rsplit(is_sep).next().unwrap_or("")
 }
 
-/// Ports posix `paths.dirname`.
+/// Ports `paths.dirname` (`win32.dirname` on Windows, `posix.dirname` elsewhere).
 fn dirname(path: &str) -> String {
     match Path::new(path).parent() {
         Some(parent) if parent.as_os_str().is_empty() => ".".to_string(),
         Some(parent) => parent.to_string_lossy().into_owned(),
         None if path.starts_with('/') => "/".to_string(),
+        None if cfg!(windows) && path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic() => path.to_string(),
         None => ".".to_string(),
     }
 }
@@ -368,18 +378,23 @@ fn extname(name: &str) -> &str {
     }
 }
 
-/// Ports posix `paths.relative` for absolute paths.
+/// Ports `paths.relative` for absolute paths (case-insensitive and cross-drive safe on Windows).
 fn relative(from: &str, to: &str) -> String {
-    let from: Vec<Component> = Path::new(from).components().collect();
-    let to: Vec<Component> = Path::new(to).components().collect();
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let mut parts = vec![".."; from.len() - common];
+    let from_comps: Vec<Component> = config::workspace::strip_verbatim_prefix(Path::new(from)).components().collect();
+    let to_comps: Vec<Component> = config::workspace::strip_verbatim_prefix(Path::new(to)).components().collect();
+    if let (Some(Component::Prefix(_)), Some(Component::Prefix(_))) = (from_comps.first(), to_comps.first())
+        && !config::workspace::component_eq(&from_comps[0], &to_comps[0])
+    {
+        return to.to_string();
+    }
+    let common = from_comps.iter().zip(&to_comps).take_while(|(a, b)| config::workspace::component_eq(a, b)).count();
+    let mut parts = vec![".."; from_comps.len() - common];
     parts.extend(
-        to[common..]
+        to_comps[common..]
             .iter()
             .map(|part| part.as_os_str().to_str().unwrap_or("")),
     );
-    parts.join("/")
+    parts.join(std::path::MAIN_SEPARATOR_STR)
 }
 
 #[cfg(test)]
@@ -443,18 +458,36 @@ mod tests {
 
     #[test]
     fn does_not_preserve_platform_config_even_when_not_matched() {
+        let expected = match config::variables::platform_section_for(std::env::consts::OS) {
+            "windows" => "windows.exe",
+            "linux" => "linux.sh",
+            _ => "osx.sh",
+        };
         let config = json!({ "program": "osx.sh", "windows": { "program": "windows.exe" }, "linux": { "program": "linux.sh" } });
         let resolved = resolve_value(&config, &context(true), &no_config).unwrap();
-        assert_eq!(resolved, json!({ "program": "osx.sh" }));
+        assert_eq!(resolved, json!({ "program": expected }));
+        for (os, expected) in [("windows", "windows.exe"), ("macos", "osx.sh"), ("linux", "linux.sh")] {
+            let resolved = resolve_value_on(&config, &context(true), &no_config, os).unwrap();
+            assert_eq!(resolved, json!({ "program": expected }), "os={os}");
+        }
     }
 
     #[test]
     fn apples_platform_specific_config() {
+        let expected = match config::variables::platform_section_for(std::env::consts::OS) {
+            "windows" => "windows.exe",
+            "linux" => "linux.sh",
+            _ => "osx.sh",
+        };
         let config = json!({ "windows": { "program": "windows.exe" }, "osx": { "program": "osx.sh" }, "linux": { "program": "linux.sh" } });
         let original = config.clone();
         let resolved = resolve_value(&config, &context(true), &no_config).unwrap();
-        assert_eq!(resolved, json!({ "program": "osx.sh" }));
+        assert_eq!(resolved, json!({ "program": expected }));
         assert_eq!(config, original);
+        for (os, expected) in [("windows", "windows.exe"), ("macos", "osx.sh"), ("linux", "linux.sh")] {
+            let resolved = resolve_value_on(&config, &context(true), &no_config, os).unwrap();
+            assert_eq!(resolved, json!({ "program": expected }), "os={os}");
+        }
     }
 
     #[test]
@@ -730,11 +763,12 @@ mod tests {
         context.selected_text = Some("hello".to_string());
         context.home = Some(PathBuf::from("/Users/me"));
         context.cwd = PathBuf::from("/tmp");
+        let expected_relative = if cfg!(windows) { r"src\app.test.ts" } else { "src/app.test.ts" };
         let cases = [
             ("${file}", "/VSCode/workspaceLocation/src/app.test.ts"),
             ("${fileWorkspaceFolder}", "/VSCode/workspaceLocation"),
             ("${fileWorkspaceFolderBasename}", "workspaceLocation"),
-            ("${relativeFile}", "src/app.test.ts"),
+            ("${relativeFile}", expected_relative),
             ("${relativeFileDirname}", "src"),
             ("${fileBasename}", "app.test.ts"),
             ("${fileBasenameNoExtension}", "app.test"),
@@ -778,5 +812,19 @@ mod tests {
             resolve("${fileBasename}", &context, &no_config).unwrap_err(),
             "Variable ${fileBasename} can not be resolved. Please open an editor."
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_and_case_insensitive_variables() {
+        let mut context = context(true);
+        context.folders = vec![("workspaceLocation".to_string(), PathBuf::from(r"C:\VSCode\WorkspaceLocation"))];
+        context.folder = Some(PathBuf::from(r"c:\vscode\workspacelocation"));
+        context.file = Some(PathBuf::from(r"C:\VSCode\WorkspaceLocation\src\app.test.ts"));
+        assert_eq!(resolve("${relativeFile}", &context, &no_config).unwrap(), r"src\app.test.ts");
+        assert_eq!(resolve("${fileWorkspaceFolder}", &context, &no_config).unwrap(), r"C:\VSCode\WorkspaceLocation");
+        assert_eq!(resolve("${fileBasename}", &context, &no_config).unwrap(), "app.test.ts");
+        assert_eq!(relative(r"C:\VSCode\WorkspaceLocation", r"D:\Other\file.ts"), r"D:\Other\file.ts");
+        assert_eq!(dirname(r"C:\"), r"C:\");
     }
 }

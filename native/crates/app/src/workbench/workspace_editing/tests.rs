@@ -217,10 +217,17 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     cx.run_until_parked();
     _ = messages.try_iter().count();
 
+    let writing = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.start_backups(&user_data, None, window, cx);
+        workbench.lifecycle.backups.start_custom_write(&Uri::file(&dir.join("a/item").to_string_lossy()).to_json(), "test.edit", 1).unwrap()
+    });
     let added = workbench.update_in(cx, |workbench, window, cx| workbench.add_workspace_folders(vec![file_folder_to_add(dir.join("b"), None)], None, window, cx));
     assert_eq!(added, Ok(()));
     // The folder change restarts the file watcher, whose thread reports to the test scheduler.
     cx.executor().allow_parking();
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |w, _| w.workspace().unwrap().file.is_none()), "a custom document still writes in the old home");
+    drop(writing);
     cx.run_until_parked();
     let (file, folders, title) = workbench.read_with(cx, |workbench, _| {
         let workspace = workbench.workspace().unwrap();
@@ -234,6 +241,7 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     assert!(messages.try_iter().any(|message| message.method == "stopExtensionHost"), "the old extension host was stopped");
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extension_host_starts), 1, "a new extension host started");
     let id = exthost::session::workspace_id(&Workspace::open(untitled.clone()));
+    assert_eq!(workbench.read_with(cx, |w, _| w.lifecycle.backups.home.clone()), Some(user_data.join("Backups").join(&id)));
     let stored = storage::Storage::open(&user_data.join("User/workspaceStorage").join(&id).join("state.vscdb"));
     assert_eq!(stored.get("memento/sample"), Some("kept"), "the workspace storage moved with its data");
 
@@ -244,6 +252,118 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), default_title("saved (Workspace)"));
     assert!(!untitled.exists(), "entering the saved workspace deletes the untitled one");
     assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
+}
+
+/// A failed Save Workspace As must leave the untitled workspace recoverable under its original id.
+#[gpui::test]
+fn workspace_backup_move_blocked_destination_keeps_the_untitled_workspace_until_retry(app_cx: &mut TestAppContext) {
+    use crate::backups;
+
+    let (dir, workbench, cx) = workbench_with_folders("backup-retry", &["first"], json!({}), app_cx);
+    let draft = dir.join("first/draft.txt");
+    std::fs::write(&draft, "a").unwrap();
+    cx.update(|_, cx| {
+        let shared_storage = Arc::new(Mutex::new(storage::Storage::in_memory()));
+        cx.set_global(crate::AppState { args: Vec::new(), runtime: exthost::Runtime::Bun, user_data: dir.clone(), app_root: dir.clone(), builtins: Vec::new(), user_extensions_folder: dir.join("extensions"), shared_storage });
+    });
+    cx.executor().allow_parking();
+    workbench.update_in(cx, |w, window, cx| {
+        w.start_backups(&dir, None, window, cx);
+        w.create_and_enter_workspace(vec![file_folder_to_add(dir.join("first"), None)], None, window, cx);
+    });
+    cx.run_until_parked();
+    let (untitled, old_home, starts) = workbench.read_with(cx, |w, _| {
+        (w.workspace().unwrap().file.clone().unwrap(), w.lifecycle.backups.home.clone().unwrap(), w.extension_host_starts)
+    });
+    assert!(untitled.starts_with(dir.join("Workspaces")));
+    let old_id = exthost::session::workspace_id(&Workspace::open(untitled.clone()));
+    assert_eq!(old_home, dir.join("Backups").join(&old_id));
+    let registrations = std::fs::read(backups::workspaces_file(&dir)).unwrap();
+    let storage = dir.join("User/workspaceStorage");
+    let target = dir.join("saved.code-workspace");
+    let id = exthost::session::workspace_id(&Workspace::unread(target.clone()));
+    let destination = dir.join("Backups").join(&id);
+    let edit = |cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |w, window, cx| {
+            window.focus(&w.editor_focus, cx);
+            drop(w.execute_command("type", vec![json!({ "text": "x" })], window, cx));
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    };
+    let content = |home: &Path| backups::resolve(&backups::list(home)[0]).unwrap().content;
+    workbench.update_in(cx, |w, window, cx| w.open_file(draft.clone(), true, window, cx));
+    edit(cx);
+    assert_eq!(content(&old_home), b"xa");
+
+    // Deny the rename on Windows. Elsewhere occupy the same backup path with a file.
+    #[cfg(windows)]
+    let (held, unrelated) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        std::fs::create_dir(&destination).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(3).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&destination).unwrap();
+        (held, destination.join("other"))
+    };
+    #[cfg(not(windows))]
+    let unrelated = destination.clone();
+    std::fs::write(&unrelated, "unrelated").unwrap();
+    workbench.update_in(cx, |w, window, cx| w.save_workspace_as(target.clone(), window, cx));
+    cx.run_until_parked();
+    workbench.update(cx, |w, _| {
+        assert_eq!(w.workspace().unwrap().file.as_ref(), Some(&untitled));
+        assert_eq!(w.settings.lock().unwrap().workspace.as_ref().unwrap().file.as_ref(), Some(&untitled));
+        assert_eq!(w.lifecycle.backups.home.as_ref(), Some(&old_home));
+        assert!(w.text_backups_current(), "the previous backup still covers this model");
+        assert_eq!(w.extension_host_starts, starts + 1, "the old workspace's host restarted");
+        assert!(w.is_current_host(starts + 1));
+        assert!(w.notifications.model.items.iter().any(|item| item.severity == crate::notifications::Severity::Error && item.message.raw.contains(id.as_str())));
+    });
+    assert!(untitled.is_file());
+    assert!(!storage.join(&old_id).join("obsolete").exists());
+    assert!(!storage.join(&id).exists());
+    assert_eq!(std::fs::read(backups::workspaces_file(&dir)).unwrap(), registrations);
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
+    assert_eq!(content(&old_home), b"xa");
+    edit(cx);
+    assert_eq!(content(&old_home), b"xxa", "tracking resumed in the old workspace");
+
+    #[cfg(windows)]
+    drop(held);
+    std::fs::rename(&destination, dir.join("unrelated")).unwrap();
+    workbench.update_in(cx, |w, window, cx| w.save_workspace_as(target.clone(), window, cx));
+    cx.run_until_parked();
+    workbench.update(cx, |w, _| {
+        assert_eq!(w.workspace().unwrap().file.as_ref(), Some(&target));
+        assert_eq!(w.lifecycle.backups.home.as_ref(), Some(&destination));
+        assert!(w.text_backups_current());
+        assert_eq!(w.extension_host_starts, starts + 2);
+    });
+    assert!(!untitled.exists());
+    assert_eq!(content(&destination), b"xxa");
+    drop(workbench);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+
+    // Startup derives the home from the saved workspace, without any path from the previous window.
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let workspace = Workspace::open(target);
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+    let (restored, cx) = app_cx.add_window_view(|window, cx| {
+        let mut w = Workbench::new(theme, app_root, Some(workspace), Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        w.start_backups(&dir, None, window, cx);
+        w
+    });
+    cx.run_until_parked();
+    restored.read_with(cx, |w, _| {
+        let model = w.editors.model("file", &draft).unwrap();
+        assert!(model.is_dirty());
+        assert_eq!(model.document().lines.join("\n"), "xxa");
+    });
+    assert_eq!(std::fs::read(&draft).unwrap(), b"a");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// abstractWorkspaceEditingService.ts `updateFolders`: replacing the folder of a single-folder window (one of any

@@ -104,22 +104,11 @@ impl WindowsDisplay {
         (self.scale_factor * USER_DEFAULT_SCREEN_DPI as f32).round() as u32
     }
 
-    /// Check if the center point of given bounds is inside this monitor
+    /// windows.ts `validateWindowStateOnDisplay`: any overlap with the working area is enough.
     pub(crate) fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
-        let center = bounds.center();
-        let center = POINT {
-            x: (center.x.as_f32() * self.scale_factor) as i32,
-            y: (center.y.as_f32() * self.scale_factor) as i32,
-        };
-        let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) };
-        if monitor.is_invalid() {
-            false
-        } else {
-            let Some(display) = WindowsDisplay::new(Self::display_id_for_monitor(monitor)) else {
-                return false;
-            };
-            display.uuid == self.uuid
-        }
+        bounds.size.width > Pixels::ZERO
+            && bounds.size.height > Pixels::ZERO
+            && self.visible_bounds.intersects(&bounds)
     }
 
     pub(crate) fn displays() -> Vec<Rc<dyn PlatformDisplay>> {
@@ -245,4 +234,16 @@ fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;
     assert_eq!(dpi_x, dpi_y);
     Ok(dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32)
+}
+
+#[test]
+fn restore_accepts_a_visible_edge_even_when_the_center_is_off_screen() {
+    use gpui::px;
+
+    let display = WindowsDisplay::primary_monitor().unwrap();
+    let area = display.visible_bounds;
+    let window = |x| Bounds::new(point(x, area.top()), size(px(800.), px(600.)));
+    assert!(display.check_given_bounds(window(area.right() - px(200.))));
+    assert!(!display.check_given_bounds(window(area.right())));
+    assert!(!display.check_given_bounds(Bounds::new(area.center(), size(px(0.), px(600.)))));
 }

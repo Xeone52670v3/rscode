@@ -144,6 +144,7 @@ impl Workbench {
             None if editor.document().scheme == super::extension_editor::EXTENSION_EDITOR_SCHEME => self.extension_editor_name(&editor.document().path),
             None if editor.document().scheme == super::welcome_page::WALKTHROUGH_SCHEME => self.walkthrough_editor_name(&editor.document().path),
             None if editor.document().scheme == super::disassembly_view::DISASSEMBLY_SCHEME => crate::nls::localize_key(Some("vs/workbench/contrib/debug/common/disassemblyViewInput#disassemblyInputName"), "Disassembly").into_owned(),
+            None if editor.document().scheme == super::perf_view::PERF_SCHEME => crate::nls::localize_key(Some("vs/workbench/contrib/performance/browser/perfviewEditor#name"), "Startup Performance").into_owned(),
             None if editor.document().scheme == super::terminal_editor::TERMINAL_EDITOR_SCHEME => self.terminal_editor_name(&editor.document().path),
             None if editor.document().scheme == super::modal_editor_group::PREFERENCES_EDITOR_SCHEME => match editor.document().path.to_str() {
                 Some(super::modal_editor_group::SETTINGS_EDITOR_PATH) => crate::nls::localize_key(Some("vs/workbench/services/preferences/common/preferencesEditorInput#settingsEditor2InputName"), "Settings").into_owned(),
@@ -415,7 +416,7 @@ impl Workbench {
         let Ok(query) = self.text_query(&config) else { return };
         let mut result = SearchResult::default();
         let local = self.add_open_editor_matches(&query, config.only_open_editors, &mut result);
-        let (cancellation, mut receiver, search) = self.spawn_text_search(query, local, cx);
+        let (cancellation, mut receiver, search) = self.spawn_text_search(query, None, local, cx);
         let editor = self.search_editors.get_mut(&path).expect("searched while open");
         if let Some(previous) = editor.cancellation.replace(cancellation) {
             previous.cancel();

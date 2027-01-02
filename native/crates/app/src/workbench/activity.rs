@@ -3,7 +3,6 @@
 //! activity bar item shows one badge, progress first, then the sum of the number badges.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::{Animation, AnimationExt, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Styled, Transformation, Window, div, percentage, prelude::FluentBuilder, px, relative, svg};
@@ -19,17 +18,7 @@ const PROGRESS_MIN_TIME: Duration = Duration::from_millis(300);
 const PROGRESS_ICON: &str = include_str!("activity/progress-badge.svg");
 
 pub(super) fn progress_badge_icon(color: gpui::Rgba) -> AnyElement {
-    svg().external_path(progress_icon_path()).size(px(13.)).text_color(color).into_any_element()
-}
-
-/// gpui draws svgs from paths: the glyph is written once to the temporary folder.
-fn progress_icon_path() -> &'static str {
-    static PATH: OnceLock<String> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let path = std::env::temp_dir().join(format!("rscode-progress-badge-{}.svg", std::process::id()));
-        std::fs::write(&path, PROGRESS_ICON).expect("the temporary folder is writable");
-        path.to_string_lossy().into_owned()
-    })
+    svg().data(PROGRESS_ICON.as_bytes()).size(px(13.)).text_color(color).into_any_element()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +54,8 @@ pub(super) enum CompositeProgress {
 /// The progress bar of a container (`withPaneCompositeProgress`) or of a view (`withViewProgress`), by its id.
 struct ScopedProgress {
     scope: String,
+    /// The count of the bars started before it: the latest one shows.
+    order: u64,
     state: CompositeProgress,
     /// `ProgressBar.show(delay)`: hidden until `options.delay` passes.
     visible: bool,
@@ -74,6 +65,8 @@ struct ScopedProgress {
 pub(super) struct Activities {
     progress: HashMap<u64, ProgressActivity>,
     bars: HashMap<u64, ScopedProgress>,
+    /// The bars started, by an extension or by the workbench itself.
+    started: u64,
 }
 
 /// compositeBarActions.ts `getVisibleBadges` and `updateActivity`: progress wins over icons, icons over numbers (the
@@ -191,18 +184,27 @@ impl Workbench {
         text
     }
 
-    pub(super) fn container_activity_badge(&self, container: &'static str, compact: bool) -> Option<Div> {
+    pub(super) fn container_activity_badge(&self, container: &'static str, horizontal: bool) -> Option<Div> {
         if !self.badges_enabled(container) {
             return None;
         }
         let content = visible_badge(&self.container_badges(container))?;
-        Some(self.activity_badge(content, compact).debug_selector(move || format!("badge-{container}")))
+        Some(self.activity_badge(content, horizontal).debug_selector(move || format!("badge-{container}")))
     }
 
-    /// paneCompositePart.css and modernUI/tabs.css use a smaller badge on horizontal activity items.
-    pub(super) fn activity_badge(&self, content: BadgeContent, compact: bool) -> Div {
+    /// paneCompositePart.css and activityaction.css give horizontal and compact vertical items smaller badges.
+    /// Only modernUI/tabs.css and modernUI/activityBar.css move them inward on the floating strips.
+    pub(super) fn activity_badge(&self, content: BadgeContent, horizontal: bool) -> Div {
         let foreground = self.color("activityBarBadge.foreground");
-        let (top, right, size) = if compact { (13., 2., 13.) } else { (18., 3., 16.) };
+        let compact = horizontal || self.activity_bar_compact();
+        let (top, right, size) = match (self.modern_ui(), horizontal, compact) {
+            (true, true, _) => (13., 2., 13.),
+            (false, true, _) => (17., 0., 13.),
+            (true, false, true) => (13., 3., 13.),
+            (false, false, true) => (13., 6., 13.),
+            (true, false, false) => (18., 3., 16.),
+            (false, false, false) => (24., 8., 16.),
+        };
         let badge = div()
             .absolute()
             .top(px(top))
@@ -214,13 +216,13 @@ impl Workbench {
             .justify_center()
             .bg(self.color("activityBarBadge.background"))
             .text_color(foreground)
-            .when_some(self.theme.color("contrastBorder"), |badge, border| badge.border_1().border_color(border));
+            .when_some(self.theme.color("contrastBorder").filter(|_| !compact), |badge, border| badge.border_1().border_color(border));
         match content {
             BadgeContent::Text(text) => {
                 // compositeBarActions.ts adds compact-content from three characters on.
-                let (font, padding) = match (compact, text.len()) {
+                let (font, padding) = match (horizontal, text.len()) {
                     (true, 3..) => (8., 3.),
-                    (true, _) => (9., 2.),
+                    _ if compact => (9., 2.),
                     _ => (9., 4.),
                 };
                 badge.min_w(px(size)).px(px(padding)).text_size(px(font)).font_weight(gpui::FontWeight::SEMIBOLD).line_height(px(size)).child(text)
@@ -245,7 +247,7 @@ impl Workbench {
 
     /// `showOnActivityBar` and `withCompositeProgress` for `$startProgress` at a view container or view location
     /// (Explorer, Source Control, Extensions, or an id): the badge, and the progress bar of the container or the view.
-    pub(crate) fn start_activity_progress(&mut self, handle: u64, location: &Value, delay: Option<u64>, total: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_activity_progress(&mut self, handle: u64, location: &Value, delay: Option<u64>, total: Option<f64>, cx: &mut Context<Self>) {
         let (container, scope) = match location {
             Value::Number(number) => match number.as_u64() {
                 Some(1) => ("workbench.view.explorer".to_owned(), "workbench.view.explorer".to_owned()),
@@ -264,9 +266,10 @@ impl Workbench {
             Some(total) => CompositeProgress::Discrete { total, worked: 0. },
             None => CompositeProgress::Infinite { after_discrete: false },
         };
-        self.activities.bars.insert(handle, ScopedProgress { scope, state, visible: delay.is_none() });
+        self.activities.started += 1;
+        self.activities.bars.insert(handle, ScopedProgress { scope, order: self.activities.started, state, visible: delay.is_none() });
         if let Some(delay) = delay {
-            cx.spawn_in(window, async move |workbench, cx| {
+            cx.spawn(async move |workbench, cx| {
                 cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let _ = workbench.update(cx, |workbench, cx| {
                     if let Some(bar) = workbench.activities.bars.get_mut(&handle) {
@@ -279,7 +282,7 @@ impl Workbench {
         }
         self.activities.progress.insert(handle, ProgressActivity { container, shown: None });
         let delay = delay.map_or(PROGRESS_DELAY, Duration::from_millis);
-        cx.spawn_in(window, async move |workbench, cx| {
+        cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
             let _ = workbench.update(cx, |workbench, cx| {
                 let now = cx.background_executor().now();
@@ -290,6 +293,15 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// `withProgress({ location })` of the workbench's own work, and its handle for `end_activity_progress`: above the
+    /// extension host's handles, which count from 0.
+    pub(super) fn start_own_progress(&mut self, location: &Value, cx: &mut Context<Self>) -> u64 {
+        let handle = (1 << 63) | self.activities.started;
+        self.start_activity_progress(handle, location, None, None, cx);
+        cx.notify();
+        handle
     }
 
     /// `withCompositeProgress` `updateProgress` for a reported step: an increment works the discrete bar, starting one
@@ -308,7 +320,7 @@ impl Workbench {
     /// The 2px `progressBar.background` bar of the latest shown progress at `scope`, a container or view id: worked
     /// of total (progressbar.ts `worked`), else the infinite bit. The caller places it.
     pub(super) fn scoped_progress_bar(&self, scope: &str) -> Option<Div> {
-        let (_, progress) = self.activities.bars.iter().filter(|(_, bar)| bar.visible && bar.scope == scope).max_by_key(|(handle, _)| **handle)?;
+        let progress = self.activities.bars.values().filter(|bar| bar.visible && bar.scope == scope).max_by_key(|bar| bar.order)?;
         Some(self.progress_bar(progress.state, "scoped-progress").debug_selector(|| "scoped-progress-bar".into()))
     }
 
@@ -324,7 +336,7 @@ impl Workbench {
     }
 
     /// The progress ended: its bar goes (`done`), an unshown badge goes, a shown one after its minimum time.
-    pub(crate) fn end_activity_progress(&mut self, handle: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn end_activity_progress(&mut self, handle: u64, cx: &mut Context<Self>) {
         if self.activities.bars.remove(&handle).is_some() {
             cx.notify();
         }
@@ -334,7 +346,7 @@ impl Workbench {
             return;
         };
         let remaining = (shown + PROGRESS_MIN_TIME).saturating_duration_since(cx.background_executor().now());
-        cx.spawn_in(window, async move |workbench, cx| {
+        cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(remaining).await;
             let _ = workbench.update(cx, |workbench, cx| {
                 workbench.activities.progress.remove(&handle);
@@ -348,6 +360,28 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{Badge, BadgeContent, visible_badge, visible_badge_descriptions};
+
+    #[gpui::test]
+    fn modern_ui_and_activity_bar_compact_place_badges_independently(cx: &mut gpui::TestAppContext) {
+        use gpui::{Styled, px};
+        use serde_json::json;
+        let (workbench, cx, ..) = crate::workbench::goto_symbol::tests::open(cx, "activity-badge-layout", "");
+        for (modern, compact, top, right, height) in [(true, false, 18., 3., 16.), (false, false, 24., 8., 16.), (false, true, 13., 6., 13.), (true, true, 13., 3., 13.)] {
+            workbench.update(cx, |workbench, cx| {
+                workbench.update_setting("workbench.experimental.modernUI", json!(modern));
+                workbench.update_setting("workbench.activityBar.compact", json!(compact));
+                cx.notify();
+            });
+            cx.update(|window, cx| drop(window.draw(cx)));
+            workbench.read_with(cx, |workbench, _| {
+                for (horizontal, y, x, size) in [(false, top, right, height), (true, if modern { 13. } else { 17. }, if modern { 2. } else { 0. }, 13.)] {
+                    let mut badge = workbench.activity_badge(BadgeContent::Text("5".into()), horizontal);
+                    let style = badge.style();
+                    assert_eq!((style.inset.top, style.inset.right, style.size.height), (Some(px(y).into()), Some(px(x).into()), Some(px(size).into())));
+                }
+            });
+        }
+    }
 
     #[test]
     fn scm_pending_change_counts_follow_the_same_activity_template() {

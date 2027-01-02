@@ -12,7 +12,7 @@ const MAX_TIME: Duration = Duration::from_millis(2);
 
 /// Requeue this foreground task once so input and drawing get a turn. A zero-duration
 /// GPUI timer is immediately ready; a real timer would throttle sustained output.
-pub(super) async fn yield_once() {
+pub(in crate::workbench) async fn yield_once() {
     let mut yielded = false;
     std::future::poll_fn(|cx| {
         if yielded {

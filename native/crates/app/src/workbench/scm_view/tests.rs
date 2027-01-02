@@ -789,6 +789,10 @@ fn a_snippet_in_the_scm_input_runs_a_session(cx: &mut TestAppContext) {
     assert_eq!(input(cx).0, format!("input|input|{directory}|{path}"));
 
     clear(cx);
+    insert(vec![json!({ "snippet": "$TM_DIRECTORY_BASE|$RELATIVE_FILEPATH|$CURSOR_NUMBER|${WORKSPACE_NAME:no folder}" })], cx);
+    assert_eq!(input(cx).0, format!("scm0|{path}|1|no folder"));
+
+    clear(cx);
     insert(vec![], cx);
     let labels = workbench.read_with(cx, |workbench, _| {
         let picker = workbench.quick_inputs.current().expect("the snippet picker");
@@ -1205,12 +1209,12 @@ fn the_horizontal_activity_bar_shows_scm_count_and_progress(cx: &mut TestAppCont
     assert!(count.size.width > px(13.), "two digits");
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
-        workbench.start_activity_progress(1, &json!(3), None, None, window, cx);
+        workbench.start_activity_progress(1, &json!(3), None, None, cx);
     });
     assert_eq!(badge(cx).unwrap().size, count.size);
     cx.executor().advance_clock(Duration::from_millis(300));
     assert_eq!(badge(cx).unwrap().size, gpui::size(px(13.), px(13.)));
-    workbench.update_in(cx, |workbench, window, cx| workbench.end_activity_progress(1, window, cx));
+    workbench.update(cx, |workbench, cx| workbench.end_activity_progress(1, cx));
     cx.executor().advance_clock(Duration::from_millis(300));
     assert_eq!(badge(cx).unwrap().size, count.size);
     workbench.update(cx, |workbench, cx| {
@@ -1472,6 +1476,7 @@ fn scm_repositories_pane_virtualizes_offscreen_rows(cx: &mut TestAppContext) {
     draw(cx);
     assert!(cx.debug_bounds("scm-repositories-row-0").is_some(), "top repository row is drawn");
     assert!(cx.debug_bounds("scm-repositories-row-59").is_none(), "offscreen bottom repository row is virtualized");
+    assert!(cx.debug_bounds("scm-repositories-row-30").is_none(), "a row below the pane but within the window's height is virtualized");
 
     workbench.update(cx, |workbench, cx| workbench.set_list_scroll(ListId::Scrollable("scm-repositories"), gpui::point(0., 1e6), cx));
     draw(cx);
@@ -1512,7 +1517,8 @@ fn scm_tree_indentation_aligns_folder_and_file_icons_and_respects_tree_indent(cx
     };
     draw(cx);
 
-    let nested_folder_icon = cx.debug_bounds("scm-folder-0-1-src/nested-icon").expect("folder icon drawn");
+    let nested_folder = if cfg!(windows) { "scm-folder-0-1-src\\nested-icon" } else { "scm-folder-0-1-src/nested-icon" };
+    let nested_folder_icon = cx.debug_bounds(nested_folder).expect("folder icon drawn");
     let sibling_file_icon = cx.debug_bounds("scm-resource-icon-0-1-2").expect("sibling file icon drawn");
     let child_file_icon = cx.debug_bounds("scm-resource-icon-0-1-1").expect("child file icon drawn");
     assert_eq!(sibling_file_icon.origin.x, nested_folder_icon.origin.x, "sibling file and folder icons align when theme has folder icons");
@@ -1524,7 +1530,7 @@ fn scm_tree_indentation_aligns_folder_and_file_icons_and_respects_tree_indent(cx
         cx.notify();
     });
     draw(cx);
-    let nested_16 = cx.debug_bounds("scm-folder-0-1-src/nested-icon").unwrap();
+    let nested_16 = cx.debug_bounds(nested_folder).unwrap();
     let child_16 = cx.debug_bounds("scm-resource-icon-0-1-1").unwrap();
     assert_eq!(child_16.origin.x - nested_16.origin.x, gpui::px(16.), "tree indentation follows workbench.tree.indent");
 
@@ -1539,4 +1545,126 @@ fn scm_tree_indentation_aligns_folder_and_file_icons_and_respects_tree_indent(cx
     let seti_child_icon = cx.debug_bounds("scm-resource-icon-0-1-1").unwrap();
     assert_eq!(seti_child_icon.origin.x - seti_sibling_icon.origin.x, gpui::px(8.));
     assert!(seti_sibling_icon.origin.x < sibling_file_icon.origin.x, "Seti aligns file icon into the twistie column");
+}
+
+#[gpui::test]
+fn auto_reveal_keeps_case_sensitive_virtual_provider_resources_distinct(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-virtual-case", cx);
+    let input = json!({ "scheme": "vscode-scm", "path": "memfs/scm0/input" });
+    let register_memfs = vec![json!(0), Value::Null, json!("memfs"), json!("MemFS"), json!({ "scheme": "memfs", "path": "/repo" }), Value::Null, input];
+    let resources = vec![
+        json!([1, { "scheme": "memfs", "path": "/repo/A" }, [null, null], "Modified", false, false, "", null, null, null]),
+        json!([2, { "scheme": "memfs", "path": "/repo/a" }, [null, null], "Modified", false, false, "", null, null, null]),
+    ];
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update(|window, cx| drop(window.draw(cx)));
+        }
+    };
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$registerSourceControl", &register_memfs, window, cx));
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(0), json!([[1, "workingTree", "Changes", {}, false]]), json!([[1, [[0, 0, resources]]]])], window, cx));
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+    });
+    draw(cx);
+
+    let open_memfs = |cx: &mut VisualTestContext, path: &str| {
+        workbench.update(cx, |workbench, cx| {
+            let settings = workbench.settings.lock().unwrap();
+            let doc = crate::editor::TextDocument::from_text("memfs", Path::new(path), path, "utf8".into(), None, &workbench.languages, &settings);
+            drop(settings);
+            workbench.editors.open(doc, false);
+            cx.notify();
+        });
+    };
+
+    open_memfs(cx, "/repo/A");
+    draw(cx);
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.scm.selected, Some((0, 1, Some(1))));
+        let mut context = crate::contextkey::KeyContext::default();
+        workbench.scm_active_resource_context(&mut context);
+        assert_eq!(context.get("scmActiveResourceHasChanges"), Some(&json!(true)));
+    });
+
+    open_memfs(cx, "/repo/a");
+    draw(cx);
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.scm.selected, Some((0, 1, Some(2))));
+    });
+}
+
+#[cfg(windows)]
+#[gpui::test]
+fn scm_repository_and_active_resource_preserve_unc_authority(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-unc-authority", cx);
+    let register_unc = |handle: u64, authority: &str| {
+        let input = json!({ "scheme": "vscode-scm", "path": format!("git/scm{handle}/input") });
+        vec![json!(handle), Value::Null, json!("git"), json!("Git"), json!({ "scheme": "file", "authority": authority, "path": "/share" }), Value::Null, input]
+    };
+    let resources_a = vec![
+        json!([1, { "scheme": "file", "authority": "serverA", "path": "/share/a.txt" }, [null, null], "Modified", false, false, "", null, null, null]),
+    ];
+    let resources_b = vec![
+        json!([2, { "scheme": "file", "authority": "serverB", "path": "/share/b.txt" }, [null, null], "Modified", false, false, "", null, null, null]),
+    ];
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$registerSourceControl", &register_unc(0, "serverA"), window, cx));
+        drop(workbench.handle_scm_request("$registerSourceControl", &register_unc(1, "serverB"), window, cx));
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(0), json!([[1, "workingTree", "Changes", {}, false]]), json!([[1, [[0, 0, resources_a]]]])], window, cx));
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(1), json!([[1, "workingTree", "Changes", {}, false]]), json!([[1, [[0, 0, resources_b]]]])], window, cx));
+    });
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"\\serverA\share\a.txt")).map(|provider| provider.handle), Some(0));
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"\\SERVERA\share\a.txt")).map(|provider| provider.handle), Some(0));
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"\\serverB\share\a.txt")).map(|provider| provider.handle), Some(1));
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"\\serverC\share\a.txt")).map(|provider| provider.handle), None);
+    });
+    // The verbatim root is the longer string and the shallower folder.
+    workbench.update_in(cx, |workbench, window, cx| {
+        for (handle, root) in [(2, json!({ "scheme": "file", "authority": "?", "path": "/C:/repo" })), (3, json!({ "scheme": "file", "path": "/c:/repo/x" }))] {
+            let input = json!({ "scheme": "vscode-scm", "path": format!("git/scm{handle}/input") });
+            drop(workbench.handle_scm_request("$registerSourceControl", &[json!(handle), Value::Null, json!("git"), json!("Git"), root, Value::Null, input], window, cx));
+        }
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"c:\repo\a.rs")).map(|provider| provider.handle), Some(2));
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"c:\repo\x\a.rs")).map(|provider| provider.handle), Some(3));
+    });
+
+    let open_unc = |cx: &mut VisualTestContext, path: &str| {
+        workbench.update(cx, |workbench, _| {
+            let settings = workbench.settings.lock().unwrap();
+            let doc = crate::editor::TextDocument::from_text("file", Path::new(path), "x", "utf8".into(), None, &workbench.languages, &settings);
+            drop(settings);
+            workbench.editors.open(doc, false);
+        });
+    };
+
+    open_unc(cx, r"\\serverA\share\a.txt");
+    workbench.read_with(cx, |workbench, _| {
+        let mut context = crate::contextkey::KeyContext::default();
+        workbench.scm_active_resource_context(&mut context);
+        assert_eq!(context.get("scmActiveResourceRepository"), Some(&json!("scm0")));
+        assert_eq!(context.get("scmActiveResourceHasChanges"), Some(&json!(true)));
+    });
+
+    open_unc(cx, r"\\serverB\share\a.txt");
+    workbench.read_with(cx, |workbench, _| {
+        let mut context = crate::contextkey::KeyContext::default();
+        workbench.scm_active_resource_context(&mut context);
+        assert_eq!(context.get("scmActiveResourceRepository"), Some(&json!("scm1")));
+        assert_eq!(context.get("scmActiveResourceHasChanges"), Some(&json!(false)));
+    });
+}
+
+#[gpui::test]
+fn a_virtual_repository_with_an_authority_holds_its_documents(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-virtual-authority", cx);
+    let input = json!({ "scheme": "vscode-scm", "path": "memfs/scm0/input" });
+    let register = vec![json!(0), Value::Null, json!("memfs"), json!("MemFS"), json!({ "scheme": "memfs", "authority": "host", "path": "/repo" }), Value::Null, input];
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_scm_request("$registerSourceControl", &register, window, cx)));
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.scm_repository_of("memfs", Path::new("//host/repo/a.txt")).map(|provider| provider.handle), Some(0));
+        assert_eq!(workbench.scm_repository_of("memfs", Path::new("//other/repo/a.txt")).map(|provider| provider.handle), None);
+    });
 }

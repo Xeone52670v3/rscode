@@ -1,4 +1,4 @@
-//! Core schema message ids from VS Code 1.150.0. The keys in config/core-settings.json identify
+//! Core schema message ids from VS Code 1.151.0. The keys in config/core-settings.json identify
 //! the owning configuration properties. Enum messages follow their schema's enum order.
 //! Extension-provided options (formatters, languages, icons) keep their contributed descriptions.
 
@@ -28,7 +28,7 @@ pub(super) fn group_title(id: &str) -> Option<String> {
         "externalTerminal" => crate::nls::localize_key(Some("vs/workbench/contrib/externalTerminal/electron-browser/externalTerminal.contribution#terminalConfigurationTitle"), "External Terminal"),
         "files" => crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/files.contribution#filesConfigurationTitle"), "Files"),
         "http" => crate::nls::localize_key(Some("vs/platform/request/common/request#httpConfigurationTitle"), "HTTP"),
-        "imageCarousel" => crate::nls::localize_key(Some("vs/workbench/contrib/imageCarousel/browser/imageCarousel.contribution#imageCarouselConfigurationTitle"), "Images Preview"),
+        "imageCarousel" => crate::nls::localize_key(Some("vs/workbench/contrib/imageCarousel/common/imageCarouselConfiguration#imageCarouselConfigurationTitle"), "Images Preview"),
         "keyboard" => crate::nls::localize_key(Some("vs/platform/keyboardLayout/common/keyboardConfig#keyboardConfigurationTitle"), "Keyboard"),
         "mediaPreview" => crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreview.contribution#mediaPreviewConfigurationTitle"), "Media Preview"),
         "multiDiffEditor" => crate::nls::localize_key(Some("vs/workbench/contrib/multiDiffEditor/common/multiDiffEditor#multiDiffEditorConfigurationTitle"), "Multi Diff Editor"),
@@ -653,6 +653,7 @@ const SETTINGS: &[Row] = &[
     ("extensions.ignoreRecommendations", "vs/workbench/contrib/extensions/browser/extensions.contribution#extensionsIgnoreRecommendations", "", &[]),
     ("extensions.requestTimeout", "vs/workbench/contrib/extensions/browser/extensions.contribution#extensionsRequestTimeout", "", &[]),
     ("extensions.showRecommendationsOnlyOnDemand", "", "vs/workbench/contrib/extensions/browser/extensions.contribution#extensionsShowRecommendationsOnlyOnDemand_Deprecated", &[]),
+    ("extensions.stores", "rscode/configuration#extensions.stores", "", &[]),
     ("extensions.supportNodeGlobalNavigator", "vs/workbench/contrib/extensions/browser/extensions.contribution#extensionsSupportNodeGlobalNavigator", "", &[]),
     ("extensions.supportUntrustedWorkspaces", "vs/workbench/contrib/extensions/browser/extensions.contribution#extensions.supportUntrustedWorkspaces", "", &[]),
     ("extensions.supportVirtualWorkspaces", "vs/workbench/contrib/extensions/browser/extensions.contribution#extensions.supportVirtualWorkspaces", "", &[]),
@@ -701,7 +702,7 @@ const SETTINGS: &[Row] = &[
     ("http.systemCertificatesNode", "vs/platform/request/common/request#systemCertificatesNode", "", &[]),
     ("http.useLocalProxyConfiguration", "vs/platform/request/common/request#useLocalProxy", "", &[]),
     ("http.webSocketAdditionalSupport", "vs/platform/request/common/request#webSocketAdditionalSupport", "", &[]),
-    ("imageCarousel.explorerContextMenu.enabled", "vs/workbench/contrib/imageCarousel/browser/imageCarousel.contribution#imageCarousel.explorerContextMenu.enabled", "", &[]),
+    ("imageCarousel.explorerContextMenu.enabled", "vs/workbench/contrib/imageCarousel/common/imageCarouselConfiguration#imageCarousel.explorerContextMenu.enabled", "", &[]),
     ("interactiveWindow.alwaysScrollOnNewCell", "vs/workbench/contrib/interactive/browser/interactive.contribution#interactiveWindow.alwaysScrollOnNewCell", "", &[]),
     ("interactiveWindow.collapseCellInputCode", "vs/workbench/contrib/notebook/browser/notebook.contribution#notebook.interactiveWindow.collapseCodeCells", "", &[]),
     ("interactiveWindow.executeWithShiftEnter", "vs/workbench/contrib/interactive/browser/interactive.contribution#interactiveWindow.executeWithShiftEnter", "", &[]),
@@ -1069,6 +1070,7 @@ const SETTINGS: &[Row] = &[
     ("update.showReleaseHighlightsVideo", "vs/platform/update/common/update.config.contribution#showReleaseHighlightsVideo", "", &[]),
     ("update.showReleaseNotes", "vs/platform/update/common/update.config.contribution#showReleaseNotes", "", &[]),
     ("update.titleBar", "vs/platform/update/common/update.config.contribution#updateTitleBar", "", &[]),
+    ("window.appIcon", "rscode/configuration#window.appIcon", "", &["rscode/configuration#window.appIcon.default", "rscode/configuration#window.appIcon.bars", "rscode/configuration#window.appIcon.barsCream"]),
     ("window.autoDetectColorScheme", "vs/workbench/services/themes/common/themeConfiguration#detectColorScheme", "", &[]),
     ("window.autoDetectHighContrast", "vs/workbench/services/themes/common/themeConfiguration#autoDetectHighContrast", "", &[]),
     ("window.clickThroughInactive", "vs/workbench/electron-browser/desktop.contribution#window.clickThroughInactive", "", &[]),
@@ -1081,6 +1083,8 @@ const SETTINGS: &[Row] = &[
     ("window.density.layout", "vs/workbench/browser/workbench.contribution#windowDensityLayout", "", &["vs/workbench/browser/workbench.contribution#windowDensityLayout.default", "vs/workbench/browser/workbench.contribution#windowDensityLayout.compact"]),
     ("window.dialogStyle", "vs/workbench/electron-browser/desktop.contribution#dialogStyle", "", &[]),
     ("window.doubleClickIconToClose", "vs/workbench/electron-browser/desktop.contribution#window.doubleClickIconToClose", "", &[]),
+    ("window.glass.blur", "rscode/configuration#window.glass.blur", "", &[]),
+    ("window.glass.opacity", "rscode/configuration#window.glass.opacity", "", &[]),
     ("window.menuBarVisibility", "vs/workbench/browser/workbench.contribution#menuBarVisibility", "", &["vs/workbench/browser/workbench.contribution#window.menuBarVisibility.classic", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.visible", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.toggle", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.hidden", "vs/workbench/browser/workbench.contribution#window.menuBarVisibility.compact"]),
     ("window.menuStyle", "vs/workbench/electron-browser/desktop.contribution#window.menuStyle.mac", "", &[]),
     ("window.nativeFullScreen", "vs/workbench/electron-browser/desktop.contribution#window.nativeFullScreen", "", &[]),
@@ -1104,7 +1108,6 @@ const SETTINGS: &[Row] = &[
     ("workbench.activityBar.iconClickBehavior", "vs/workbench/browser/workbench.contribution#activityBarIconClickBehavior", "", &["vs/workbench/browser/workbench.contribution#workbench.activityBar.iconClickBehavior.toggle", "vs/workbench/browser/workbench.contribution#workbench.activityBar.iconClickBehavior.focus"]),
     ("workbench.activityBar.location", "vs/workbench/browser/workbench.contribution#activityBarLocation", "", &["vs/workbench/browser/workbench.contribution#workbench.activityBar.location.default", "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.top", "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.bottom", "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.hide"]),
     ("workbench.appearanceCustomization.enabled", "vs/workbench/browser/workbench.contribution#appearanceCustomization.enabled", "", &[]),
-    ("workbench.appearanceCustomization.layout", "vs/workbench/browser/workbench.contribution#appearanceCustomization.layout", "", &["vs/workbench/browser/workbench.contribution#appearanceCustomization.layout.combined", "vs/workbench/browser/workbench.contribution#appearanceCustomization.layout.separate"]),
     ("workbench.colorCustomizations", "vs/workbench/services/themes/common/themeConfiguration#workbenchColors", "", &[]),
     ("workbench.colorTheme", "vs/workbench/services/themes/common/themeConfiguration#colorTheme", "", &[]),
     ("workbench.commandPalette.experimental.enableNaturalLanguageSearch", "vs/workbench/browser/workbench.contribution#enableNaturalLanguageSearch", "", &[]),
@@ -1146,6 +1149,7 @@ const SETTINGS: &[Row] = &[
     ("workbench.editor.mouseBackForwardToNavigate", "vs/workbench/browser/workbench.contribution#mouseBackForwardToNavigate", "", &[]),
     ("workbench.editor.navigationScope", "vs/workbench/browser/workbench.contribution#navigationScope", "", &["vs/workbench/browser/workbench.contribution#workbench.editor.navigationScopeDefault", "vs/workbench/browser/workbench.contribution#workbench.editor.navigationScopeEditorGroup", "vs/workbench/browser/workbench.contribution#workbench.editor.navigationScopeEditor"]),
     ("workbench.editor.newTabButton", "vs/workbench/browser/workbench.contribution#newTabButton", "", &[]),
+    ("workbench.editor.openLinksInModalOnMiddleClick", "vs/workbench/browser/workbench.contribution#openLinksInModalOnMiddleClick", "", &[]),
     ("workbench.editor.openPositioning", "vs/workbench/browser/workbench.contribution#editorOpenPositioning", "", &[]),
     ("workbench.editor.openSideBySideDirection", "vs/workbench/browser/workbench.contribution#sideBySideDirection", "", &[]),
     ("workbench.editor.pinnedTabSizing", "vs/workbench/browser/workbench.contribution#pinnedTabSizing", "", &["vs/workbench/browser/workbench.contribution#workbench.editor.pinnedTabSizing.normal", "vs/workbench/browser/workbench.contribution#workbench.editor.pinnedTabSizing.compact", "vs/workbench/browser/workbench.contribution#workbench.editor.pinnedTabSizing.shrink"]),

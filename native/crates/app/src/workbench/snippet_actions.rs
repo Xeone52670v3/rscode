@@ -12,6 +12,7 @@ use super::editor_status::label_item;
 use super::input_box_view::InputId;
 use super::snippet_completions::snippet_language;
 use super::snippet_controller::SnippetInsert;
+use super::snippet_variables::SnippetVariables;
 use crate::commands::Outcome;
 use crate::main_thread_quick_open::Owner;
 use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput};
@@ -139,6 +140,7 @@ impl Workbench {
         let indentation = self.snippet_input_indentation(id);
         let file = self.snippet_input_path(id);
         let file_text = |part: Option<&std::ffi::OsStr>| part.map(|part| part.to_string_lossy().into_owned());
+        let variables = SnippetVariables { path: file.as_deref(), comments: self.languages.comments(language), cursor_index: 0, workspace: self.workspace(), now: chrono::Local::now() };
         let expanded = crate::editor::expand_snippet(&snippet.code_snippet(), &line_indent, true, indentation, |name| match name {
             "CLIPBOARD" => clipboard.clone(),
             "SELECTION" | "TM_SELECTED_TEXT" => Some(selected.clone()).filter(|text| !text.is_empty()),
@@ -150,7 +152,7 @@ impl Workbench {
             "TM_FILENAME_BASE" => file_text(file.as_ref()?.file_stem()),
             "TM_DIRECTORY" => file_text(file.as_ref()?.parent().map(Path::as_os_str)),
             "TM_FILEPATH" => file_text(Some(file.as_ref()?.as_os_str())),
-            _ => None,
+            _ => variables.resolve(name),
         });
         self.insert_expanded_snippet(id, &expanded, window, cx);
         if !snippet.snippet_identifier.is_empty() {
@@ -368,7 +370,7 @@ impl Workbench {
                 let mut item = Item { description: Some(description), ..label_item(&label) };
                 // Files of the same name show their source and path.
                 if let Some(source) = file.data.first().map(|snippet| snippet.source.clone()) {
-                    let detail = format!("({source}) {}", crate::quick_input::path_label(location, workspace.as_ref()));
+                    let detail = crate::nls::localize_args("vs/workbench/contrib/snippets/browser/commands/configureSnippets#detail.label", "({0}) {1}", &[&source, &crate::quick_input::path_label(location, workspace.as_ref())]);
                     if let Some((index, other_detail)) = global_details.get(&label) {
                         item.detail = Some(detail.clone());
                         existing[*index].0.detail = Some(other_detail.clone());
@@ -417,9 +419,9 @@ impl Workbench {
         }
         rows.extend(existing.into_iter().map(|(item, pick)| (Some(item), Some(pick))));
         rows.push((None, Some(ConfigurePick::New(PathBuf::new(), crate::nls::localize_key(Some("vs/workbench/contrib/snippets/browser/commands/configureSnippets#new.global.sep"), "New Snippets").into_owned()))));
-        rows.push((Some(label_item(&crate::nls::localize_key(Some("vs/workbench/contrib/snippets/browser/commands/configureSnippets#new.global"), "New Global Snippets file..."))), Some(ConfigurePick::New(user_folder.clone(), "global".into()))));
+        rows.push((Some(label_item(&crate::nls::localize_key(Some("vs/workbench/contrib/snippets/browser/commands/configureSnippets#new.global"), "New Global Snippets file..."))), Some(ConfigurePick::New(user_folder.clone(), crate::nls::localize_key(Some("vs/workbench/contrib/snippets/browser/commands/configureSnippets#new.global_scope"), "global").into_owned()))));
         for (name, path) in folders {
-            rows.push((Some(label_item(&crate::nls::localize_args("vs/workbench/contrib/snippets/browser/commands/configureSnippets#new.folder", "New Snippets file for '{0}'...", &[&name]))), Some(ConfigurePick::New(path.join(".vscode"), format!("{name} workspace")))));
+            rows.push((Some(label_item(&crate::nls::localize_args("vs/workbench/contrib/snippets/browser/commands/configureSnippets#new.folder", "New Snippets file for '{0}'...", &[&name]))), Some(ConfigurePick::New(path.join(".vscode"), crate::nls::localize_args("vs/workbench/contrib/snippets/browser/commands/configureSnippets#new.workspace_scope", "{0} workspace", &[&name])))));
         }
         rows.extend(future.into_iter().map(|(item, pick)| (Some(item), Some(pick))));
         let mut entries = Vec::new();
@@ -448,7 +450,7 @@ impl Workbench {
                     if !path.exists() {
                         let _ = std::fs::create_dir_all(path.parent().expect("in the snippets folder"));
                         if let Err(error) = std::fs::write(&path, language_snippets_template(&label)) {
-                            return workbench.notify_error(format!("Unable to write '{}': {error}", path.display()));
+                            return workbench.notify_error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[&path.to_string_lossy(), &error.to_string()]));
                         }
                     }
                     workbench.open_snippets_file(path, window, cx);
@@ -492,7 +494,7 @@ impl Workbench {
                 self.hide_quick_input_by_id(id, window, cx);
                 let path = snippet_file_path(&folder, &value);
                 if let Err(error) = std::fs::write(&path, global_snippets_template(&scope)) {
-                    return self.notify_error(format!("Unable to write '{}': {error}", path.display()));
+                    return self.notify_error(crate::nls::localize_args("rscode/workbench/errors#write", "Unable to write '{0}': {1}", &[&path.to_string_lossy(), &error.to_string()]));
                 }
                 self.open_snippets_file(path, window, cx);
             }
@@ -698,9 +700,11 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
+    use crate::editor::{Position, Selection, TextDocument};
     use crate::host_sync::HostSync;
     use crate::languages::Languages;
     use crate::theme::load_theme;
+    use crate::workbench::host_requests::snippet_edits;
 
     /// A folder with `a.txt` holding `word`, a user `plaintext.json` with a surrounding and a plain snippet.
     fn open(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
@@ -751,6 +755,55 @@ mod tests {
         assert_eq!(text(&workbench, cx), "<b>word</b>");
         run(&workbench, cx, "editor.action.insertSnippet", vec![json!({ "snippet": " and ${1:more}" })]);
         assert_eq!(text(&workbench, cx), "<b>word</b> and more");
+    }
+
+    /// snippetVariables.ts with every resolver of snippetSession.ts: the workspace, the cursor's number (rscode#1822), and
+    /// a name nothing resolves keeps its default.
+    #[gpui::test]
+    fn a_snippet_names_the_workspace_and_numbers_its_cursors(cx: &mut TestAppContext) {
+        let (workbench, cx) = open(cx);
+        workbench.update(cx, |workbench, _| {
+            let editor = workbench.editors.active_mut().unwrap();
+            editor.set_selections(vec![Selection::caret(Position::new(0, 4)), Selection::caret(Position::new(0, 0))]);
+        });
+        run(&workbench, cx, "editor.action.insertSnippet", vec![json!({ "snippet": "[$CURSOR_INDEX$CURSOR_NUMBER $WORKSPACE_NAME $RELATIVE_FILEPATH ${LINE_COMMENT:none}]" })]);
+        let folder = workbench.read_with(cx, |workbench, _| workbench.workspace().unwrap().folders[0].fs_path().file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!(text(&workbench, cx), format!("[12 {folder} a.txt none]word[01 {folder} a.txt none]"));
+    }
+
+    /// `CommentBasedVariableResolver`: the tokens of the document's language.
+    #[gpui::test]
+    fn a_snippet_takes_the_comment_tokens_of_the_language(cx: &mut TestAppContext) {
+        let (workbench, cx) = open(cx);
+        let javascript = exthost::scan::scan_extension(&Path::new(env!("VSCODE_SRC")).join("extensions/javascript"), true).unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.languages = Languages::new(&[javascript]);
+            let file = workbench.workspace().unwrap().folders[0].fs_path().join("b.js");
+            std::fs::write(&file, "").unwrap();
+            workbench.open_file(file, true, window, cx);
+        });
+        run(&workbench, cx, "editor.action.insertSnippet", vec![json!({ "snippet": "$LINE_COMMENT a $BLOCK_COMMENT_START b $BLOCK_COMMENT_END" })]);
+        assert_eq!(text(&workbench, cx), "// a /* b */");
+    }
+
+    /// The file variables come from `uri.fsPath`, without the query and the fragment a model keeps in its path.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_snippet_takes_the_file_of_a_uri_without_its_query_or_fragment(cx: &mut TestAppContext) {
+        let (workbench, cx) = open(cx);
+        let template = "$TM_FILENAME $TM_FILENAME_BASE $TM_DIRECTORY $TM_FILEPATH $TM_DIRECTORY_BASE $RELATIVE_FILEPATH";
+        let mut expanded = |scheme: &str, path: &str| {
+            workbench.update(cx, |workbench, _| {
+                let document = TextDocument::from_text(scheme, Path::new(path), "", "utf8".into(), None, &workbench.languages, &workbench.settings.lock().unwrap());
+                workbench.editors.open(document, false);
+                let start = Position::new(0, 0);
+                let (edits, ..) = snippet_edits(workbench.editors.active().unwrap(), &workbench.languages, None, &[(start, start, template, false)], None);
+                edits[0].2.clone()
+            })
+        };
+        assert_eq!(expanded("mem", "/w/src/a.ts?rev=x/1"), "a.ts a /w/src /w/src/a.ts src /w/src/a.ts");
+        assert_eq!(expanded(crate::notebook::CELL_SCHEME, "/w/src/a.ipynb#W0sZmlsZQ=="), "a.ipynb a /w/src /w/src/a.ipynb src /w/src/a.ipynb");
+        assert_eq!(expanded("file", "/w/src/a?b#c.ts"), "a?b#c.ts a?b#c /w/src /w/src/a?b#c.ts src /w/src/a?b#c.ts");
     }
 
     /// tabCompletion.ts: a selection equal to a prefix offers that snippet, and Tab inserts it over the selection.

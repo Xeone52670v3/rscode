@@ -13,6 +13,7 @@ use super::*;
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
+use crate::workbench::media_preview::tests::{GitFiles, copy_webview_to_right_group};
 
 const VIEW_TYPE: &str = "test.edit";
 
@@ -118,6 +119,51 @@ fn the_editor_limit_keeps_a_dirty_custom_document_with_short_auto_save(cx: &mut 
 }
 
 #[gpui::test]
+fn a_custom_save_protects_the_real_disk_resource_until_the_host_replies(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    let path = dir.join("folder/a.bin");
+    host_event(&workbench, "$onDidEdit", vec![resource(&dir), json!(VIEW_TYPE), json!(1), json!("Edit")], cx);
+    let (ticket, claim) = workbench.update(cx, |w, _| w.track_media_copy(&path).unwrap());
+    run(&workbench, "workbench.action.files.save", cx);
+    let save = next(&receiver, "$onSave");
+    assert!(claim.load(std::sync::atomic::Ordering::Relaxed));
+    drop(ticket);
+    workbench.update(cx, |w, _| assert!(w.track_media_copy(&path).is_none()));
+    assert!(active_dirty(&workbench, cx));
+    answer(save, Value::Null, cx);
+    assert!(!active_dirty(&workbench, cx));
+    workbench.update(cx, |w, _| assert!(w.track_media_copy(&path).is_some()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn the_host_moves_and_closes_a_custom_editor_tab_by_its_id(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    crate::workbench::actions::check_published_tab_commands(&workbench, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn the_host_moves_and_closes_a_webview_tab_by_its_id(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
+    workbench.update_in(cx, |w, window, cx| {
+        let args = [json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": 0 })];
+        drop(w.handle_webview_request("$createWebviewPanel", &args, window, cx));
+    });
+    cx.run_until_parked();
+    crate::workbench::actions::check_published_tab_commands(&workbench, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn edits_undo_redo_save_and_revert_through_the_host(cx: &mut TestAppContext) {
     let dir = scratch();
     let (workbench, receiver, cx) = open(cx, &dir);
@@ -187,6 +233,143 @@ fn a_disposed_document_drops_its_undo_stack(cx: &mut TestAppContext) {
     next(&receiver, "$disposeCustomDocument");
     assert!(!has_elements(cx));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn a_reopened_custom_document_requires_a_new_backup_even_at_the_same_edit_count(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    let uri = resource(&dir);
+    host_event(&workbench, "$onContentChange", vec![uri.clone(), json!(VIEW_TYPE)], cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    answer(next(&receiver, "$backup"), json!("original"), cx);
+    let reopen = |w: &mut Workbench, cx: &mut Context<Workbench>| {
+        w.custom_document_disposed(&uri, VIEW_TYPE);
+        w.custom_document_created(uri.clone(), VIEW_TYPE.into(), true, false, cx);
+        w.change_custom_document_content(&uri, VIEW_TYPE, cx);
+    };
+    let stale = workbench.update(cx, |w, cx| {
+        let covered = w.backup_documents_before_shutdown(cx).now_or_never().expect("the original has a backup");
+        assert!(w.document_backups_current(&covered));
+        reopen(w, cx);
+        assert!(!w.document_backups_current(&covered));
+        w.backup_documents_before_shutdown(cx)
+    });
+    let old = next(&receiver, "$backup");
+    workbench.update(cx, |w, cx| {
+        reopen(w, cx);
+        w.suspend_backups(true, cx);
+    });
+    cx.run_until_parked();
+    let stale = stale.now_or_never().expect("a stale provider cannot block shutdown");
+    assert!(!workbench.read_with(cx, |w, _| w.document_backups_current(&stale)));
+    let retry = workbench.update(cx, |w, cx| w.backup_documents_before_shutdown(cx));
+    answer(next(&receiver, "$backup"), json!("replacement"), cx);
+    answer(old, json!("late"), cx);
+    let covered = retry.now_or_never().unwrap();
+    let home = workbench.update(cx, |w, cx| {
+        assert!(w.document_backups_current(&covered));
+        w.suspend_backups(false, cx);
+        w.lifecycle.backups.home.clone().unwrap()
+    });
+    let saved = backups::resolve(&backups::list(&home)[0]).unwrap();
+    assert_eq!(saved.meta.unwrap()["backupId"], "replacement");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn reverting_a_custom_document_cancels_the_pending_backup_and_its_late_reply(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let backup = next(&receiver, "$backup");
+    run(&workbench, "workbench.action.files.revert", cx);
+    next(&receiver, "$revert");
+    assert!(!active_dirty(&workbench, cx));
+    assert!(workbench.read_with(cx, |w, _| w.lifecycle.backups.operations_before_move().is_empty()));
+    answer(backup, json!("late"), cx);
+    let home = workbench.read_with(cx, |w, _| w.lifecycle.backups.home.clone().unwrap());
+    assert!(backups::list(&home).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn a_custom_document_reverted_during_its_shutdown_backup_does_not_veto_quit(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    let shutdown = workbench.update(cx, |w, cx| w.backup_documents_before_shutdown(cx));
+    next(&receiver, "$backup");
+    run(&workbench, "workbench.action.files.revert", cx);
+    next(&receiver, "$revert");
+    assert!(!active_dirty(&workbench, cx));
+    let covered = shutdown.now_or_never().expect("the revert cancels the backup");
+    assert!(workbench.read_with(cx, |w, _| w.document_backups_current(&covered)), "no dirty document is left to back up");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn an_older_custom_save_does_not_clear_a_later_content_change(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    run(&workbench, "workbench.action.files.save", cx);
+    let saving = next(&receiver, "$onSave");
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    answer(saving, Value::Null, cx);
+    assert!(active_dirty(&workbench, cx));
+    run(&workbench, "workbench.action.files.save", cx);
+    answer(next(&receiver, "$onSave"), Value::Null, cx);
+    assert!(!active_dirty(&workbench, cx));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn workspace_backup_move_waits_for_custom_writes_and_invalidates_old_replies(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let user = dir.join("user");
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onDidEdit", vec![resource(&dir), json!(VIEW_TYPE), json!(1), json!("Edit")], cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let backup = next(&receiver, "$backup");
+    let (shutdown, moving) = workbench.update(cx, |w, cx| {
+        w.suspend_backups(true, cx);
+        let tracker = &w.lifecycle.backups;
+        (tracker.custom_operations().pop().unwrap(), tracker.operations_before_move().pop().unwrap())
+    });
+    assert!(moving.clone().now_or_never().is_none());
+    answer(backup, json!("first"), cx);
+    assert!(moving.now_or_never().is_some());
+    assert!(shutdown.now_or_never().is_some());
+    workbench.update(cx, |w, cx| {
+        let covered = w.backup_documents_before_shutdown(cx).now_or_never().expect("already backed up");
+        assert!(w.document_backups_current(&covered));
+        std::fs::rename(w.lifecycle.backups.home.as_ref().unwrap(), dir.join("disconnected")).unwrap();
+        w.move_workspace_backups(&user, "next", &dir.join("next.code-workspace")).unwrap();
+        assert!(!w.document_backups_current(&covered), "a concurrent shutdown cannot rely on the old folder");
+        w.suspend_backups(false, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    answer(next(&receiver, "$backup"), json!("second"), cx);
+    let saved = backups::resolve(&backups::list(&user.join("Backups/next"))[0]).unwrap();
+    assert_eq!(saved.meta.unwrap()["backupId"], "second");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[gpui::test]
@@ -382,6 +565,31 @@ fn custom_text_editors_resolve_in_their_group_s_column(cx: &mut TestAppContext) 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// customEditorInput.ts `copy` needs no provider (rscode#1988): a custom text editor split while the host restarts,
+/// which disposed the providers, gets its webview, and the next host's registration resolves it.
+#[gpui::test]
+fn a_custom_text_editor_split_while_the_host_restarts_resolves_once_its_provider_returns(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    let extension = json!({ "id": "port.test", "location": { "scheme": "file", "path": "/ext" } });
+    let args = [extension, json!("test.text"), json!({}), json!({ "supportsMove": false }), json!(false)];
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        drop(workbench.open_with_resolver(&resource(&dir), Some("test.text"), json!({ "pinned": true }), window, cx));
+    });
+    cx.run_until_parked();
+    answer(next(&receiver, "$resolveCustomEditor"), Value::Null, cx);
+    workbench.update(cx, |workbench, cx| workbench.stop_extension_host(cx));
+    run(&workbench, "workbench.action.splitEditorRight", cx);
+    let copied = workbench.read_with(cx, |workbench, _| workbench.webview_panels.panels.iter().filter(|panel| panel.view_type == "test.text").map(|panel| (panel.extension_id.clone(), panel.custom.as_ref().unwrap().resolved)).collect::<Vec<_>>());
+    assert_eq!(copied, [("port.test".to_owned(), true), ("port.test".to_owned(), false)], "the copy waits for the provider");
+    while receiver.try_recv().is_ok() {}
+    host_event(&workbench, "$registerTextEditorProvider", args.to_vec(), cx);
+    let resolve = next(&receiver, "$resolveCustomEditor");
+    assert_eq!(resolve.args[1], json!("custom-editor-2"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// editorResolverService.ts `doHandleConflictingDefaults`: two default editors for a.bin and no association warn once;
 /// closing the warning keeps the first and stores the editors for `*.bin`, so the next open does not ask.
 #[gpui::test]
@@ -543,6 +751,91 @@ fn reopening_after_failed_activation_keeps_the_original_editor(cx: &mut TestAppC
     workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.active_tab().map(|tab| tab.model_id), Some(tab)));
     let Outcome::Pending(mut result) = outcome else { panic!("expected deferred reopen") };
     assert_eq!(result.try_recv().unwrap(), Some(Err(json!("activation failed"))));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A Save As whose target opens in a custom editor that fails to start keeps the source's tab and says why.
+#[gpui::test]
+fn a_saved_copy_whose_custom_editor_fails_to_start_shows_the_error(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    contribute_editor(&workbench, cx);
+    std::fs::write(dir.join("folder/a.txt"), "a").unwrap();
+    let tab = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.editorAssociations", json!({ "*.bin": VIEW_TYPE }));
+        workbench.open_file(dir.join("folder/a.txt"), true, window, cx);
+        let tab = workbench.editors.active_tab().unwrap().model_id;
+        workbench.replace_tab_with_file(tab, &dir.join("folder/a.bin"), window, cx);
+        tab
+    });
+    custom_editor_activation(&receiver).reply.unwrap().send(Err(json!({ "message": "activation failed" }))).unwrap();
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.active_tab().map(|tab| tab.model_id), Some(tab));
+        assert!(workbench.notifications.model.items.iter().any(|item| item.message.text() == "activation failed"));
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `replaceEditors`: the copy's custom editor takes the tab's place in the tab's own group, also when that one is locked
+/// and when the editor was open in front of the tab.
+#[gpui::test]
+fn a_saved_copy_s_custom_editor_takes_the_place_of_the_tab(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    contribute_editor(&workbench, cx);
+    register_provider(&workbench, cx);
+    let group = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.editorAssociations", json!({ "*.bin": VIEW_TYPE }));
+        let group = workbench.editors.id;
+        let other = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+        workbench.focus_group(group, window, cx);
+        for name in ["b.txt", "c.txt", "d.txt", "e.txt"] {
+            std::fs::write(dir.join("folder").join(name), name).unwrap();
+            workbench.open_file(dir.join("folder").join(name), true, window, cx);
+        }
+        assert_ne!(group, other);
+        workbench.editors.locked.insert(group);
+        group
+    });
+    for (replaced, tabs) in [(1, vec!["b.txt", VIEW_TYPE, "d.txt", "e.txt"]), (2, vec!["b.txt", VIEW_TYPE, "e.txt"])] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.editors.activate(replaced);
+            let tab = workbench.editors.active_tab().unwrap().model_id;
+            workbench.replace_tab_with_file(tab, &dir.join("folder/a.bin"), window, cx);
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            let name = |editor: &crate::editor::OpenEditor| match editor.document().scheme.as_str() {
+                WEBVIEW_PANEL_SCHEME => VIEW_TYPE.to_owned(),
+                _ => editor.document().name(),
+            };
+            assert_eq!((workbench.editors.id, workbench.editors.editors.iter().map(name).collect::<Vec<_>>()), (group, tabs.into_iter().map(str::to_owned).collect()));
+            assert!(workbench.editors.locked.contains(&group));
+        });
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The tab moves to another group while its custom editor's extension starts: the editor takes its place there.
+#[gpui::test]
+fn a_saved_copy_s_custom_editor_follows_the_tab_that_moved(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    contribute_editor(&workbench, cx);
+    std::fs::write(dir.join("folder/a.txt"), "a").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.editorAssociations", json!({ "*.bin": VIEW_TYPE }));
+        workbench.open_file(dir.join("folder/a.txt"), true, window, cx);
+        let tab = workbench.editors.active_tab().unwrap().model_id;
+        workbench.replace_tab_with_file(tab, &dir.join("folder/a.bin"), window, cx);
+    });
+    crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
+    register_provider(&workbench, cx);
+    workbench.read_with(cx, |workbench, _| {
+        let schemes = |group| workbench.editors.group_tabs(group).0.iter().map(|tab| tab.document().scheme.clone()).collect::<Vec<_>>();
+        assert_eq!(workbench.groups_in_grid_order().into_iter().map(schemes).collect::<Vec<_>>(), [["untitled"], [WEBVIEW_PANEL_SCHEME]]);
+    });
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -948,6 +1241,81 @@ fn open_uri_waits_for_a_custom_text_editor_in_the_modal_group(cx: &mut TestAppCo
     workbench.read_with(cx, |workbench, _| {
         let tab = workbench.modal_active_editor().unwrap();
         assert_eq!(workbench.custom_editor_over(tab).unwrap().view_type, "test.text");
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn open_read_only_document(workbench: &gpui::Entity<Workbench>, receiver: &Receiver<HostMessage>, source: &Value, cx: &mut VisualTestContext) {
+    register_provider(workbench, cx);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.open_with_resolver(source, Some(VIEW_TYPE), json!({ "pinned": true }), window, cx)));
+    cx.run_until_parked();
+    answer(next(receiver, "$createCustomDocument"), json!({ "editable": false }), cx);
+    answer(next(receiver, "$resolveCustomEditor"), Value::Null, cx);
+}
+
+/// `saveCustomEditorAs` of a read-only document copies its file. The same file under either name keeps its webview.
+#[gpui::test]
+fn save_as_of_a_read_only_document_onto_its_file_keeps_it(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    open_read_only_document(&workbench, &receiver, &resource(&dir), cx);
+    let (first, handle) = workbench.update(cx, |workbench, cx| {
+        let (first, _) = copy_webview_to_right_group(workbench, cx);
+        (first, workbench.webview_panels.panels[0].handle.clone())
+    });
+    let (file, alias, copy) = (dir.join("folder/a.bin"), dir.join("folder/alias.bin"), dir.join("folder/b.bin"));
+    std::fs::hard_link(&file, &alias).unwrap();
+    for target in [&file, &alias, &copy] {
+        run(&workbench, "workbench.action.files.saveAs", cx);
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        assert_eq!((std::fs::read(&file).unwrap(), std::fs::read(target).unwrap()), (b"a".to_vec(), b"a".to_vec()), "{}", target.display());
+        workbench.read_with(cx, |workbench, _| {
+            let panel = &workbench.webview_panels.panels[0];
+            assert_eq!(panel.handle, handle);
+            assert_eq!(panel.custom.as_ref().unwrap().resource, resource(&dir));
+            assert!(panel.shows(&workbench.editors.group_tabs(first).0[0]));
+            let saved = workbench.editors.active_tab().unwrap();
+            if target == &copy {
+                assert!(saved.document().is("file", &copy));
+            } else {
+                assert!(panel.shows(saved));
+            }
+        });
+        assert!(!receiver.try_iter().any(|message| matches!(message.method, "$onDidDisposeWebviewPanel" | "$disposeCustomDocument" | "$createCustomDocument")));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// mainThreadCustomEditors.ts `saveCustomEditorAs` asks the file service for the source, even when a local file
+/// has the same path. Closing the tab while the provider reads leaves the other editor of the document alone.
+#[gpui::test]
+fn save_as_of_a_read_only_provider_document_keeps_the_other_tab(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    let mut source = resource(&dir);
+    source["scheme"] = json!("git");
+    let target = dir.join("folder/a.bin");
+    open_read_only_document(&workbench, &receiver, &source, cx);
+    let (first, tab, handle) = workbench.update_in(cx, |workbench, window, cx| {
+        let (first, _) = copy_webview_to_right_group(workbench, cx);
+        drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        (first, workbench.editors.active_tab_id().unwrap(), workbench.webview_panels.panels[0].handle.clone())
+    });
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    let read = receiver.try_iter().find_map(|message| message.files).expect("a provider read");
+    assert_eq!(std::fs::read(&target).unwrap(), b"a");
+    run(&workbench, "workbench.action.closeActiveEditor", cx);
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.group_of_tab(tab), None));
+    read.run(&mut GitFiles);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&target).unwrap(), vec![0x89; 2048]);
+    workbench.read_with(cx, |workbench, _| {
+        let panel = &workbench.webview_panels.panels[0];
+        assert_eq!(panel.handle, handle);
+        assert_eq!(panel.custom.as_ref().unwrap().resource, source);
+        assert!(panel.shows(&workbench.editors.group_tabs(first).0[0]));
     });
     std::fs::remove_dir_all(dir).unwrap();
 }

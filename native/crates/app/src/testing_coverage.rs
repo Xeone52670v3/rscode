@@ -262,9 +262,9 @@ fn add_delta(count: &mut CoverageCount, new: Option<CoverageCount>, old: Option<
 }
 
 /// `treePathForUri`: scheme, authority and the path's segments; the non-canonical path is lower case where the
-/// file system ignores case (`extUri.ignorePathCasing`, the macOS `file` scheme).
+/// file system ignores case (`extUri.ignorePathCasing`, macOS and Windows `file` scheme).
 fn tree_path(uri: &CoverageUri, canonical: bool) -> Vec<String> {
-    let path = if !canonical && uri.scheme == "file" && cfg!(target_os = "macos") { uri.path.to_lowercase() } else { uri.path.clone() };
+    let path = if !canonical && uri.scheme == "file" && !cfg!(target_os = "linux") { uri.path.to_lowercase() } else { uri.path.clone() };
     let mut segments = vec![uri.scheme.clone(), uri.authority.clone()];
     segments.extend(path.split('/').map(str::to_owned));
     segments
@@ -644,5 +644,22 @@ fn wrap_name(name: &str) -> String {
     match name.chars().count() > 50 {
         true => wrap_in_backticks(&format!("{}...", name.chars().take(40).collect::<String>())),
         false => wrap_in_backticks(name),
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn tree_path_ignores_file_casing_off_linux() {
+        let uri = CoverageUri::file("/c:/Repo/Src/File.rs");
+        let non_canonical = tree_path(&uri, false);
+        if cfg!(target_os = "linux") {
+            assert_eq!(non_canonical, ["file", "", "", "c:", "Repo", "Src", "File.rs"]);
+        } else {
+            assert_eq!(non_canonical, ["file", "", "", "c:", "repo", "src", "file.rs"]);
+        }
+        assert_eq!(tree_path(&uri, true), ["file", "", "", "c:", "Repo", "Src", "File.rs"]);
     }
 }

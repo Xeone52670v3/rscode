@@ -32,8 +32,9 @@ impl Context for HashMap<String, Value> {
 pub struct KeyContext {
     /// The `config.*` keys, the configuration's (`Configuration::context_keys`).
     config: Arc<HashMap<String, Value>>,
-    /// Every other key, and a setting's key written over.
-    keys: HashMap<String, Value>,
+    /// Every other key, and a setting's key written over. Shared by clones until one writes: each toolbar button of a
+    /// list row keeps a clone for its menu.
+    keys: Arc<HashMap<String, Value>>,
     /// Settings' keys removed: hidden from reads, as `config` is shared.
     removed: Vec<String>,
 }
@@ -41,7 +42,7 @@ pub struct KeyContext {
 impl KeyContext {
     /// The context of `config`'s keys and no other.
     pub fn new(config: Arc<HashMap<String, Value>>) -> Self {
-        KeyContext { config, keys: HashMap::new(), removed: Vec::new() }
+        KeyContext { config, keys: Arc::default(), removed: Vec::new() }
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -60,7 +61,7 @@ impl KeyContext {
         if !self.removed.is_empty() {
             self.removed.retain(|removed| *removed != key);
         }
-        self.keys.insert(key, value);
+        Arc::make_mut(&mut self.keys).insert(key, value);
     }
 
     /// Sets `key` unless it has a value (`entry(key).or_insert(value)`).
@@ -73,7 +74,7 @@ impl KeyContext {
     /// Removes `key`, returning the value it had.
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         let previous = self.get(key).cloned();
-        self.keys.remove(key);
+        Arc::make_mut(&mut self.keys).remove(key);
         if self.config.contains_key(key) && !self.removed.iter().any(|removed| removed == key) {
             self.removed.push(key.to_string());
         }
@@ -105,7 +106,7 @@ impl PartialEq for KeyContext {
 
 impl From<HashMap<String, Value>> for KeyContext {
     fn from(keys: HashMap<String, Value>) -> Self {
-        KeyContext { config: Arc::default(), keys, removed: Vec::new() }
+        KeyContext { config: Arc::default(), keys: Arc::new(keys), removed: Vec::new() }
     }
 }
 

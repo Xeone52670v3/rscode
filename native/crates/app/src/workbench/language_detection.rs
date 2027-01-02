@@ -238,7 +238,7 @@ fn start_worker(app_root: &Path) -> std::io::Result<Worker> {
     let root = app_root.join("node_modules/@vscode/vscode-languagedetection");
     let mut command = Command::new(exthost::Runtime::Bun.executable());
     command
-        .args(["--eval", include_str!("../language_detection/worker.mjs")])
+        .args(["--no-env-file", "--eval", include_str!("../language_detection/worker.mjs")])
         .env("VSCODE_LANGUAGE_DETECTION_ROOT", &root)
         .env("DO_NOT_TRACK", "1")
         .stdin(Stdio::piped())

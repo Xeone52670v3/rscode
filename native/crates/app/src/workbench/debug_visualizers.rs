@@ -317,59 +317,61 @@ impl Workbench {
 
     /// `VisualizedVariableRenderer`: a visualized row, then its expanded children. `original` is the variable row it
     /// replaces, which shows Remove Visualizer.
-    pub(super) fn visualized_rows(&self, tree_id: &str, item: &Value, original: Option<&RowKey>, key: String, depth: usize, list_focused: bool, rows: &mut Vec<super::debug_view::DebugTreeRow>, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn visualized_rows(&self, tree_id: &str, item: &Value, original: Option<&RowKey>, key: String, depth: usize, list_focused: bool, rows: &mut super::debug_view::VariableRows, window: &Window, cx: &mut Context<Self>) {
         let item_id = item["id"].as_i64().unwrap_or_default();
         let edit = Editing::Visualized { tree_id: tree_id.to_owned(), item_id };
         if self.debug_view.editing.as_ref() == Some(&edit) {
-            rows.push((self.debug_input_row(key, depth, list_focused, window, cx), depth, false));
+            rows.push_input(depth, self.debug_input_row(key, depth, list_focused, window, cx));
             return;
         }
         // DebugTreeItemCollapsibleState.None
         let expandable = item["collapsibleState"].as_u64().unwrap_or_default() != 0;
         let expanded = expandable && self.row_expanded(&key, false);
-        let label = item["label"].as_str().unwrap_or_default();
-        let description = item["description"].as_str().unwrap_or_default();
-        let text = match description.is_empty() {
-            true => label.to_owned(),
-            false => format!("{label}:"),
-        };
-        let value_color = self.value_color(&Variable { value: description.to_owned(), ..Variable::default() });
-        let group = gpui::SharedString::from(key.clone());
-        let mut row = self
-            .debug_row(key.clone(), depth, expandable.then_some(expanded), self.debug_view.selected.as_deref() == Some(key.as_str()), list_focused, cx)
-            .group(group.clone())
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font_family(EXPRESSION_FONT)
-                    .text_size(px(EXPRESSION_FONT_SIZE))
-                    .child(div().text_color(self.color("debugTokenExpression.name")).child(text))
-                    .child(div().ml(px(6.)).text_color(value_color).overflow_hidden().text_ellipsis().child(description.to_owned())),
-            );
-        if let Some(original) = original.cloned() {
-            row = row.child(self.remove_visualizer_action(&key, original, self.row_shows_actions(&key), cx));
-        }
-        let can_edit = item["canEdit"] == true;
-        let (row_key, tree) = (key.clone(), tree_id.to_owned());
-        row = row.on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
-            // variablesView.ts `canSetExpressionValue`: a visualized item that `canEdit`.
-            if can_edit && event.click_count() == 2 {
-                return workbench.start_debug_view_edit(edit.clone(), window, cx);
+        let selected = self.row_selected(&key);
+        rows.push(depth, selected, || {
+            let label = item["label"].as_str().unwrap_or_default();
+            let description = item["description"].as_str().unwrap_or_default();
+            let text = match description.is_empty() {
+                true => label.to_owned(),
+                false => format!("{label}:"),
+            };
+            let value_color = self.value_color(&Variable { value: description.to_owned(), ..Variable::default() });
+            let group = gpui::SharedString::from(key.clone());
+            let mut row = self
+                .debug_row(key.clone(), depth, expandable.then_some(expanded), selected, list_focused, cx)
+                .group(group.clone())
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_family(EXPRESSION_FONT)
+                        .text_size(px(EXPRESSION_FONT_SIZE))
+                        .child(div().text_color(self.color("debugTokenExpression.name")).child(text))
+                        .child(div().ml(px(6.)).text_color(value_color).overflow_hidden().text_ellipsis().child(description.to_owned())),
+                );
+            if let Some(original) = original.cloned() {
+                row = row.child(self.remove_visualizer_action(&key, original, self.row_shows_actions(&key), cx));
             }
-            if expandable {
-                workbench.toggle_visualized_row(&row_key, expanded, &tree, item_id, window, cx);
-            }
-        }));
-        let selected = self.debug_view.selected.as_deref() == Some(key.as_str());
-        rows.push((row.into_any_element(), depth, selected));
+            let can_edit = item["canEdit"] == true;
+            let (row_key, tree) = (key.clone(), tree_id.to_owned());
+            row = row.on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
+                // variablesView.ts `canSetExpressionValue`: a visualized item that `canEdit`.
+                if can_edit && event.click_count() == 2 {
+                    return workbench.start_debug_view_edit(edit.clone(), window, cx);
+                }
+                if expandable {
+                    workbench.toggle_visualized_row(&row_key, expanded, &tree, item_id, window, cx);
+                }
+            }));
+            row.into_any_element()
+        });
         if !expanded {
             return;
         }
-        let children = self.debug.visualizers.tree_children.get(&(tree_id.to_owned(), item_id)).cloned().unwrap_or_default();
-        for child in &children {
+        let children = self.debug.visualizers.tree_children.get(&(tree_id.to_owned(), item_id));
+        for child in children.into_iter().flatten() {
             let child_key = format!("{key}/{}", child["id"].as_i64().unwrap_or_default());
             self.visualized_rows(tree_id, child, None, child_key, depth + 1, list_focused, rows, window, cx);
         }

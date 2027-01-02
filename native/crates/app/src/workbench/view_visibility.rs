@@ -140,7 +140,7 @@ impl Workbench {
         // debugViewlet.ts: Debug Console in group `3_toggleRepl`, before the view toggles, which have no group and sort last.
         if self.container_id(container) == super::debug_view::DEBUG_CONTAINER {
             let checked = self.panel_view_visible(super::debug_console::DEBUG_PANEL_ID);
-            actions.push(MenuAction::Command { id: "debug.toggleReplIgnoreFocus".into(), title: "Debug Console".into(), enabled: true, checked, alt: None });
+            actions.push(MenuAction::Command { id: "debug.toggleReplIgnoreFocus".into(), title: crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugViewlet#debugPanel"), "Debug Console").into(), enabled: true, checked, alt: None });
             actions.push(MenuAction::Separator);
         }
         actions.extend(self.view_visibility_toggles(container));
@@ -188,12 +188,12 @@ impl Workbench {
         // The `when` of `removeView` needs `${viewDescriptor.id}.visible`, the toggle's own checked state.
         if let Some((name, enabled, true)) = own {
             self.register_remove_view_command(key, view);
-            actions.push(MenuAction::Command { id: format!("{view}.removeView"), title: format!("Hide '{name}'"), enabled, checked: false, alt: None });
+            actions.push(MenuAction::Command { id: format!("{view}.removeView"), title: crate::nls::localize_args("vs/workbench/services/views/browser/viewDescriptorService#hideView", "Hide '{0}'", &[&name]), enabled, checked: false, alt: None });
         }
         let movable = self.movable_view(view);
         if movable.is_some_and(|movable| self.view_container(&movable) != movable.default_container) {
             self.register_reset_view_location_command(view);
-            actions.push(MenuAction::Command { id: format!("{view}.resetViewLocation"), title: "Reset Location".into(), enabled: true, checked: false, alt: None });
+            actions.push(MenuAction::Command { id: format!("{view}.resetViewLocation"), title: crate::nls::localize_key(Some("vs/workbench/services/views/browser/viewsService#resetViewLocation"), "Reset Location").into(), enabled: true, checked: false, alt: None });
         }
         if !actions.is_empty() && !toggles.is_empty() {
             actions.push(MenuAction::Separator);
@@ -218,7 +218,7 @@ impl Workbench {
             if !actions.is_empty() {
                 actions.push(MenuAction::Separator);
             }
-            actions.push(MenuAction::Command { id: format!("{id}.resetViewContainerLocation"), title: "Reset Location".into(), enabled: true, checked: false, alt: None });
+            actions.push(MenuAction::Command { id: format!("{id}.resetViewContainerLocation"), title: crate::nls::localize_key(Some("vs/workbench/services/views/browser/viewDescriptorService#resetViewLocation"), "Reset Location").into(), enabled: true, checked: false, alt: None });
         }
         let context = self.view_container_context(key, window);
         self.show_context_menu_actions(actions, &context, Bounds::new(position, Default::default()), Vec::new(), window, cx);
@@ -300,7 +300,7 @@ impl Workbench {
                 }
             }))
             .child(gpui::canvas(move |bounds, _, _| _ = tracked.borrow_mut().insert(container, bounds), |_, _, _, _| {}).absolute().size_full())
-            .child(self.hover_target(gpui::SharedString::from(format!("{container}-more-hover")), super::hover::HoverContent::Text("Views and More Actions...".into()), super::hover::HoverOptions::action_item()))
+            .child(self.hover_target(gpui::SharedString::from(format!("{container}-more-hover")), super::hover::HoverContent::Text(crate::nls::localize_key(Some("vs/workbench/browser/parts/compositePart#viewsAndMoreActions"), "Views and More Actions...").into()), super::hover::HoverOptions::action_item()))
     }
 
     /// panecomposite.ts `getSecondaryActions`: the Views submenu while one of its toggles is enabled, flat when the
@@ -311,7 +311,7 @@ impl Workbench {
             if menu_actions.is_empty() && view_actions.is_empty() {
                 return views;
             }
-            menu_actions.insert(0, MenuAction::Submenu { title: "Views".into(), actions: views, checked: false });
+            menu_actions.insert(0, MenuAction::Submenu { title: crate::nls::localize_key(Some("vs/workbench/browser/parts/paneCompositePart#views"), "Views").into(), actions: views, checked: false });
         }
         if menu_actions.is_empty() {
             return view_actions;

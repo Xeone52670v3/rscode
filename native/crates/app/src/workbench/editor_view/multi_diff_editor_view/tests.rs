@@ -39,6 +39,21 @@ fn off_the_sash(bounds: gpui::Bounds<gpui::Pixels>) -> gpui::Point<gpui::Pixels>
 }
 
 #[gpui::test]
+fn the_host_moves_and_closes_a_multi_diff_tab_by_its_id(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-tab-id", cx);
+    let options = json!({
+        "multiDiffSourceUri": { "scheme": "scm-history-item", "path": "/repo/1..2" },
+        "title": "Changes",
+        "resources": [{ "originalUri": file_uri(&dir.join("a.txt")), "modifiedUri": file_uri(&dir.join("b.txt")) }],
+    });
+    workbench.update_in(cx, |w, window, cx| drop(w.execute_command("_workbench.openMultiDiffEditor", vec![options], window, cx)));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |w, _| w.editors.active_multi_diff().is_some()));
+    crate::workbench::actions::check_published_tab_commands(&workbench, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn open_multi_diff_editor_shows_every_file_and_collapses_them(cx: &mut TestAppContext) {
     let (dir, workbench, receiver, cx) = workbench_in("multi-diff-open", cx);
     let (a, b, c) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")), file_uri(&dir.join("c.txt")));
@@ -208,7 +223,7 @@ fn a_reveal_waits_for_the_diffs_above_unless_the_list_scrolls(cx: &mut TestAppCo
             let input = workbench.active_multi_diff_mut().unwrap();
             assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
             let scrolled = input.scroll_top;
-            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", &text, (1, 1), options), cx);
+            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", &text, (1, 1), options, 4), cx);
             scrolled
         });
         assert_eq!(scrolled > 0., scrolls);
@@ -251,7 +266,7 @@ fn a_late_diff_does_not_reveal_over_a_newer_navigation(cx: &mut TestAppContext) 
             if navigates {
                 input.focus(0, ZoneSide::Modified);
             }
-            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("alpha\nbeta", "alpha\nBETA", (1, 1), options), cx);
+            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("alpha\nbeta", "alpha\nBETA", (1, 1), options, 4), cx);
         });
         let active = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().cursor.unwrap().0);
         assert_eq!(active, usize::from(!navigates));
@@ -1233,5 +1248,52 @@ fn the_inline_deleted_lines_scroll_sideways_with_the_modified_editor(cx: &mut Te
     cx.run_until_parked();
     let after = cx.debug_bounds("multi-diff-deleted-line-0-2").expect("the deleted line 2 of the first file is drawn");
     assert_eq!(after.left(), before.left() - px(200.), "the deleted line moves left by the scroll left");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// viewLayout.ts `_computeContentWidth` counts the `minWidthInPx` renderLines.ts gives the zone of the deleted lines:
+/// inline, a file's modified editor scrolls to the end of a deleted line longer than all of its own (rscode#1297).
+#[gpui::test]
+fn a_long_inline_deleted_line_scrolls_to_its_end(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-deleted-end", cx);
+    std::fs::write(dir.join("a.txt"), format!("one\n\t{}\nthree\n", "d".repeat(296))).unwrap();
+    std::fs::write(dir.join("b.txt"), "one\nthree\n").unwrap();
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value_derived("diffEditor.renderSideBySide", Some(&json!(false))).unwrap());
+    let options = json!({ "title": "Changes", "resources": [{ "originalUri": a, "modifiedUri": b }] });
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![options], window, cx)));
+    draw(cx);
+    let start = cx.debug_bounds("multi-diff-deleted-line-0-2").expect("the deleted line 2 of the first file is drawn").left();
+
+    let modified = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().files[0].modified_editor.as_ref().unwrap().model_id);
+    let viewport = workbench.update(cx, |workbench, cx| {
+        workbench.with_code_editor(modified, |workbench| {
+            let viewport = workbench.editors.viewport;
+            assert!(workbench.editors.active_mut().unwrap().set_scroll(0., 1e9, viewport), "the deleted line is wider than the viewport");
+            workbench.editor_scrolled(cx);
+            viewport
+        })
+    });
+    draw(cx);
+    let left = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().files[0].modified_editor.as_ref().unwrap().scroll.left);
+    assert_eq!(left, (304. * viewport.char_width).trunc() - viewport.width.trunc(), "300 columns and `scrollBeyondLastColumn`");
+    let end = cx.debug_bounds("multi-diff-deleted-line-0-2").expect("the deleted line 2 of the first file is drawn").right();
+    assert!(end <= start + px(viewport.width - viewport.vertical_scrollbar_width), "the end of the deleted line is in view");
+    workbench.update(cx, |workbench, cx| {
+        let file = &mut workbench.active_multi_diff_mut().unwrap().files[0];
+        file.original_editor.as_mut().unwrap().document_mut().indentation.tab_size = 2;
+        file.modified_editor.as_mut().unwrap().document_mut().indentation.tab_size = 8;
+        cx.notify();
+    });
+    draw(cx);
+    workbench.read_with(cx, |workbench, _| {
+        let file = &workbench.editors.active_multi_diff().unwrap().files[0];
+        assert_eq!(file.modified_editor.as_ref().unwrap().scroll_width(viewport), 308. * viewport.char_width, "the modified editor's tab stops");
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }

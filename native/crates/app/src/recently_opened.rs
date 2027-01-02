@@ -87,7 +87,7 @@ pub fn label(entry: &Value) -> String {
     }
     let path = path(entry).expect("a `file` entry");
     match kind(entry) {
-        Some(Kind::Workspace) => format!("{} (Workspace)", path_label(&path.with_extension(""), None)),
+        Some(Kind::Workspace) => crate::nls::localize_args("vs/workbench/services/label/common/labelService#workspaceNameVerbose", "{0} (Workspace)", &[&path_label(&path.with_extension(""), None)]),
         _ => path_label(&path, None),
     }
 }

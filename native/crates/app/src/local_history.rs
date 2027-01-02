@@ -68,14 +68,21 @@ pub fn tracked(settings: &Settings, file: &Path, size: u64) -> Option<Limits> {
     }
     if let Some(exclude) = value("workbench.localHistory.exclude").as_object().filter(|exclude| !exclude.is_empty()) {
         let expression = glob::parse_expression(exclude, glob::Options::default());
-        let absolute = file.to_string_lossy();
         let folder = settings.workspace.as_ref().and_then(|workspace| workspace.folder_of_resource("file", file));
-        let relative = folder.map(|folder| file.strip_prefix(folder.fs_path()).expect("folder_of contains the file").to_string_lossy());
-        if relative.as_ref().is_some_and(|relative| expression.matches(relative, None, None).is_some()) {
+        // The workspace already matched the prefix, possibly ignoring case on Windows or macOS.
+        let relative = folder.map(|folder| {
+            let mut path = file.components();
+            for _ in folder.fs_path().components() {
+                let _ = path.next();
+            }
+            path.as_path()
+        });
+        // ResourceGlobMatcher.matches uses the full path for files outside a workspace folder.
+        if expression.is_match(&relative.unwrap_or(file).to_string_lossy()) {
             return None;
         }
         let has_absolute_path = exclude.keys().any(|key| key.starts_with('/') || Path::new(key).is_absolute());
-        if has_absolute_path && relative.as_deref() != Some(&*absolute) && expression.matches(&absolute, None, None).is_some() {
+        if relative.is_some() && has_absolute_path && expression.is_match(&file.to_string_lossy()) {
             return None;
         }
     }

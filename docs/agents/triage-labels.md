@@ -20,11 +20,11 @@ An issue that shows on some platforms only gets one label per affected platform:
 
 `area:performance` is the performance label. The bare names `linux`, `macos`, `windows` and `performance` are outside this taxonomy. The review bot may still add those bare names to a pull request from its file names (`.agents/skills/pr/SKILL.md`).
 
-Layer labels, from the tree the change edits: `layer:native` (`native`), `layer:port` (`port`), `layer:infra` (`.github`, `nix`, `site`, `flake.nix`, `flake.lock`).
+Layer labels, from the tree the change edits: `layer:native` (`native`), `layer:port` (`port`, `extensions`), `layer:infra` (`.github`, `nix`, `site`, `flake.nix`, `flake.lock`).
 
 Signal labels, set by a person or an agent, not by path: `risk:high` when the change touches `unsafe`, the extension-host protocol, updates, signing, or a hot path in `docs/performance.md`; `needs-repro` when a bug has no minimal reproduction and no clear expected behavior.
 
-`.github/workflows/labeler.yml` adds `layer:*` and the high-confidence `area:*` labels on a pull request, including a pull request from a fork. It reads `.github/labeler.yml` from the base branch and does not check out the pull request. `area:ai` and `area:remote` have no path rule: those parts are removed (`port/notes.md`, Copilot Chat).
+The review bot (`rokartur-review`) adds `layer:*` and the high-confidence `area:*` labels on a pull request, including a pull request from a fork. No workflow does it: GitHub blocks `pull_request_target` in public repositories by default, and `pull_request` has no write token on a fork's pull request. `.github/labeler.yml` lists the path rules. `area:ai` and `area:remote` have no path rule: those parts are removed (`port/notes.md`, Copilot Chat).
 
 ## Area-to-codebase map
 

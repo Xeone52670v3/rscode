@@ -1,0 +1,10 @@
+diff --git a/src/vs/workbench/contrib/webview/browser/pre/index.html b/src/vs/workbench/contrib/webview/browser/pre/index.html
+--- a/src/vs/workbench/contrib/webview/browser/pre/index.html
++++ b/src/vs/workbench/contrib/webview/browser/pre/index.html
+@@ -8 +8 @@
+-		content="default-src 'none'; script-src 'sha256-uIzUYNV4JNSdMwHv9snaBOEsRFdwNQHOttolNtA3MaU=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
++		content="default-src 'none'; script-src 'sha256-MsJT2pxtGvmiEXoIzCrP/RWjKsRFSYRdTdcd+7ffgpA=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
+@@ -1308 +1308,2 @@
+-						hostMessaging.postMessage('did-context-menu', {
++						hostMessaging.postMessage('did-context-menu', {
++							documentGeneration: data.documentGeneration,

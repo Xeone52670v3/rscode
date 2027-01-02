@@ -9,13 +9,11 @@ How the engineering skills should consume this repo's domain documentation when 
 - **`port/ledger.md`**: open decisions and milestones (Work table; the closed rows in `port/ledger/done.md`); one row per upstream unit in `port/ledger/units` (Units table). Search them with `rg`, never read them whole.
 - **`ARCHITECTURE.md`** and the area documents listed in `docs/README.md`.
 
-If `GLOSSARY.md` does not exist, **proceed silently**. Don't flag its absence; don't suggest creating it upfront. The `/domain-modeling` skill creates it lazily when terms actually get resolved.
-
 ## Use the glossary's vocabulary
 
 When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `GLOSSARY.md`. Don't drift to synonyms the glossary explicitly avoids. Upstream VS Code names (services, contributions, units) are the default vocabulary.
 
-If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
+If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (add the term to `GLOSSARY.md` once it is resolved).
 
 ## Flag decision conflicts
 

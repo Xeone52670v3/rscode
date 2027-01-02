@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use config::service::Settings;
 use config::workspace::Workspace;
 use exthost::scan::scan_extension;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use serde_json::json;
 use storage::Storage;
 
-use super::super::layout::Part;
+use super::super::layout::{Part, Position};
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -18,11 +20,15 @@ pub(in crate::workbench) struct Stores {
 }
 
 pub(in crate::workbench) fn open<'a>(folder: Option<PathBuf>, stores: &Stores, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext) {
+    open_with_settings(folder, stores, crate::default_settings(), cx)
+}
+
+fn open_with_settings<'a>(folder: Option<PathBuf>, stores: &Stores, settings: Arc<Mutex<Settings>>, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
     let (profile, workspace) = (stores.profile.clone(), stores.workspace.clone());
     let (workbench, cx) = cx.add_window_view(|_, cx| {
-        let mut workbench = Workbench::new(theme, app_root, folder.map(Workspace::folder), Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        let mut workbench = Workbench::new(theme, app_root, folder.map(Workspace::folder), Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), std::env::temp_dir().join("code-gpui-part-grid-keybindings.json"));
         workbench.restore_profile_state(profile.clone(), profile);
         workbench.restore_workspace_state(workspace);
@@ -126,10 +132,53 @@ fn the_panel_sash_drags_back_a_snapped_editor_and_a_hidden_panel(cx: &mut TestAp
     window_cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-j"));
     assert!(!workbench.read_with(window_cx, |workbench, _| workbench.is_part_visible(Part::Panel)));
     let (_, section) = grid(window_cx);
-    // In the editor card's outer gap, 4px above the status bar.
-    drag(point(px(x), px(35. + section - 2.)), point(px(x), px(35. + section - 202.)), window_cx);
+    // Inside the 2px half of the reveal sash just above the status bar.
+    drag(point(px(x), px(35. + section - 1.)), point(px(x), px(35. + section - 201.)), window_cx);
     assert!(workbench.read_with(window_cx, |workbench, _| workbench.is_part_visible(Part::Panel)));
     assert!(!workbench.update_in(window_cx, |workbench, window, _| workbench.status_bar_focus.is_focused(window)));
+}
+
+/// With floatingPanels.css `.nopanel`, presses beyond the inner half of the sash must not start a drag,
+/// even where the bottom sash's highlight can paint.
+#[gpui::test]
+fn modern_ui_hidden_panel_only_catches_presses_in_the_inner_half_of_its_sash(cx: &mut TestAppContext) {
+    let stores = stores();
+    stores.workspace.lock().unwrap().set("workbench.panelpart.activepanelid", super::super::output_view::OUTPUT_VIEW_ID.to_string());
+    let (dir, settings) = writable_settings();
+    let (workbench, cx) = open_with_settings(None, &stores, settings, cx);
+    for panel in [Position::Bottom, Position::Top] {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_panel_position(panel, cx);
+            workbench.set_part_hidden(Part::Panel, true, cx);
+        });
+        for (size, outside) in [(12., 8.), (20., 15.)] {
+            workbench.update(cx, |workbench, cx| {
+                workbench.update_setting("workbench.sash.size", json!(size));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let top = cx.debug_bounds("titlebar").unwrap().bottom();
+            let [x, _, width, height] = workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().part_bounds(Part::Editor).unwrap());
+            for (distance, expected) in [(outside, false), (size / 2. - 1., true)] {
+                let y = if panel == Position::Bottom { height - distance } else { distance };
+                let pointer = point(px(x + width / 2.), top + px(y));
+                cx.simulate_mouse_move(pointer, None, Modifiers::none());
+                cx.simulate_mouse_down(pointer, MouseButton::Left, Modifiers::none());
+                let dragged = workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().dragged_sash());
+                if expected {
+                    assert!(dragged.is_some_and(|sash| !sash.vertical), "{panel:?} {size}px sash missed a press {distance}px from edge");
+                    cx.run_until_parked();
+                    let highlight = cx.debug_bounds("panel-sash-highlight").unwrap();
+                    let (offset, thickness) = if panel == Position::Bottom { (height - size / 2. - 4., 8.) } else { (0., 4.) };
+                    assert_eq!((highlight.top(), highlight.size.height), (top + px(offset), px(thickness)));
+                } else {
+                    assert!(dragged.is_none(), "{panel:?} {size}px sash took an editor press {distance}px from edge");
+                }
+                cx.simulate_mouse_up(pointer, MouseButton::Left, Modifiers::none());
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[gpui::test]
@@ -489,6 +538,27 @@ fn progress_at_a_view_container_shows_its_progress_bar_under_the_title(cx: &mut 
     });
 }
 
+/// The latest progress shows, whether the workbench or an extension started it.
+#[gpui::test]
+fn an_extension_s_later_progress_shows_over_the_workbench_s_own(cx: &mut TestAppContext) {
+    let stores = stores();
+    let dir = std::env::temp_dir().join(format!("code-gpui-own-progress-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (workbench, window_cx) = open(Some(dir), &stores, cx);
+    let worked = |window_cx: &mut VisualTestContext| {
+        window_cx.run_until_parked();
+        window_cx.debug_bounds("scoped-progress-worked").is_some()
+    };
+    let explorer = serde_json::json!(1);
+    workbench.update(window_cx, |workbench, cx| {
+        workbench.start_own_progress(&explorer, cx);
+        workbench.start_activity_progress(7, &explorer, None, Some(100.), cx);
+    });
+    assert!(worked(window_cx));
+    workbench.update(window_cx, |workbench, cx| workbench.start_own_progress(&explorer, cx));
+    assert!(!worked(window_cx));
+}
+
 /// layoutActions.ts `CustomizeLayoutAction`: the sections with their icons, eye buttons and checks; a pick runs its
 /// command and the items follow; Restore Defaults puts the side bar left and the quick input on top; a second run
 /// hides the picker.
@@ -613,4 +683,233 @@ fn the_appearance_menu_checks_secondary_side_bar_while_the_auxiliary_bar_shows(c
     window_cx.simulate_keystrokes(&crate::keybindings::primary_keys("alt-secondary-b"));
     assert!(workbench.read_with(window_cx, |workbench, _| workbench.is_part_visible(Part::AuxiliaryBar)));
     assert_eq!(checked(window_cx), Some(true));
+}
+
+/// A writable user settings folder of the test's own: `crate::default_settings` points at `/nonexistent/User`, so
+/// `update_setting` writes nowhere and the value never takes effect.
+fn writable_settings() -> (PathBuf, Arc<Mutex<Settings>>) {
+    let dir = std::env::temp_dir().join(format!("code-gpui-part-grid-{}-{}", std::process::id(), crate::test_name()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    let settings = Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+    (dir, Arc::new(Mutex::new(settings)))
+}
+
+fn isolated_settings(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> PathBuf {
+    let (dir, settings) = writable_settings();
+    workbench.update(cx, |workbench, _| workbench.settings = settings);
+    dir
+}
+
+#[gpui::test]
+fn modern_ui_reflows_the_open_custom_dialog_and_gates_quick_input_motion(cx: &mut TestAppContext) {
+    use crate::main_thread_quick_open::Owner;
+    use crate::quick_input::{Kind, QuickInput};
+    use crate::workbench::dialog_view::{CustomDialog, DialogButton};
+    let (dir, settings) = writable_settings();
+    let (workbench, cx) = open_with_settings(None, &stores(), settings, cx);
+    cx.simulate_resize(gpui::size(gpui::px(992.), gpui::px(600.)));
+    let mut reply = workbench.update(cx, |workbench, cx| {
+        workbench.show_custom_dialog(CustomDialog {
+            icon: "info", message: "Message".into(), detail: Some("Detail".into()), details: vec![], inputs: vec![],
+            checkbox: None, checkbox_checked: false, buttons: vec![DialogButton { label: "OK".into(), detail: None }], cancel: Some(0),
+        }, cx)
+    });
+    let mode = |modern: bool, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting("workbench.experimental.modernUI", json!(modern));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    for (modern, width) in [(true, 450.), (false, 498.), (true, 450.)] {
+        mode(modern, cx);
+        assert_eq!(cx.debug_bounds("custom-dialog").unwrap().size.width, gpui::px(width));
+        assert!(reply.try_recv().unwrap().is_none());
+    }
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(reply.try_recv().unwrap().map(|result| result.button), Some(0));
+    workbench.update(cx, |workbench, _| {
+        workbench.update_setting("workbench.modernUIFrostedGlass", json!(false));
+        workbench.update_setting("workbench.reduceMotion", json!("off"));
+    });
+    for modern in [false, true, false] {
+        mode(modern, cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let id = workbench.quick_inputs.add(QuickInput::new(0, Kind::QuickPick), Owner::Session(1));
+            workbench.show_quick_input(id, window, cx);
+            workbench.hide_quick_input_by_id(id, window, cx);
+            assert_eq!(workbench.quick_input_widget(window, cx).is_some(), modern);
+        });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// modernUI.contribution.test.ts "applies startup density and relayouts when density or enablement changes".
+#[gpui::test]
+fn modern_ui_switches_the_grid_at_startup_and_live_without_losing_density(cx: &mut TestAppContext) {
+    let (dir, settings) = writable_settings();
+    {
+        let mut settings = settings.lock().unwrap();
+        settings.update_value_derived("workbench.experimental.modernUI", Some(&json!(false))).unwrap();
+        settings.update_value_derived("window.density.layout", Some(&json!("compact"))).unwrap();
+        settings.update_value_derived("window.commandCenter", Some(&json!(false))).unwrap();
+    }
+    let (workbench, cx) = open_with_settings(None, &stores(), settings, cx);
+    let viewport = workbench.update_in(cx, |_, window, _| f32::from(window.viewport_size().height));
+    let title = f32::from(cx.debug_bounds("titlebar").unwrap().size.height);
+    assert!(title < 35., "without the command center the grid uses the platform's shorter title bar");
+    let metrics = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            let grid = workbench.part_grid.grid.as_ref().unwrap();
+            assert_eq!(grid.dimensions()[1], viewport - title - workbench.status_bar_height());
+            assert!(!grid.is_visible(Part::Panel));
+            let rail = grid.part_bounds(Part::ActivityBar).unwrap()[2];
+            let [editor_x, _, _, editor_height] = grid.part_bounds(Part::Editor).unwrap();
+            assert_eq!((editor_x, editor_height), (rail, grid.dimensions()[1]));
+            (rail, workbench.activity_bar_width(), workbench.status_bar_height(), workbench.status_bar_inline_inset(), workbench.pane_row_inset(), workbench.status_label_spacing(false, true))
+        })
+    };
+    let set = |key: &str, value, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting(key, value);
+            // An auxiliary editor can ask for its chrome before the main grid's next render.
+            assert_eq!(workbench.modern_ui(), workbench.setting("workbench.experimental.modernUI") == true);
+            assert_eq!(workbench.compact_density(), workbench.modern_ui() && workbench.setting("window.density.layout") == "compact");
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    assert_eq!(metrics(cx), (48., 48., 22., 0., 0., (0., 8.)));
+    assert!(cx.debug_bounds("edge-scrollbar-gutter").is_none());
+    set("workbench.experimental.modernUI", json!(true), cx);
+    assert_eq!(metrics(cx), (40., 40., 26., 8., 2., (0., 4.)));
+    assert_eq!(cx.debug_bounds("edge-scrollbar-gutter").unwrap().size.width, px(1.));
+    set("window.density.layout", json!("default"), cx);
+    assert_eq!(metrics(cx), (48., 44., 28., 12., 4., (0., 6.)));
+    assert_eq!(cx.debug_bounds("edge-scrollbar-gutter").unwrap().size.width, px(5.));
+    set("workbench.activityBar.compact", json!(true), cx);
+    assert_eq!(metrics(cx), (40., 36., 28., 8., 4., (0., 6.)));
+    // mainThreadConfiguration.ts writes through the configuration listeners, independently of layout commands.
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_configuration(&json!({ "target": 2, "key": "workbench.experimental.modernUI", "value": false }), cx).unwrap();
+        assert!(!workbench.modern_ui());
+    });
+    cx.run_until_parked();
+    assert_eq!(metrics(cx), (36., 36., 22., 0., 0., (0., 8.)));
+    set("window.density.layout", json!("compact"), cx);
+    assert_eq!(metrics(cx), (36., 36., 22., 0., 0., (0., 8.)));
+    assert!(cx.debug_bounds("edge-scrollbar-gutter").is_none());
+    set("workbench.experimental.modernUI", json!(true), cx);
+    assert_eq!(metrics(cx), (32., 32., 26., 4., 2., (0., 4.)));
+    set("workbench.activityBar.location", json!("hidden"), cx);
+    set("workbench.statusBar.visible", json!(false), cx);
+    set("workbench.experimental.modernUI", json!(false), cx);
+    workbench.read_with(cx, |workbench, _| {
+        let grid = workbench.part_grid.grid.as_ref().unwrap();
+        assert!(!grid.is_visible(Part::ActivityBar));
+        assert_eq!(grid.part_bounds(Part::Editor).unwrap(), [0., 0., grid.dimensions()[0], viewport - title]);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// sash.ts `layout`: classic hit targets extend to both sides of the split, including after relocating the panel.
+#[gpui::test]
+fn modern_ui_off_centers_configured_sash_targets_after_moving_and_hiding_the_panel(cx: &mut TestAppContext) {
+    let stores = stores();
+    stores.workspace.lock().unwrap().set("workbench.panelpart.activepanelid", super::super::output_view::OUTPUT_VIEW_ID.to_string());
+    let (workbench, cx) = open(None, &stores, cx);
+    let dir = isolated_settings(&workbench, cx);
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.modern_ui());
+        workbench.update_setting("workbench.experimental.modernUI", json!(false));
+        workbench.update_setting("workbench.sash.size", json!(12));
+        workbench.update_setting("workbench.activityBar.compact", json!(true));
+        workbench.set_panel_position(Position::Right, cx);
+    });
+    cx.run_until_parked();
+    let drag = |from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(from, None, Modifiers::none());
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        assert!(workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().dragged_sash().is_some()));
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    };
+    let panel = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().part_bounds(Part::Panel));
+    let [x, _, width, _] = panel(cx).unwrap();
+    // Five pixels inside the editor: outside both a 4px sash and a 12px sash shifted into a floating gap.
+    drag(point(px(x - 5.), px(300.)), point(px(x - 45.), px(300.)), cx);
+    assert_eq!(panel(cx).unwrap()[2], width + 40.);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let mut state = workbench.parts_layout_state().unwrap();
+        state.panel_position = Position::Top;
+        state.panel.size = 200.;
+        workbench.apply_parts_layout_state(&state, window, cx);
+        let grid = workbench.part_grid.grid.as_ref().unwrap();
+        assert_eq!(grid.size(Part::ActivityBar), 36., "restoring a named layout already uses the classic compact rail before drawing");
+    });
+    cx.run_until_parked();
+    let title = cx.debug_bounds("titlebar").unwrap().bottom();
+    let [_, y, _, height] = panel(cx).unwrap();
+    assert_eq!((y, height), (0., 200.));
+    drag(point(px(400.), title + px(height - 5.)), point(px(400.), title + px(height + 35.)), cx);
+    assert_eq!(panel(cx).unwrap()[3], height + 40.);
+    workbench.update(cx, |workbench, cx| workbench.set_part_hidden(Part::Panel, true, cx));
+    cx.run_until_parked();
+    assert!(panel(cx).is_none());
+    drag(point(px(400.), title + px(1.)), point(px(400.), title + px(201.)), cx);
+    assert!(panel(cx).is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// layoutService.ts `shouldShowCustomTitleBar`: with `window.customTitleBarVisibility` set to `windowed`, full
+/// screen hides the title bar, and the grid's middle section takes the height it leaves (rscode#1886).
+#[gpui::test]
+fn full_screen_with_a_windowed_title_bar_gives_its_height_to_the_grid(cx: &mut TestAppContext) {
+    let stores = stores();
+    let (workbench, window_cx) = open(None, &stores, cx);
+    let dir = isolated_settings(&workbench, window_cx);
+    workbench.update(window_cx, |workbench, _| workbench.update_setting("window.customTitleBarVisibility", serde_json::json!("windowed")));
+    assert_eq!(workbench.read_with(window_cx, |workbench, _| workbench.setting("window.customTitleBarVisibility")), serde_json::json!("windowed"));
+    assert!(workbench.update_in(window_cx, |workbench, window, _| workbench.shows_custom_title_bar(window)), "the title bar shows while windowed");
+    let middle_height = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().dimensions()[1]);
+    window_cx.run_until_parked();
+    let windowed = middle_height(window_cx);
+    workbench.update_in(window_cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.toggleFullScreen", Vec::new(), window, cx)));
+    window_cx.run_until_parked();
+    assert!(!workbench.update_in(window_cx, |workbench, window, _| workbench.shows_custom_title_bar(window)), "full screen hides it");
+    assert_eq!(middle_height(window_cx), windowed + 35.);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// window.ts `hasNativeMenu`: on Linux a `native` title bar with `window.customTitleBarVisibility` set to `never`
+/// shows no custom title bar, and the native menu bar's own row takes its height from the grid's middle section,
+/// so the status bar stays inside the window (rscode#1886).
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_native_menu_bar_takes_its_height_from_the_grid(cx: &mut TestAppContext) {
+    let stores = stores();
+    let (workbench, window_cx) = open(None, &stores, cx);
+    let dir = isolated_settings(&workbench, window_cx);
+    workbench.update(window_cx, |workbench, cx| {
+        workbench.native_title_bar = true;
+        workbench.update_setting("window.customTitleBarVisibility", serde_json::json!("never"));
+        workbench.update_setting("window.menuBarVisibility", serde_json::json!("visible"));
+        // `update_setting` does not notify, so ask for the frame that lays the grid out again.
+        cx.notify();
+    });
+    assert_eq!(workbench.read_with(window_cx, |workbench, _| workbench.setting("window.customTitleBarVisibility")), serde_json::json!("never"));
+    assert!(!workbench.update_in(window_cx, |workbench, window, _| workbench.shows_custom_title_bar(window)), "never hides the custom title bar");
+    let middle_height = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.part_grid.grid.as_ref().unwrap().dimensions()[1]);
+    window_cx.run_until_parked();
+    let with_menu_bar = middle_height(window_cx);
+    workbench.update(window_cx, |workbench, cx| {
+        workbench.update_setting("window.menuBarVisibility", serde_json::json!("hidden"));
+        cx.notify();
+    });
+    assert_eq!(workbench.read_with(window_cx, |workbench, _| workbench.setting("window.menuBarVisibility")), serde_json::json!("hidden"));
+    window_cx.run_until_parked();
+    assert_eq!(middle_height(window_cx), with_menu_bar + 24., "hiding the native menu bar gives its row to the grid");
+    std::fs::remove_dir_all(dir).unwrap();
 }

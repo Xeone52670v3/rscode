@@ -4,26 +4,31 @@ RSCode is a 1:1 port of VS Code 1.151.0 to Rust and [GPUI](https://www.gpui.rs):
 
 ## Setup
 
-To install RSCode without building it, use a [release package](README.md#download). For a source build, run the steps below from an RSCode checkout; `cargo install` alone does not install the extension host or built-in extensions.
-
-You need Rust (stable) with [cargo-gc](https://cargo-gc.leostera.dev) 0.2.0 (`cargo install cargo-gc --version 0.2.0 --locked`), [Bun](https://bun.sh) 1.4.5, Node.js 24 (for VS Code's own install and compile) and [Zig](https://ziglang.org) 0.17.1 to build libghostty-vt. Run `zig version` in the shell that runs Cargo, or check the executable named by `ZIG` if set. Every cargo command runs as `cargo gc <cmd>`: it removes the build artifacts no recent build used, so `native/target` stays bounded.
-
-Building Wasmtime also requires [CMake](https://cmake.org/download/) on your `PATH` (`brew install cmake` on macOS with Homebrew). Check with `cmake --version`.
-
-On macOS, check two more prerequisites before building.
-
-- Install the full [Xcode](https://developer.apple.com/xcode/) app (26 or later) and open it once to finish setup. The build uses Xcode's Icon Composer to render Dock icons. If `xcode-select -p` points to `/Library/Developer/CommandLineTools`, select Xcode with `sudo xcode-select --switch /Applications/Xcode.app`.
-- GPUI uses the [Metal Toolchain](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components) to compile shaders. If `xcrun metal --version` reports a missing toolchain, run `xcodebuild -downloadComponent metalToolchain` and check again.
+To install RSCode without building it, use a [release package](README.md#download). To build it from a checkout, on macOS or Linux:
 
 ```sh
-git clone --branch 1.151.0 --depth 1 https://github.com/microsoft/vscode upstream
-(cd upstream && npx -y pnpm@12.26.0 install && npx -y pnpm@12.26.0 run compile)
-bun port/tools/build/build-exthost
-(cd native && cargo gc build --release -p app)
-native/target/release/rscode
+port/tools/setup
+(cd native && cargo gc build -p app)
+native/target/debug/rscode
 ```
 
+`port/tools/setup` first names every tool you miss, each with its install command, and installs nothing with `sudo` itself. Then it clones VS Code 1.151.0 into `upstream/`, compiles it, fetches the built-in extensions and bundles the extension host. Run it again after a failure or an uplift: it skips the steps that are done. The compile needs more than 8 GB of memory (its TypeScript compiler alone takes over 6 GB) and `upstream/` takes 5 GB of disk. To read upstream without building, `port/tools/setup --source` fetches only the source and needs only git.
+
+This is a development build, much slower than a release. For an optimized app that you change and rebuild often, build with `cargo gc build --profile release-fast -p app` and start `native/target/release-fast/rscode`. To measure speed, or to run a tool in `port/tools` that starts `native/target/release/rscode`, build with `cargo gc build --release -p app`: its link alone takes about 13 GB of memory and over 10 minutes.
+
+What the tools are for:
+
+- Rust builds the app, through [cargo-gc](https://cargo-gc.leostera.dev): every cargo command runs as `cargo gc <cmd>`, which removes the build artifacts no recent build used, so `native/target` stays bounded.
+- [Bun](https://bun.sh) runs the port's tools and the extension host. Node.js 24 is for VS Code's own install and compile.
+- [Zig](https://ziglang.org) 0.17.1 builds libghostty-vt. It must be on the `PATH` of the shell that runs Cargo, or named by `ZIG`.
+- [CMake](https://cmake.org/download/) builds Wasmtime.
+- On macOS, the full [Xcode](https://developer.apple.com/xcode/) app (26 or later, opened once) renders the Dock icons with its Icon Composer, and its [Metal Toolchain](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components) compiles GPUI's shaders.
+
 `port/tools/macos/package-app` (macOS) and `port/tools/linux/package-linux` make the release app; their headers list the options. Run `port/tools/build/build-exthost` again after a change to `port/patches/` or `port/product.json`.
+
+### Work with a coding agent
+
+Open the checkout in Claude Code, Codex or [Agent](https://github.com/rokartur/agent) and write the task, for example `fix #1234` or `close the open gaps of workbench/contrib/scm`. The rules in [AGENTS.md](AGENTS.md) and the skills in `.agents/skills` load on their own (`CLAUDE.md` and `.claude` link to them), and the agent runs `port/tools/setup` when the checkout is not ready. For a batch of issues or independent reviews by several models, see the [team guide](.agents/README.md).
 
 ### Recover from a Ghostty package hash mismatch on macOS
 

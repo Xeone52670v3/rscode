@@ -104,6 +104,8 @@ fn picker(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> Op
 #[gpui::test]
 fn ctrl_tab_walks_the_group_by_recency_and_releasing_ctrl_opens_the_pick(cx: &mut TestAppContext) {
     let (_dir, workbench, cx) = workbench_with("navigate-ctrl-tab", &["a.txt", "b.txt", "c.txt"], cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     assert_eq!(active(&workbench, cx), (0, "c.txt".into()));
     cx.simulate_modifiers_change(gpui::Modifiers::control());
     cx.simulate_keystrokes("ctrl-tab");
@@ -136,6 +138,8 @@ fn ctrl_tab_walks_the_group_by_recency_and_releasing_ctrl_opens_the_pick(cx: &mu
 #[gpui::test]
 fn ctrl_p_again_in_quick_open_navigates_and_releasing_ctrl_opens(cx: &mut TestAppContext) {
     let (_dir, workbench, cx) = workbench_with("navigate-ctrl-p", &["a.txt", "b.txt", "c.txt"], cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     let quick_open = crate::keybindings::primary_keys("secondary-p");
     cx.simulate_keystrokes(&quick_open);
     cx.run_until_parked();

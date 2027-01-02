@@ -2,7 +2,7 @@
 //! (mainThreadTestCollection.ts, testTypes.ts `TestsDiffOp`), the run profiles (testProfileService.ts) and the
 //! results of the runs (testResult.ts `LiveTestResult`, testingStates.ts, getComputedState.ts).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
 use serde_json::{Value, json};
@@ -133,6 +133,11 @@ impl TestItem {
         self.item["range"]["startLineNumber"].as_u64().map(|line| line as u32)
     }
 
+    fn place(&self) -> Option<TestPlace> {
+        let line = self.start_line()?;
+        Some((self.path()?, (line, self.id.clone())))
+    }
+
     fn sort_text(&self) -> Option<&str> {
         self.item["sortText"].as_str().filter(|text| !text.is_empty())
     }
@@ -178,6 +183,9 @@ fn sort_within_groups<K: Eq + Hash>(order: &mut [usize], group_of: impl Fn(usize
     }
 }
 
+/// A test's file, and its 1-based start line and id there.
+type TestPlace = (String, (u32, String));
+
 /// The items every controller published, by id, with each one's children (mainThreadTestCollection.ts).
 #[derive(Default)]
 pub struct TestCollection {
@@ -186,6 +194,8 @@ pub struct TestCollection {
     pub roots: Vec<String>,
     /// `IncrementPendingExtHosts`: hosts still discovering tests.
     pub pending_hosts: i64,
+    /// `testsByUrl`, of the tests whose range is known.
+    by_file: HashMap<String, BTreeSet<(u32, String)>>,
 }
 
 impl TestCollection {
@@ -206,11 +216,14 @@ impl TestCollection {
                     if item.expand == ExpandState::Expandable && parent.is_none() {
                         expandable_roots.push(id.clone());
                     }
-                    self.items.insert(id, item);
+                    let place = item.place();
+                    let replaced = self.items.insert(id, item).and_then(|item| item.place());
+                    self.move_test(replaced, place);
                 }
                 Some(1) => {
                     let patch = &op["item"];
                     let Some(item) = self.items.get_mut(patch["extId"].as_str().unwrap_or_default()) else { continue };
+                    let before = item.place();
                     if !patch["expand"].is_null() {
                         item.expand = ExpandState::from_value(&patch["expand"]);
                         // `canResolveChildren` set after the add arrives as an update.
@@ -223,6 +236,8 @@ impl TestCollection {
                             target.insert(key.clone(), value.clone());
                         }
                     }
+                    let after = item.place();
+                    self.move_test(before, after);
                 }
                 Some(3) => self.remove(op["itemId"].as_str().unwrap_or_default()),
                 Some(4) => self.pending_hosts += op["amount"].as_i64().unwrap_or_default(),
@@ -240,10 +255,27 @@ impl TestCollection {
         for child in self.children.remove(id).unwrap_or_default() {
             self.remove(&child);
         }
-        self.items.remove(id);
+        let place = self.items.remove(id).and_then(|item| item.place());
+        self.move_test(place, None);
         self.roots.retain(|root| root != id);
         if let Some(siblings) = parent_id(id).and_then(|parent| self.children.get_mut(parent)) {
             siblings.retain(|sibling| sibling != id);
+        }
+    }
+
+    fn move_test(&mut self, from: Option<TestPlace>, to: Option<TestPlace>) {
+        if from == to {
+            return;
+        }
+        if let Some((path, test)) = from {
+            let tests = self.by_file.get_mut(&path).expect("added with its item");
+            tests.remove(&test);
+            if tests.is_empty() {
+                self.by_file.remove(&path);
+            }
+        }
+        if let Some((path, test)) = to {
+            self.by_file.entry(path).or_default().insert(test);
         }
     }
 
@@ -263,9 +295,9 @@ impl TestCollection {
         diff
     }
 
-    /// The tests of a file whose range is known, with their 1-based start line.
-    pub fn tests_in_file<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a TestItem> {
-        self.items.values().filter(move |item| item.path().as_deref() == Some(path) && item.start_line().is_some())
+    /// The tests of a file whose range is known, by 1-based start line, then id; none for a file without one.
+    pub fn tests_in_file(&self, path: &str) -> Option<&BTreeSet<(u32, String)>> {
+        self.by_file.get(path)
     }
 }
 
@@ -398,11 +430,11 @@ impl TestResult {
     /// testResult.ts `name`: the first included test's label, "+ n more" for the rest.
     pub fn name(&self) -> String {
         let ids: Vec<&str> = self.request["targets"].as_array().into_iter().flatten().flat_map(|target| target["testIds"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
-        let Some(first) = ids.first() else { return "Test Run".into() };
+        let Some(first) = ids.first() else { return crate::nls::localize_args("rscode/workbench/testing#testRun", "Test Run", &[]) };
         let label = self.items.get(*first).map(ResultItem::label).unwrap_or(first);
         match ids.len() {
             1 => label.to_owned(),
-            count => format!("{label} +{} more", count - 1),
+            count => crate::nls::localize_args("rscode/workbench/testing#moreTests", "{0} +{1} more", &[label, &(count - 1).to_string()]),
         }
     }
 

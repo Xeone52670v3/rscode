@@ -200,11 +200,127 @@ impl Workbench {
             cx.open_url(href);
             return;
         }
-        // The `open` package runs `open -a <app> <url>` on macOS; a path that does not exist falls back to the shell.
-        if (browser.contains('/') && !std::path::Path::new(browser).exists()) || std::process::Command::new("open").args(["-a", browser, href]).status().map_or(true, |status| !status.success()) {
-            eprintln!("[opener] cannot open {href} in {browser}");
-            cx.open_url(href);
+        open_in_browser(browser, href, cx);
+    }
+}
+
+fn open_in_browser(browser: &str, href: &str, cx: &mut gpui::App) {
+    let target = external_browser_target(browser, std::env::consts::OS).to_owned();
+    let href = href.to_owned();
+    let launch_href = href.clone();
+    let launched = cx.background_executor().spawn(async move {
+        !browser_path_missing(&target) && launch_external_browser(&target, &launch_href).await
+    });
+    cx.spawn(async move |cx| {
+        if !launched.await {
+            eprintln!("[opener] cannot start the configured browser, opening the URL in the default browser");
+            cx.update(|cx| cx.open_url(&href));
         }
+    })
+    .detach();
+}
+
+/// nativeHostMainService.ts `openExternalBrowser`: resolves cross-platform browser aliases from the `open` package.
+fn external_browser_target<'a>(browser: &'a str, os: &str) -> &'a str {
+    match (browser, os) {
+        ("edge", "macos") => "Microsoft Edge",
+        ("edge", "windows") => "msedge",
+        ("edge", _) => "microsoft-edge",
+        ("chrome", "macos") => "Google Chrome",
+        ("chrome", "windows") => "chrome",
+        ("chrome", _) => "google-chrome",
+        ("firefox", _) => "firefox",
+        _ => browser,
+    }
+}
+
+/// Returns true when `browser` looks like an explicit path that does not exist on disk.
+fn browser_path_missing(browser: &str) -> bool {
+    (browser.contains('/') || browser.contains('\\')) && !std::path::Path::new(browser).exists()
+}
+
+/// Quotes one Windows command-line argument per `CommandLineToArgvW` rules for `Start-Process -ArgumentList`.
+#[cfg(any(target_os = "windows", test))]
+fn quote_windows_argument(arg: &str) -> String {
+    let needs_quotes = arg.is_empty() || arg.bytes().any(|byte| matches!(byte, b' ' | b'\t' | b'"'));
+    if !needs_quotes {
+        return arg.to_owned();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+                quoted.push('\\');
+            }
+            '"' => {
+                // Double every immediately preceding backslash before escaping the embedded quote.
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                backslashes = 0;
+                quoted.push('\\');
+                quoted.push('"');
+            }
+            _ => {
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    // Double trailing backslashes so they do not escape the closing quote.
+    for _ in 0..backslashes {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
+}
+
+async fn launch_external_browser(target: &str, href: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").args(["-a", target, href]).status().is_ok_and(|status| status.success())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if std::process::Command::new(target).arg(href).spawn().is_ok() {
+            return true;
+        }
+        if target.contains('/') || target.contains('\\') {
+            return false;
+        }
+        let mut command = std::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "Start-Process -FilePath $env:RSCODE_BROWSER -ArgumentList $env:RSCODE_URL"])
+            .env("RSCODE_BROWSER", target)
+            .env("RSCODE_URL", quote_windows_argument(href));
+        exthost::hide_console(&mut command);
+        command.status().is_ok_and(|status| status.success())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+
+        // A new browser may stay alive until the user quits it. Keep the wait off the executor. As in
+        // nativeHostMainService.ts, report the first stderr data immediately, then drain and reap the child.
+        let mut command = Command::new(target);
+        command.arg(href).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let (result, launched) = oneshot::channel();
+        let worker = std::thread::Builder::new().name("reap-browser".into()).spawn(move || {
+            let Ok(mut child) = command.spawn() else { return };
+            let mut stderr = child.stderr.take().expect("piped browser stderr");
+            if stderr.read_exact(&mut [0]).is_ok() {
+                let _ = result.send(false);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                let _ = child.wait();
+            } else {
+                let _ = result.send(child.wait().is_ok_and(|status| status.success()));
+            }
+        });
+        worker.is_ok() && launched.await.unwrap_or(false)
     }
 }
 
@@ -263,7 +379,7 @@ async fn open_in_editor(workbench: &WeakEntity<Workbench>, uri: Uri, open_to_sid
     };
     if let Err(error) = result {
         let _ = workbench.update(cx, |workbench, cx| {
-            workbench.notify_error(error["message"].as_str().unwrap_or("Unable to open the editor").to_owned());
+            workbench.notify_error(error["message"].as_str().map_or_else(|| crate::nls::localize_args("rscode/workbench/errors#openEditor", "Unable to open the editor", &[]), str::to_owned));
             cx.notify();
         });
     }
@@ -894,5 +1010,52 @@ mod tests {
             assert!(!workbench.editors.has_several_groups());
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_browser_aliases_and_missing_paths_resolve_per_platform() {
+        assert_eq!(external_browser_target("edge", "windows"), "msedge");
+        assert_eq!(external_browser_target("edge", "macos"), "Microsoft Edge");
+        assert_eq!(external_browser_target("edge", "linux"), "microsoft-edge");
+        assert_eq!(external_browser_target("chrome", "windows"), "chrome");
+        assert_eq!(external_browser_target("chrome", "macos"), "Google Chrome");
+        assert_eq!(external_browser_target("chrome", "linux"), "google-chrome");
+        assert_eq!(external_browser_target("firefox", "windows"), "firefox");
+        assert_eq!(external_browser_target(r"C:\Browser\custom.exe", "windows"), r"C:\Browser\custom.exe");
+
+        assert!(browser_path_missing(r"C:\definitely-missing\browser.exe"));
+        assert!(browser_path_missing("/definitely-missing/browser"));
+        assert!(!browser_path_missing("chrome"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn linux_browser_launch_failures_use_the_default_opener(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        cx.executor().allow_parking();
+        // An existing directory fails at spawn. The local false utility starts but exits unsuccessfully.
+        // Neither can open a URL. GPUI's test platform records the fallback without using the desktop.
+        for (target, href) in [(env!("CARGO_MANIFEST_DIR"), "https://example.invalid/spawn"), ("/bin/false", "https://example.invalid/exit")] {
+            assert!(!browser_path_missing(target));
+            cx.update(|cx| open_in_browser(target, href, cx));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cx.opened_url().as_deref() != Some(href) && Instant::now() < deadline {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(cx.opened_url().as_deref(), Some(href));
+        }
+    }
+
+    #[test]
+    fn windows_argument_quoting_preserves_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(quote_windows_argument("https://example.org/path?a=1&b=2"), "https://example.org/path?a=1&b=2");
+        assert_eq!(quote_windows_argument("https://example.org/a b"), r#""https://example.org/a b""#);
+        assert_eq!(quote_windows_argument("https://example.org/a\tb"), "\"https://example.org/a\tb\"");
+        assert_eq!(quote_windows_argument(r#"https://example.org/a"b"#), r#""https://example.org/a\"b""#);
+        assert_eq!(quote_windows_argument(r#"https://example.org/a b\"#), r#""https://example.org/a b\\""#);
+        assert_eq!(quote_windows_argument(r#"https://example.org/a\\"b"#), r#""https://example.org/a\\\\\"b""#);
+        assert_eq!(quote_windows_argument(""), r#""""#);
     }
 }

@@ -17,7 +17,7 @@ use crate::commands::Outcome;
 use crate::editor::auto_closing::{self, AutoClose};
 use crate::editor::auto_indent::{AutoIndent, Strategy};
 use crate::editor::word_operations::{self, AutoClosing, WordClassifier, WordDelete};
-use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Position, Selection, VerticalReveal, clipboard, commands, smart_select};
+use crate::editor::{BLOCK_COMMENT_LINES, CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Position, Selection, VerticalReveal, clipboard, commands, smart_select};
 
 type EditorCommand = fn(&mut OpenEditor) -> Option<ContentChanged>;
 
@@ -180,7 +180,8 @@ impl Workbench {
                     };
                     match direction {
                         Some(direction) => workbench.text_undo(direction, window, cx),
-                        None => workbench.run_on_active_editor(command, cx),
+                        // coreCommands.ts `SelectAll` sets the cursor states without a reveal (rscode#1687).
+                        None => workbench.run_on_active_editor_revealing(command, Reveal::Nothing, cx),
                     }
                 }
                 // The implementations' priorities: DOM input 1000, explorer 110, custom editor and notebook 105, webview 100.
@@ -244,6 +245,15 @@ impl Workbench {
                 false => workbench.run_comment_action(kind, cx),
             });
         }
+        self.commands.register(BLOCK_COMMENT_LINES, |workbench, _, _, cx| {
+            if workbench.edit_blocked(false, cx) {
+                return Outcome::done();
+            }
+            let Some(editor) = workbench.editors.active_mut() else { return Outcome::done() };
+            let selections_before = editor.selections.clone();
+            let change = editor.block_comment_lines(&workbench.languages);
+            workbench.editor_command_ran(change, selections_before, cx)
+        });
         let unicode_highlight_actions = [
             ("editor.action.unicodeHighlight.disableHighlightingOfAmbiguousCharacters", "editor.unicodeHighlight.ambiguousCharacters"),
             ("editor.action.unicodeHighlight.disableHighlightingOfInvisibleCharacters", "editor.unicodeHighlight.invisibleCharacters"),
@@ -323,6 +333,14 @@ impl Workbench {
             cx.notify();
             Outcome::done()
         });
+        // toggleRenderWhitespace.ts: the five Set Render Whitespace actions of the Appearance submenu.
+        for value in ["none", "boundary", "selection", "trailing", "all"] {
+            self.commands.register(&format!("editor.action.renderWhitespace.{value}"), move |workbench, _, _, cx| {
+                workbench.update_setting("editor.renderWhitespace", json!(value));
+                cx.notify();
+                Outcome::done()
+            });
+        }
         self.commands.register("editor.action.showContextMenu", |workbench, _, window, cx| {
             workbench.show_editor_context_menu_at_cursor(window, cx);
             Outcome::done()
@@ -526,7 +544,7 @@ impl Workbench {
                 return outcome;
             }
             // The browser's copy of the selected text; a cut of it, which cannot be edited, does nothing.
-            let selected = self.text_selection.to_text();
+            let selected = self.selected_text();
             if !cut && !selected.is_empty() {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));
             }
@@ -669,10 +687,16 @@ impl Workbench {
 
     /// Runs an editor command, then tells the host and scrolls the cursor into view as a key press does.
     pub(super) fn run_on_active_editor(&mut self, command: impl FnOnce(&mut OpenEditor) -> Option<ContentChanged>, cx: &mut Context<Self>) -> Outcome {
+        self.run_on_active_editor_revealing(command, Reveal::All, cx)
+    }
+
+    /// `run_on_active_editor` with the reveal the command itself asks for: most commands reveal their cursors,
+    /// `editor.action.selectAll` does not.
+    fn run_on_active_editor_revealing(&mut self, command: impl FnOnce(&mut OpenEditor) -> Option<ContentChanged>, reveal: Reveal, cx: &mut Context<Self>) -> Outcome {
         let Some(editor) = self.editors.active_mut() else { return Outcome::done() };
         let selections_before = editor.selections.clone();
         let change = command(editor);
-        self.editor_command_ran(change, selections_before, cx)
+        self.editor_command_ran_revealing(change, selections_before, reveal, cx)
     }
 
     /// Runs an editor command that indents by the language's rules, with `editor.autoIndent` and the auto-closing
@@ -708,10 +732,14 @@ impl Workbench {
     }
 
     fn editor_command_ran(&mut self, change: Option<ContentChanged>, selections_before: Vec<Selection>, cx: &mut Context<Self>) -> Outcome {
+        self.editor_command_ran_revealing(change, selections_before, Reveal::All, cx)
+    }
+
+    fn editor_command_ran_revealing(&mut self, change: Option<ContentChanged>, selections_before: Vec<Selection>, reveal: Reveal, cx: &mut Context<Self>) -> Outcome {
         let moved = self.editors.active().is_some_and(|editor| editor.selections != selections_before);
         self.marked_text = None;
         let source = change.as_ref().map_or("keyboard", |change| edit_source(&change.reason));
-        self.editor_content_changed(change, Cursor { moved, source, reveal: Reveal::All }, cx);
+        self.editor_content_changed(change, Cursor { moved, source, reveal }, cx);
         Outcome::Ready(Ok(Value::Null))
     }
 

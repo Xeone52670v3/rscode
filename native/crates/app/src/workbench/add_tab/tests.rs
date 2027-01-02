@@ -59,7 +59,7 @@ fn a_second_press_on_the_add_tab_button_picks_the_first_entry_and_the_picked_one
                 crate::menus::MenuAction::Command { id, .. } => id.clone(),
                 _ => String::new(),
             });
-            Some((ids.collect::<Vec<_>>(), menu.levels[0].focused, menu.first_description))
+            Some((ids.collect::<Vec<_>>(), menu.levels[0].focused, menu.first_description.clone()))
         })
     };
     cx.simulate_mouse_down(button.center(), MouseButton::Left, Modifiers::none());
@@ -79,7 +79,7 @@ fn a_second_press_on_the_add_tab_button_picks_the_first_entry_and_the_picked_one
     cx.simulate_mouse_down(button.center(), MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(button.center(), MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
-    assert_eq!(entries(cx), Some((vec![MARKDOWN_DOCUMENT_COMMAND.into(), UNTITLED_FILE_COMMAND.into()], Some(0), Some("recently used"))));
+    assert_eq!(entries(cx), Some((vec![MARKDOWN_DOCUMENT_COMMAND.into(), UNTITLED_FILE_COMMAND.into()], Some(0), Some("recently used".into()))));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

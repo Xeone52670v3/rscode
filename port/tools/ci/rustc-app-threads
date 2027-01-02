@@ -1,0 +1,8 @@
+#!/bin/bash
+# RUSTC_WORKSPACE_WRAPPER of ci.yml's test jobs: rustc's parallel front end for the app crate, the longest unit of the build.
+# -Zthreads is unstable, so RUSTC_BOOTSTRAP is set for this crate alone. The clippy jobs still compile it as plain stable.
+set -euo pipefail
+if [[ " $* " == *" --crate-name rscode "* ]]; then
+  RUSTC_BOOTSTRAP=1 exec "$@" -Zthreads=4
+fi
+exec "$@"

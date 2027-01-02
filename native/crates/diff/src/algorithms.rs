@@ -208,6 +208,16 @@ struct SnakePath {
     length: usize,
 }
 
+/// Frees the path in a loop: the derived drop recurses into `prev`, and the path of a large diff overflows the stack.
+impl Drop for SnakePath {
+    fn drop(&mut self) {
+        let mut prev = self.prev.take();
+        while let Some(mut path) = prev.and_then(std::rc::Rc::into_inner) {
+            prev = path.prev.take();
+        }
+    }
+}
+
 /// Grows on demand and maps negative indices to their own array, as `FastInt32Array` and `FastArrayNegativeIndices`.
 struct NegativeIndexed<T: Clone + Default> {
     positive: Vec<T>,

@@ -125,11 +125,14 @@ impl Workbench {
     pub(super) fn decoration_badge(&self, decoration: Option<&Decoration>, foreground: Rgba) -> Option<Div> {
         let decoration = decoration?;
         let color = decoration.color.as_deref().and_then(|color| self.theme.color(color)).unwrap_or(foreground);
+        let modern = self.modern_ui();
         if decoration.bubbled {
-            return Some(self.icon("circle-filled", 11., 11., color).flex_none().ml(px(5.)).mr(px(8.)).opacity(0.4));
+            let size = if modern { 11. } else { 14. };
+            return Some(self.icon("circle-filled", size, size, color).flex_none().ml(px(5.)).mr(px(if modern { 8. } else { 14. })).opacity(0.4));
         }
         let letter = decoration.letter.clone()?;
-        Some(div().flex_none().ml(px(5.)).mr(px(8.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).opacity(0.75).text_color(color).child(letter))
+        let (space, font) = if modern { (8., 11.) } else { (16., 11.7) };
+        Some(div().flex_none().ml(px(5.)).mr(px(space)).text_size(px(font)).font_weight(gpui::FontWeight::SEMIBOLD).opacity(0.75).text_color(color).child(letter))
     }
 }
 

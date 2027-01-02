@@ -16,7 +16,7 @@ pub struct Injection {
 }
 
 /// `None` where upstream answers `IShellIntegrationInjectionFailure`. `path_prefix` is the PATH the extensions
-/// prepend (`addEnvMixinPathPrefix`), `zdotdir` the temp folder for zsh and `user_zdotdir` the user's own.
+/// prepend (`addEnvMixinPathPrefix`), `zdotdir` the folder its zsh dotfiles go to and `user_zdotdir` the user's own.
 pub fn injection(executable: &Path, args: &[String], nonce: &str, scripts: &Path, path_prefix: &str, zdotdir: &Path, user_zdotdir: &str) -> Option<Injection> {
     let shell = executable.file_name()?.to_string_lossy().into_owned();
     let mut env = HashMap::from([("VSCODE_INJECTION".to_owned(), "1".to_owned())]);

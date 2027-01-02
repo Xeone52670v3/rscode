@@ -17,8 +17,8 @@ pub struct Entry {
     header_offset: usize,
 }
 
-pub struct Archive {
-    bytes: Vec<u8>,
+pub struct Archive<B = Vec<u8>> {
+    bytes: B,
     pub entries: Vec<Entry>,
 }
 
@@ -32,52 +32,57 @@ const ZIP64_EXTENDED_INFORMATION: u16 = 0x0001;
 /// Maximum uncompressed size of an entry buffered by `read`.
 pub(crate) const MAX_READ_SIZE: usize = 64 << 20;
 
-impl Archive {
+impl<B: AsRef<[u8]>> Archive<B> {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 
-    pub fn open(bytes: Vec<u8>) -> anyhow::Result<Archive> {
+    pub(crate) fn into_bytes(self) -> B {
+        self.bytes
+    }
+
+    pub fn open(owned: B) -> anyhow::Result<Archive<B>> {
+        let bytes = owned.as_ref();
         // The end record is 22 bytes plus a comment of at most 65535.
         let search_from = bytes.len().saturating_sub(22 + 0xFFFF);
-        let end = (search_from..bytes.len().saturating_sub(21)).rev().find(|&at| u32_at(&bytes, at) == END_OF_CENTRAL_DIRECTORY).context("end of central directory record signature not found")?;
-        let mut count = u16_at(&bytes, end + 10) as usize;
-        let mut at = u32_at(&bytes, end + 16) as usize;
+        let end = (search_from..bytes.len().saturating_sub(21)).rev().find(|&at| u32_at(bytes, at) == END_OF_CENTRAL_DIRECTORY).context("end of central directory record signature not found")?;
+        let mut count = u16_at(bytes, end + 10) as usize;
+        let mut at = u32_at(bytes, end + 16) as usize;
         // yauzl reads the zip64 records only when one of these two fields is saturated.
         if count == 0xFFFF || at == 0xFFFF_FFFF {
-            if end < 20 || u32_at(&bytes, end - 20) != ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR {
+            if end < 20 || u32_at(bytes, end - 20) != ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR {
                 bail!("invalid zip64 end of central directory locator signature");
             }
-            let record = u64_at(&bytes, end - 20 + 8);
-            if record.saturating_add(56) > bytes.len() || u32_at(&bytes, record) != ZIP64_END_OF_CENTRAL_DIRECTORY {
+            let record = u64_at(bytes, end - 20 + 8);
+            if record.saturating_add(56) > bytes.len() || u32_at(bytes, record) != ZIP64_END_OF_CENTRAL_DIRECTORY {
                 bail!("invalid zip64 end of central directory record signature");
             }
-            count = u64_at(&bytes, record + 32);
-            at = u64_at(&bytes, record + 48);
+            count = u64_at(bytes, record + 32);
+            at = u64_at(bytes, record + 48);
         }
         // Each central directory header takes at least 46 bytes: a forged count cannot reserve more.
         let mut entries = Vec::with_capacity(count.min(bytes.len() / 46));
         for _ in 0..count {
-            if at.saturating_add(46) > bytes.len() || u32_at(&bytes, at) != CENTRAL_DIRECTORY_HEADER {
+            if at.saturating_add(46) > bytes.len() || u32_at(bytes, at) != CENTRAL_DIRECTORY_HEADER {
                 bail!("invalid central directory file header signature");
             }
-            let flags = u16_at(&bytes, at + 8);
+            let flags = u16_at(bytes, at + 8);
             if flags & 1 != 0 {
                 bail!("encrypted entries are not supported");
             }
-            let name_length = u16_at(&bytes, at + 28) as usize;
-            let extra_length = u16_at(&bytes, at + 30) as usize;
-            let comment_length = u16_at(&bytes, at + 32) as usize;
-            let external_attributes = u32_at(&bytes, at + 38);
+            let name_length = u16_at(bytes, at + 28) as usize;
+            let extra_length = u16_at(bytes, at + 30) as usize;
+            let comment_length = u16_at(bytes, at + 32) as usize;
+            let external_attributes = u32_at(bytes, at + 38);
             let name = bytes.get(at + 46..at + 46 + name_length).context("entry name past the end of the archive")?;
             let unix_mode = match external_attributes >> 16 {
                 0 => 0o100644,
                 mode => mode,
             };
             let name = String::from_utf8_lossy(name).into_owned();
-            let mut size = u32_at(&bytes, at + 24) as usize;
-            let mut compressed_size = u32_at(&bytes, at + 20) as usize;
-            let mut header_offset = u32_at(&bytes, at + 42) as usize;
+            let mut size = u32_at(bytes, at + 24) as usize;
+            let mut compressed_size = u32_at(bytes, at + 20) as usize;
+            let mut header_offset = u32_at(bytes, at + 42) as usize;
             if size == 0xFFFF_FFFF || compressed_size == 0xFFFF_FFFF || header_offset == 0xFFFF_FFFF {
                 let extra = bytes.get(at + 46 + name_length..at + 46 + name_length + extra_length).context("extra field past the end of the archive")?;
                 let mut fields = zip64_extended_information(extra).context("expected zip64 extended information extra field")?.chunks_exact(8);
@@ -88,10 +93,10 @@ impl Archive {
                     }
                 }
             }
-            entries.push(Entry { name, mode: unix_mode & 0o777, method: u16_at(&bytes, at + 10), crc: u32_at(&bytes, at + 16), compressed_size, size, header_offset });
+            entries.push(Entry { name, mode: unix_mode & 0o777, method: u16_at(bytes, at + 10), crc: u32_at(bytes, at + 16), compressed_size, size, header_offset });
             at += 46 + name_length + extra_length + comment_length;
         }
-        Ok(Archive { bytes, entries })
+        Ok(Archive { bytes: owned, entries })
     }
 
     pub fn entry(&self, name: &str) -> Option<&Entry> {
@@ -111,11 +116,12 @@ impl Archive {
     /// As yauzl's `validateEntrySizes`, inflating stops one byte past the declared size, so a longer stream fails there.
     pub fn copy(&self, entry: &Entry, out: &mut impl Write) -> anyhow::Result<u64> {
         let at = entry.header_offset;
-        if at.saturating_add(30) > self.bytes.len() || u32_at(&self.bytes, at) != LOCAL_FILE_HEADER {
+        let bytes = self.bytes();
+        if at.saturating_add(30) > bytes.len() || u32_at(bytes, at) != LOCAL_FILE_HEADER {
             bail!("invalid local file header signature: {}", entry.name);
         }
-        let start = at + 30 + u16_at(&self.bytes, at + 26) as usize + u16_at(&self.bytes, at + 28) as usize;
-        let data = self.bytes.get(start..start.saturating_add(entry.compressed_size)).with_context(|| format!("{} runs past the end of the archive", entry.name))?;
+        let start = at + 30 + u16_at(bytes, at + 26) as usize + u16_at(bytes, at + 28) as usize;
+        let data = bytes.get(start..start.saturating_add(entry.compressed_size)).with_context(|| format!("{} runs past the end of the archive", entry.name))?;
         let mut stored = data;
         let mut deflated;
         let contents: &mut dyn Read = match entry.method {
@@ -290,6 +296,14 @@ mod tests {
         let payload = b"the quick brown fox jumps over the lazy dog".repeat(64);
         let archive = Archive::open(write_deflated("extension/package.json", &payload, payload.len())).unwrap();
         assert_eq!(archive.read(archive.entry("extension/package.json").unwrap()).unwrap(), payload);
+    }
+
+    #[test]
+    fn reads_borrowed_bytes_as_owned_ones() {
+        let bytes = write_stored(&[("extension/package.json", b"{}")]);
+        let borrowed = Archive::open(bytes.as_slice()).unwrap();
+        assert_eq!(borrowed.read(borrowed.entry("extension/package.json").unwrap()).unwrap(), b"{}");
+        assert_eq!(borrowed.bytes(), bytes.as_slice());
     }
 
     #[test]

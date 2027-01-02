@@ -30,10 +30,14 @@ use gpui::{
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2::{
     class, msg_send,
+    rc::Retained,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy, NSWindowStyleMask,
+};
+use objc2_core_graphics::CGEvent;
 use objc2_foundation::{NSDefaultRunLoopMode, NSInteger, NSPoint, NSRect, NSSize, NSUInteger};
 use parking_lot::Mutex;
 
@@ -81,6 +85,7 @@ pub(crate) struct MacComposition {
     input_order: Rc<Vec<InputLayer>>,
     native_event: usize,
     pointer_capture: PointerCapture,
+    window_move_press: Option<NSPoint>,
     input_forwarders: FxHashSet<usize>,
     event_result: gpui::DispatchEventResult,
     forwarding_scroll: bool,
@@ -125,6 +130,7 @@ impl MacComposition {
             input_order: Rc::new(Vec::new()),
             native_event: 0,
             pointer_capture: PointerCapture::default(),
+            window_move_press: None,
             input_forwarders: FxHashSet::default(),
             event_result: gpui::DispatchEventResult {
                 propagate: true,
@@ -674,19 +680,115 @@ pub(crate) fn window_activation_changed(state: &Rc<Mutex<MacWindowState>>, activ
 }
 
 pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
-    let window = {
+    let (window, press) = {
         let state = state.lock();
         if state.simple_fullscreen_state.is_some() {
             return;
         }
-        state.native_window
+        (
+            state.native_window,
+            state.last_left_mouse_down_event.clone(),
+        )
     };
     clear_pointer_capture(state);
+    let press_in_window = press.as_ref().and_then(|press| unsafe {
+        let movable: Bool = msg_send![window, isMovable];
+        let style: NSWindowStyleMask = msg_send![window, styleMask];
+        (movable.as_bool() && !style.contains(NSWindowStyleMask::FullScreen))
+            .then(|| msg_send![&**press, locationInWindow])
+    });
+    // Set before AppKit is asked: `window_move_began` clears it.
+    state.lock().fast_composition.window_move_press = press_in_window;
+    // `performWindowDragWithEvent:` takes the press that starts the drag. The current event is
+    // another one when handling the press ran the run loop.
     unsafe {
-        let app: Id = msg_send![class!(NSApplication), sharedApplication];
-        let event: Id = msg_send![app, currentEvent];
+        let event: Id = match &press {
+            Some(press) => Retained::as_ptr(press).cast_mut().cast(),
+            None => {
+                let app: Id = msg_send![class!(NSApplication), sharedApplication];
+                msg_send![app, currentEvent]
+            }
+        };
         let _: () = msg_send![window, performWindowDragWithEvent: event];
     }
+}
+
+/// AppKit started its own window drag. The view still gets that drag's events (macOS 27.3), so
+/// without this [`continue_window_move`] would move the window as well.
+pub(crate) fn window_move_began(state: &Rc<Mutex<MacWindowState>>) {
+    state.lock().fast_composition.window_move_press = None;
+}
+
+/// Moves the window with a drag event when AppKit did not start the drag it was asked for: macOS
+/// 27.2.1 can end it at once ("Window move completed without beginning"). Returns whether the
+/// event was used.
+pub(crate) fn continue_window_move(state: &Rc<Mutex<MacWindowState>>, event: Id) -> bool {
+    let kind: NSEventType = unsafe { msg_send![event, type] };
+    let (window, press) = {
+        // AppKit can re-enter event delivery during a window state update.
+        let Some(mut state) = state.try_lock() else {
+            return false;
+        };
+        let Some(press) = state.fast_composition.window_move_press else {
+            return false;
+        };
+        if matches!(kind, NSEventType::LeftMouseDown | NSEventType::LeftMouseUp) {
+            state.fast_composition.window_move_press = None;
+        }
+        (state.native_window, press)
+    };
+    if kind != NSEventType::LeftMouseDragged {
+        return false;
+    }
+    // Where the pointer was for this event. `mouseLocation` is where it is now, which is elsewhere
+    // when the event waited in the queue, even past the release.
+    let cg_event: *const CGEvent = unsafe { msg_send![event, CGEvent] };
+    let Some(cg_event) = (unsafe { cg_event.as_ref() }) else {
+        return false;
+    };
+    let pointer = CGEvent::unflipped_location(Some(cg_event));
+    // The lock is released: AppKit calls `windowDidMove:` from `setFrameOrigin:`.
+    unsafe {
+        let frame: NSRect = msg_send![window, frame];
+        let origin = dragged_origin(press, frame.size.height, pointer, visible_top(pointer));
+        let _: () = msg_send![window, setFrameOrigin: origin];
+    }
+    true
+}
+
+/// The origin that keeps `press`, a point in the window, under `pointer`, with the top of a window
+/// of this `height` below `top`, the menu bar's lower edge.
+fn dragged_origin(press: NSPoint, height: f64, pointer: NSPoint, top: Option<f64>) -> NSPoint {
+    let y = pointer.y - press.y;
+    NSPoint::new(
+        pointer.x - press.x,
+        top.map_or(y, |top| y.min(top - height)),
+    )
+}
+
+/// The top of the area below the menu bar on the screen under `pointer`.
+unsafe fn visible_top(pointer: NSPoint) -> Option<f64> {
+    unsafe {
+        let screens: Id = msg_send![class!(NSScreen), screens];
+        let count: NSUInteger = msg_send![screens, count];
+        (0..count).find_map(|index| {
+            let screen: Id = msg_send![screens, objectAtIndex: index];
+            let frame: NSRect = msg_send![screen, frame];
+            on_screen(pointer, frame).then(|| {
+                let visible: NSRect = msg_send![screen, visibleFrame];
+                visible.origin.y + visible.size.height
+            })
+        })
+    }
+}
+
+/// Whether `pointer` is on the screen at `frame`, as `NSMouseInRect`: a screen has its top and left
+/// edges and not the others, so one screen has a point that two share.
+fn on_screen(pointer: NSPoint, frame: NSRect) -> bool {
+    pointer.x >= frame.origin.x
+        && pointer.x < frame.origin.x + frame.size.width
+        && pointer.y > frame.origin.y
+        && pointer.y <= frame.origin.y + frame.size.height
 }
 
 pub(crate) fn native_event_observed(state: &MacWindowState, event: Id) -> bool {

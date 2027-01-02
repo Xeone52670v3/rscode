@@ -544,19 +544,20 @@ impl TreeSitterBackend {
     }
 
     /// `handleContentChanged` of the token store and `handleContentChange` of the tree for one edit at byte
-    /// `start_byte` of line `start_line` that replaced `removed` by `inserted` (both joined by `\n`); `lines` are the
-    /// lines after it.
-    pub fn accept_edit(&mut self, lines: &[String], start_line: usize, start_byte: usize, removed: &str, inserted: &str) {
+    /// `start_byte` of line `start_line` that replaced `removed` by `inserted` (both joined by `\n`).
+    pub fn accept_edit(&mut self, start_line: usize, start_byte: usize, removed: &str, inserted: &str) {
         let range_offset = self.offsets.start(start_line) + start_byte;
         let start = Point::new(start_line, start_byte);
-        let change = ContentChange { range: TextRange::new(start, point_after(start, removed)), range_offset, range_length: removed.len(), text: inserted.to_string() };
+        let end = point_after(start, removed);
+        let change = ContentChange { range: TextRange::new(start, end), range_offset, range_length: removed.len(), text: inserted.to_string() };
         self.tree_waiters.clear();
         self.version += 1;
         self.text_length = self.text_length + inserted.len() - removed.len();
         self.tokens.handle_content_changed(std::slice::from_ref(&change), self.version, self.text_length);
-        let end_line = start_line + removed.matches('\n').count();
-        let new_line_count = inserted.matches('\n').count() + 1;
-        self.offsets.splice(start_line, end_line, lines[start_line..start_line + new_line_count].iter().map(String::len));
+        let mut lengths: Vec<usize> = inserted.split('\n').map(str::len).collect();
+        lengths[0] += start_byte;
+        *lengths.last_mut().expect("a split text has a piece") += self.offsets.lengths[end.row] - end.column;
+        self.offsets.splice(start_line, end.row, lengths.into_iter());
         // A failed backend runs no step again: nothing would drain the edits queued below.
         if self.error.is_some() {
             return;
@@ -597,7 +598,7 @@ impl TreeSitterBackend {
         let mut tokens = Vec::with_capacity(raw.len() / 2);
         let mut last = 0;
         for pair in raw.chunks_exact(2) {
-            let end = (pair[0] as usize).min(text.len());
+            let end = text.ceil_char_boundary(pair[0] as usize);
             if end <= last {
                 continue;
             }

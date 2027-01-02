@@ -67,12 +67,15 @@ impl OutputChannel {
 }
 
 /// `combineLogEntries`: each source's entries tagged with its name, then all of them ordered by timestamp, each
-/// ending in a line break. Text before a source's first entry is left out, as `logEntryIterator` skips it.
+/// ending in a line break. An entry without a timestamp stays after the one before it in its source. Text before
+/// a source's first entry is left out, as `logEntryIterator` skips it.
 pub fn combine<'a>(outputs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-    let mut entries: Vec<(i64, String)> = Vec::new();
+    let mut entries: Vec<(Option<i64>, String)> = Vec::new();
     for (text, name) in outputs {
         let lines: Vec<String> = text.split('\n').skip_while(|line| !LOG_ENTRY.is_match(line)).map(str::to_owned).collect();
+        let mut timestamp = None;
         for entry in parse_log_entries(&lines) {
+            timestamp = entry.timestamp.or(timestamp);
             let header = &lines[entry.lines.start];
             let level_end = LOG_ENTRY.captures(header).and_then(|captures| captures.get(2)).map_or(0, |level| level.end());
             let mut content = format!("{} [{name}]{}", &header[..level_end], &header[level_end..]);
@@ -80,7 +83,7 @@ pub fn combine<'a>(outputs: impl Iterator<Item = (&'a str, &'a str)>) -> String 
                 content.push('\n');
                 content.push_str(line);
             }
-            entries.push((entry.timestamp, content));
+            entries.push((timestamp, content));
         }
     }
     entries.sort_by_key(|(timestamp, _)| *timestamp);
@@ -103,6 +106,16 @@ mod tests {
         assert_eq!(
             combine([(window, "Window"), (git, "Git")].into_iter()),
             "2025-01-02 03:04:05.100 [info] [Window] window started\n2025-01-02 03:04:05.200 [info] [Git] [git] git started\n2025-01-02 03:04:05.300 [error] [Window] window failed\n  at line\n"
+        );
+    }
+
+    #[test]
+    fn an_entry_with_an_impossible_date_stays_after_the_one_before_it() {
+        let window = "2025-01-02 03:04:05.100 [info] one\n0000-00-00 00:00:00.000 [info] two\n2025-01-02 03:04:05.300 [info] four\n";
+        let git = "2025-01-02 03:04:05.200 [info] three\n";
+        assert_eq!(
+            combine([(window, "Window"), (git, "Git")].into_iter()),
+            "2025-01-02 03:04:05.100 [info] [Window] one\n0000-00-00 00:00:00.000 [info] [Window] two\n2025-01-02 03:04:05.200 [info] [Git] three\n2025-01-02 03:04:05.300 [info] [Window] four\n"
         );
     }
 

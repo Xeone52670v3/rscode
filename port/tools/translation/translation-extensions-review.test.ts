@@ -24,6 +24,10 @@ test('extension filter syntax and command IDs do not swallow store labels', () =
 	}
 });
 
+test('the folder a checkout run scans is a path, not a label', () => {
+	expect(extensionsInvariant(app + 'main.rs', 'scan_system_extensions', '/../../../extensions/builtin')).toContain('bootstrap path');
+});
+
 test('upstream literal version badge differs from the localized version picker', () => {
 	expect(extensionsInvariant(workbench + 'extension_editor.rs', 'extension_editor_header', 'pre-release')).toContain('version badge');
 	expect(extensionsInvariant(workbench + 'extension_management.rs', 'version_pick', 'pre-release')).toBeUndefined();

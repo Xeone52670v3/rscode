@@ -26,6 +26,27 @@ fn breadcrumbs_keep_relative_uri_paths_and_skip_empty_roots(cx: &mut TestAppCont
     }
 }
 
+/// breadcrumbsModel.ts `getElements`: `breadcrumbs.filePath` shows the path, its last item or none of it, and the last
+/// item stays the file.
+#[gpui::test]
+fn the_file_path_setting_cuts_the_path(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, _dir) = open(cx, "breadcrumbs-file-path", "text\n");
+    workbench.update(cx, |workbench, _| {
+        let path = std::path::Path::new("dir/sub/b");
+        let mut document = crate::editor::TextDocument::untitled(path, "", None, &workbench.languages, &workbench.settings.lock().unwrap());
+        document.scheme = "sc".into();
+        workbench.editors.open(document, false);
+        for (value, folders, expected) in [("on", 2, vec!["dir", "sub", "b"]), ("last", 0, vec!["b"]), ("off", 0, vec![])] {
+            workbench.update_setting("breadcrumbs.filePath", json!(value));
+            assert_eq!(workbench.breadcrumb_file_segments("sc", path).0, expected, "{value}");
+            let elements = workbench.breadcrumb_elements();
+            assert_eq!(elements.len(), expected.len(), "{value}");
+            assert_eq!(elements.iter().filter(|element| matches!(element, super::BreadcrumbElement::Folder(..))).count(), folders, "{value}");
+            assert!(elements.last().is_none_or(|last| matches!(last, super::BreadcrumbElement::File(_, file) if file == path)), "{value}");
+        }
+    });
+}
+
 /// breadcrumbsControl.ts: Focus Breadcrumbs focuses the last item, Left and Right move the focus and stop at the
 /// ends, Space reveals the focused symbol in the editor, and Escape gives the editor the focus back.
 #[gpui::test]

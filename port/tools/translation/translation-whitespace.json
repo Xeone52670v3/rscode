@@ -41,5 +41,6 @@
 	"vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted#gettingStarted.keyboardTip": [""," "],
 	"vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent#gettingStarted.codeFolding.description.interpolated": ["","\n"],
 	"vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent#gettingStarted.commandPaletteAccessibility.title": [""," "],
+	"vs/workbench/services/keybinding/browser/keybindingService#unboundCommands": [""," "],
 	"vs/workbench/services/preferences/common/preferencesValidation#validations.objectPattern": ["","\n"]
 }

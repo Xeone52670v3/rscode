@@ -10,8 +10,11 @@ use std::rc::Rc;
 use super::auto_indent::{AutoIndent, Model};
 use super::cursor::{self, Position, Selection};
 use super::word_operations::{self, AutoClosing, DeleteWordContext, WordClassifier, WordDelete, WordDeleteKind, WordNavigation};
+use super::edit_batch::{EditBatch, shifted, splice_lines};
 use super::edit_stack::{AppliedEdit, ModelResource, SingleModelEditStackElement, UndoElement};
+use super::utf16_offsets::Utf16Offsets;
 use super::{OpenEditor, SharedModel, anchor_select, clipboard, folding, indent_guides};
+use crate::syntax::TextEdit;
 use crate::undo_redo::{Direction, Next};
 
 /// `EditOperationType`: what the last edit was, which decides where undo stops go.
@@ -70,7 +73,7 @@ pub(super) fn command(id: &'static str) -> EditReason {
 }
 
 /// `IModelContentChange`: 1-based lines and UTF-16 columns and offsets in the text before the change.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContentChange {
     pub start_line: usize,
     pub start_column: usize,
@@ -400,31 +403,86 @@ impl OpenEditor {
     /// The word highlights of the primary selection (wordHighlighter.ts `_run`): none for a multi-line selection
     /// or one that reaches past the word at its start.
     pub fn refresh_highlights(&mut self) {
-        // wordHighlighter.ts `createWordHighlighterIfPossible`: none for a model too large for tokenization.
+        if let Some((version, word)) = self.refresh_highlights_inner() {
+            let found = super::word_occurrences(&self.document().lines, &word);
+            self.apply_word_query(version, word, found);
+        }
+    }
+
+    /// `refresh_highlights` without the whole-document scan: the cached query, the `off` gate and the
+    /// no-word case are settled here, and an uncached scan is handed back as the model version and the
+    /// word for the caller to snapshot and scan off the render path (docs/performance.md: no work in
+    /// proportion to the whole document on the main thread in a hot path), then apply with
+    /// `apply_word_query` once it has checked the editor still shows that model at that version with
+    /// that word at its cursor. The stale highlights are cleared meanwhile, so a re-enable never keeps
+    /// showing the previous word's occurrences while the scan runs.
+    pub fn refresh_highlights_pending(&mut self) -> Option<(u32, String)> {
+        let pending = self.refresh_highlights_inner()?;
+        self.clear_highlights();
+        Some(pending)
+    }
+
+    /// The textual fallback for this editor's current cursor. Its displayed highlights may instead
+    /// belong to another editor of the same model.
+    pub fn cached_word_query(&self) -> Option<&[(usize, std::ops::Range<usize>)]> {
+        let word = self.highlight_word()?;
+        self.cached_occurrences(self.text_model().version_id, &word)
+    }
+
+    fn cached_occurrences(&self, version: u32, word: &str) -> Option<&[(usize, std::ops::Range<usize>)]> {
+        self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && queried_word == word).map(|(_, _, found)| found.as_slice())
+    }
+
+    fn refresh_highlights_inner(&mut self) -> Option<(u32, String)> {
+        // wordHighlighter.ts `createWordHighlighterIfPossible`: no highlighter when
+        // `editor.occurrencesHighlight` is `off`, and none for a model too large for tokenization. This is
+        // the one gate for the textual scan: cursor moves and other editor paths call this directly, without
+        // the workbench refresh, whose own `off` check only stops the provider query and its shared state.
+        if self.occurrences_highlight_off {
+            self.clear_highlights();
+            return None;
+        }
         if self.document().too_large_for_tokenization {
-            return;
+            return None;
+        }
+        let Some(word) = self.highlight_word() else {
+            self.clear_highlights();
+            return None;
+        };
+        let version = self.text_model().version_id;
+        if let Some(found) = self.cached_occurrences(version, &word) {
+            self.set_highlights(found.to_vec());
+            return None;
+        }
+        Some((version, word))
+    }
+
+    /// The word `refresh_highlights` would query: none while `off`, for a model too large for
+    /// tokenization, or for a multi-line selection or one that reaches past the word at its start.
+    pub fn highlight_word(&self) -> Option<String> {
+        if self.occurrences_highlight_off || self.document().too_large_for_tokenization {
+            return None;
         }
         let selection = self.selection();
         let (start, end) = (selection.start(), selection.end());
         let document = self.document();
         // A highlight command can run after another pane edits the shared model, before this cursor follows the edit.
-        let word = document.lines.get(start.line).and_then(|text| {
+        document.lines.get(start.line).and_then(|text| {
             let pattern = document.word_pattern.as_deref().unwrap_or(&super::in_place_replace::DEFAULT_WORD_REGEXP);
             let range = super::smart_select::pattern_word_at(pattern, text, start.column).filter(|word| start.line == end.line && word.start <= start.column && end.column <= word.end)?;
             Some(text.chars().skip(range.start).take(range.len()).collect::<String>())
-        });
-        drop(document);
-        let Some(word) = word else {
-            self.highlights = Vec::new();
-            return;
-        };
-        let version = self.text_model().version_id;
-        if let Some((_, _, found)) = self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && *queried_word == word) {
-            self.highlights = found.clone();
-            return;
-        }
-        let found = super::word_occurrences(&self.document().lines, &word);
-        self.highlights = found.clone();
+        })
+    }
+
+    /// Shows a textual query's occurrences and caches them for the same word and version.
+    pub fn apply_word_query(&mut self, version: u32, word: String, found: Vec<(usize, std::ops::Range<usize>)>) {
+        self.set_highlights(found.clone());
+        self.cache_word_query(version, word, found);
+    }
+
+    /// Caches a textual query's occurrences without showing them, for a scan that finished while a
+    /// provider query owned the display.
+    pub fn cache_word_query(&mut self, version: u32, word: String, found: Vec<(usize, std::ops::Range<usize>)>) {
         self.word_query = Some((version, word, found));
     }
 
@@ -843,20 +901,14 @@ impl OpenEditor {
     pub fn apply_stack_element(&mut self, element: &mut SingleModelEditStackElement, direction: Direction) -> Option<ContentChanged> {
         element.is_open = false;
         let was_dirty = self.is_dirty();
-        let mut changes = Vec::new();
+        let edits: Vec<_> = match direction {
+            Direction::Undo => element.changes.iter().rev().map(|edit| (edit.start, end_of(edit.start, &edit.inserted), edit.removed.as_str())).collect(),
+            Direction::Redo => element.changes.iter().map(|edit| (edit.start, end_of(edit.start, &edit.removed), edit.inserted.as_str())).collect(),
+        };
+        let changes = self.replace_each(&edits).0;
         let (alternative_version_id, selections) = match direction {
-            Direction::Undo => {
-                for edit in element.changes.iter().rev() {
-                    changes.push(self.replace(edit.start, end_of(edit.start, &edit.inserted), &edit.removed));
-                }
-                (element.before_version_id, element.before_cursor_state.clone())
-            }
-            Direction::Redo => {
-                for edit in &element.changes {
-                    changes.push(self.replace(edit.start, end_of(edit.start, &edit.removed), &edit.inserted));
-                }
-                (element.after_version_id, element.after_cursor_state.clone())
-            }
+            Direction::Undo => (element.before_version_id, element.before_cursor_state.clone()),
+            Direction::Redo => (element.after_version_id, element.after_cursor_state.clone()),
         };
         let eol = if direction == Direction::Undo { element.before_eol } else { element.after_eol };
         let eol_changed = std::mem::replace(&mut self.document_mut().eol, eol) != eol;
@@ -884,6 +936,7 @@ impl OpenEditor {
         // cursor.ts: a model change the cursor did not make resets the previous edit type.
         self.text_model_mut().history.last_kind = EditKind::Other;
         self.after_text_change(selections);
+        self.unfold_at_hidden_cursors();
         ContentChanged { model: self.model.clone(), changes, version_id: self.text_model().version_id, is_undoing, is_redoing: !is_undoing, reason: EditReason::ApplyEdits, was_dirty }
     }
 
@@ -1015,22 +1068,19 @@ impl OpenEditor {
         let change = self.apply(replaces, before.clone(), reason)?;
         let model = self.text_model();
         let position = |offset| model.position_at(offset);
+        let batches = offset_batches(&change.changes);
         let mut selections = Vec::new();
         for (index, (command, marker)) in commands.into_iter().zip(markers).enumerate() {
             if command.edits.is_empty() {
                 selections.push(before[index]);
                 continue;
             }
-            let tracked = command.tracked.zip(marker).map(|(selection, ([mut start, mut end], [start_sticks, end_sticks]))| {
-                for change in &change.changes {
-                    let (from, to, inserted) = (change.range_offset, change.range_offset + change.range_length, change.text.encode_utf16().count());
-                    start = accept_edit(start, start_sticks, from, to, inserted, false);
-                    end = accept_edit(end, end_sticks, from, to, inserted, false);
-                }
-                let (start, end) = (position(start), position(end));
+            let tracked = command.tracked.zip(marker).map(|(selection, ([start, end], [start_sticks, end_sticks]))| {
+                let (start, end) = (position(track_offset(&batches, start, start_sticks, &[])), position(track_offset(&batches, end, end_sticks, &[])));
                 if selection.head < selection.anchor { Selection { anchor: end, head: start } } else { Selection { anchor: start, head: end } }
             });
-            let ranges: Vec<(Position, Position)> = inverse.iter().filter(|edit| edit.0 == index).map(|&(_, _, start, end)| (position(start), position(end))).collect();
+            let own = inverse.partition_point(|edit| edit.0 < index);
+            let ranges: Vec<(Position, Position)> = inverse[own..].iter().take_while(|edit| edit.0 == index).map(|&(_, _, start, end)| (position(start), position(end))).collect();
             selections.push((command.cursor_state)(tracked, &ranges));
         }
         losers.sort_unstable_by(|a, b| b.cmp(a));
@@ -1039,6 +1089,7 @@ impl OpenEditor {
         }
         drop(model);
         self.after_text_change(selections);
+        self.unfold_at_hidden_cursors();
         self.set_after_cursor_state();
         Some(change)
     }
@@ -1059,6 +1110,7 @@ impl OpenEditor {
         drop(model);
         let change = self.apply(replaces, self.selections.clone(), reason)?;
         let model = self.text_model();
+        let batches = offset_batches(&change.changes);
         let selections = match end {
             // `Cursor.setStates` validates the computed states, so a cursor past the deleted lines lands on the last.
             EndSelections::Given(selections) => selections
@@ -1068,12 +1120,8 @@ impl OpenEditor {
             EndSelections::Tracked { selections: tracked, collapse_grown_carets } => tracked
                 .iter()
                 .zip(markers)
-                .map(|(&(selection, [start_sticks, end_sticks]), [mut start, mut end])| {
-                    for (change, &force_move) in change.changes.iter().zip(&force_moves) {
-                        let (from, to, inserted) = (change.range_offset, change.range_offset + change.range_length, change.text.encode_utf16().count());
-                        start = accept_edit(start, start_sticks, from, to, inserted, force_move);
-                        end = accept_edit(end, end_sticks, from, to, inserted, force_move);
-                    }
+                .map(|(&(selection, [start_sticks, end_sticks]), [start, end])| {
+                    let (start, end) = (track_offset(&batches, start, start_sticks, &force_moves), track_offset(&batches, end, end_sticks, &force_moves));
                     let (mut start, end) = (model.position_at(start), model.position_at(end));
                     // `readSelectionFromMarkers`: a caret whose range grew does not select the text.
                     if collapse_grown_carets && selection.is_empty() {
@@ -1085,6 +1133,7 @@ impl OpenEditor {
         };
         drop(model);
         self.after_text_change(selections);
+        self.unfold_at_hidden_cursors();
         self.set_after_cursor_state();
         Some(change)
     }
@@ -1124,7 +1173,9 @@ impl OpenEditor {
         }
         let selections = selections_after(&edits, &self.selections);
         let replaces = edits.into_iter().flat_map(|edit| edit.replaces).collect();
-        self.apply(replaces, selections, reason)
+        let change = self.apply(replaces, selections, reason)?;
+        self.unfold_at_hidden_cursors();
+        Some(change)
     }
 
     /// Applies the replaces end to beginning, so each range still holds, as one model change event
@@ -1140,13 +1191,9 @@ impl OpenEditor {
         replaces.sort_by_key(|replace| Reverse((replace.start, replace.end)));
         let was_dirty = self.is_dirty();
         let selections_before = self.selections.clone();
-        let mut edits = Vec::new();
-        let mut changes = Vec::new();
-        for replace in replaces {
-            let removed = text_between(&self.document().lines, replace.start, replace.end);
-            changes.push(self.replace(replace.start, replace.end, &replace.text));
-            edits.push(AppliedEdit { start: replace.start, removed, inserted: replace.text });
-        }
+        let edits: Vec<_> = replaces.iter().map(|replace| (replace.start, replace.end, replace.text.as_str())).collect();
+        let (changes, removed) = self.replace_each(&edits);
+        let edits = replaces.into_iter().zip(removed).map(|(replace, removed)| AppliedEdit { start: replace.start, removed, inserted: replace.text }).collect();
         self.text_model_mut().version_id += 1;
         let version_id = self.text_model().version_id;
         self.after_text_change(selections);
@@ -1179,8 +1226,9 @@ impl OpenEditor {
             return;
         }
         let mut element = SingleModelEditStackElement::new(Self::undo_resource(&service, key, &uri, &scheme, path), alternative_before, eol_before, selections_before);
+        element.typing = true;
         element.append(edits, eol, version_id, self.selections.clone());
-        service.push(super::edit_stack::TYPING_LABEL.into(), vec![element.resource()], 0, 0, false, UndoElement::Model(element));
+        service.push(super::edit_stack::typing_label().into_owned(), vec![element.resource()], 0, 0, false, UndoElement::Model(element));
     }
 
     /// The resource of the stack's last element when it is this model's, so the elements of a typing session share one.
@@ -1189,6 +1237,11 @@ impl OpenEditor {
             Some(UndoElement::Model(last)) if last.resource.uri == uri => last.resource.clone(),
             _ => ModelResource::new(key, scheme, path),
         }
+    }
+
+    /// Whether another editor of the shared model edited it since this editor last synced its view state.
+    pub fn needs_model_sync(&self) -> bool {
+        self.seen_version != self.model.borrow().version_id
     }
 
     /// Another editor of the shared model changed it: the cursors move with its edits as tracked ranges do
@@ -1203,20 +1256,21 @@ impl OpenEditor {
         let version = model.version_id;
         let logged = model.edits.first().is_some_and(|(version, ..)| *version <= seen);
         let mut selections = self.selections.clone();
-        for &(_, start, end, new_end, start_line_len) in model.edits.iter().filter(|(version, ..)| logged && *version >= seen) {
-            self.folding.accept_edit(start, end, new_end, start_line_len);
+        let edits: Vec<_> = model.edits.iter().filter(|(version, ..)| logged && *version >= seen).collect();
+        for batch in EditBatch::split(edits.iter().map(|&&(_, start, end, new_end, _)| (start, end, new_end))) {
+            self.folding.accept_edits(&batch, |index| edits[index].4);
             for selection in &mut selections {
-                selection.anchor = folding::tracked(selection.anchor, start, end, new_end, false);
-                selection.head = folding::tracked(selection.head, start, end, new_end, false);
+                selection.anchor = batch.tracked(selection.anchor, false);
+                selection.head = batch.tracked(selection.head, false);
             }
             for injection in &mut self.injected_text {
-                injection.position = folding::tracked(injection.position, start, end, new_end, injection.at_range_start);
+                injection.position = batch.tracked(injection.position, injection.at_range_start);
             }
             for decoration in &mut self.text_decorations {
-                decoration.track(start, end, new_end);
+                decoration.track(&batch);
             }
             for action in &mut self.auto_closed {
-                action.track(start, end, new_end);
+                action.track(&batch);
             }
         }
         let lines = &model.document.lines;
@@ -1235,6 +1289,7 @@ impl OpenEditor {
         }
         self.injected_text.sort_by_key(|injection| injection.position);
         super::decoration_types::place_decoration_content(&self.text_decorations, lines, &mut self.injected_text);
+        self.hidden_text = super::decoration_types::hidden_text(&self.text_decorations, lines);
         self.word_wrap.lines_changed_elsewhere(lines, &self.injected_text);
         self.shaped_lines.borrow_mut().clear();
         drop(model);
@@ -1243,7 +1298,7 @@ impl OpenEditor {
         cursor::normalize(&mut self.selections, &mut self.last_added);
         self.validate_auto_closed();
         self.leftovers.clear();
-        self.highlights.clear();
+        self.clear_highlights();
         if !logged {
             return self.refresh_folding_ranges();
         }
@@ -1251,7 +1306,10 @@ impl OpenEditor {
         self.adjust_selections_to_folds();
     }
 
-    /// Word highlights stop while the text changes: wordHighlighter.ts ignores non-explicit cursor changes.
+    /// Word highlights stop while the text changes: wordHighlighter.ts ignores non-explicit cursor changes. The caller
+    /// calls `unfold_at_hidden_cursors` once the selections are the final ones: folding.ts `triggerFoldingModelChanged`
+    /// unfolds the regions a cursor moved into, and computes them again in its update Delayer (workbench
+    /// `trigger_folding_model_changed`).
     fn after_text_change(&mut self, selections: Vec<Selection>) {
         self.selections = selections;
         self.cursor_changed = true;
@@ -1259,7 +1317,7 @@ impl OpenEditor {
         cursor::normalize(&mut self.selections, &mut self.last_added);
         self.validate_auto_closed();
         self.leftovers.clear();
-        self.highlights.clear();
+        self.clear_highlights();
         let mut model = self.text_model_mut();
         let document = &model.document;
         let indentation = document.indentation;
@@ -1268,66 +1326,157 @@ impl OpenEditor {
         drop(model);
         let version = self.text_model().version_id;
         self.seen_version = version;
-        // folding.ts computes the regions again in its update Delayer (workbench `trigger_folding_model_changed`).
-        self.adjust_selections_to_folds();
     }
 
-    /// Replaces `start..end` with `text` in the lines and describes it in the text before it.
-    fn replace(&mut self, start: Position, end: Position, text: &str) -> ContentChange {
-        let mut model = self.model.borrow_mut();
-        let version = model.version_id;
-        let start_line_len = model.document.lines[start.line].chars().count();
-        model.edits.push((version, start, end, end_of(start, text), start_line_len));
-        if model.edits.len() > MAX_LOGGED_EDITS {
-            model.edits.remove(0);
+    /// Applies `edits` (start, end, text), each in the text the ones before it left, and describes each in that text.
+    /// Returns the texts they removed too.
+    fn replace_each(&mut self, edits: &[(Position, Position, &str)]) -> (Vec<ContentChange>, Vec<String>) {
+        let mut replaced = vec![Replaced::default(); edits.len()];
+        for batch in EditBatch::split(edits.iter().map(|&(start, end, text)| (start, end, end_of(start, text)))) {
+            self.replace_batch(&batch, edits, &mut replaced);
         }
+        let (changes, removed): (Vec<_>, Vec<_>) = replaced.into_iter().map(|replaced| (replaced.change, replaced.removed)).unzip();
+        self.text_model_mut().semantic_tokens.accept_edits(&changes);
+        (changes, removed)
+    }
+
+    /// Builds each touched line once and moves what follows the text once.
+    fn replace_batch(&mut self, batch: &EditBatch, edits: &[(Position, Position, &str)], replaced: &mut [Replaced]) {
+        let mut guard = self.model.borrow_mut();
+        let model = &mut *guard;
         let eol = model.document.eol;
-        let lines = &model.document.lines;
-        let removed = text_between(lines, start, end);
-        let start_column = utf16_column(&lines[start.line], start.column);
-        let change = ContentChange {
-            start_line: start.line + 1,
-            start_column: start_column + 1,
-            end_line: end.line + 1,
-            end_column: utf16_column(&lines[end.line], end.column) + 1,
-            range_offset: model.utf16_offsets.line_start(start.line, eol.len()) + start_column,
-            range_length: removed.replace('\n', eol).encode_utf16().count(),
-            text: text.replace('\n', eol),
+        let new_lines = replaced_lines(&model.document.lines, eol, batch, edits, replaced);
+        let add_line_starts = |offsets: &Utf16Offsets, replaced: &mut [Replaced]| {
+            for edit in batch.edits() {
+                replaced[edit.index].change.range_offset += offsets.line_start(edit.start.line, eol.len());
+            }
         };
-        self.folding.accept_edit(start, end, end_of(start, text), start_line_len);
-        if let Some(anchor) = self.selection_anchor {
-            self.selection_anchor = Some(anchor_select::anchor_after_edit(anchor, lines, start, end, text));
+        if batch.last_first() {
+            add_line_starts(&model.utf16_offsets, replaced);
         }
-        drop(model);
-        self.track_markers(start, end, text);
-        self.track_view_zones(start, end, text);
-        self.track_injected_text(start, end, text);
+        let version = model.version_id;
+        model.edits.extend(batch.applied().map(|edit| (version, edit.start, edit.end, edit.new_end, replaced[edit.index].start_line_len)));
+        let excess = model.edits.len().saturating_sub(MAX_LOGGED_EDITS);
+        model.edits.drain(..excess);
+        drop(guard);
+
+        self.folding.accept_edits(batch, |index| replaced[index].start_line_len);
+        for edit in batch.applied() {
+            let text = edits[edit.index].2;
+            if let Some(anchor) = self.selection_anchor {
+                self.selection_anchor = Some(anchor_select::anchor_after_edit(anchor, &replaced[edit.index].removed, edit.start, edit.end, text));
+            }
+            self.track_view_zones(edit.start, edit.end, text);
+        }
+        self.track_markers(batch);
+        self.track_injected_text(batch);
         for action in &mut self.auto_closed {
-            action.track(start, end, end_of(start, text));
+            action.track(batch);
         }
         if let Some(session) = self.snippet_session.as_mut() {
-            session.track(start, end, text);
+            session.track_batch(batch);
         }
-        let mut model_guard = self.model.borrow_mut();
-        let model = &mut *model_guard;
-        let lines = &mut model.document.lines;
-        let prefix: String = lines[start.line].chars().take(start.column).collect();
-        let suffix: String = lines[end.line].chars().skip(end.column).collect();
-        let start_byte = prefix.len();
-        let joined = prefix + text + &suffix;
-        model.utf16_offsets.replace(start.line..end.line + 1, joined.split('\n'));
-        lines.splice(start.line..=end.line, joined.split('\n').map(String::from));
-        drop(model_guard);
-        self.track_text_decorations(start, end, end_of(start, text));
+
+        let line_changes = batch.line_changes();
+        let mut guard = self.model.borrow_mut();
+        let model = &mut *guard;
+        let mut new_lines = new_lines.into_iter();
+        splice_lines(&mut model.document.lines, &line_changes, |_| new_lines.next().expect("the text of every new line"));
+        model.utf16_offsets.accept_edits(&model.document.lines, &line_changes);
+        if !batch.last_first() {
+            add_line_starts(&model.utf16_offsets, replaced);
+        }
+        drop(guard);
+        self.track_text_decorations(batch);
         let mut model = self.model.borrow_mut();
-        let inserted = text.split('\n').count();
-        self.shaped_lines.borrow_mut().lines_replaced(start.line, end.line, inserted);
-        self.word_wrap.lines_replaced(&model.document.lines, start.line, end.line, inserted, &self.injected_text);
-        let document = &mut model.document;
-        document.tokens.accept_edit(&document.lines, start.line, start_byte, &removed, text);
-        model.semantic_tokens.accept_edit(&change);
-        change
+        self.shaped_lines.borrow_mut().lines_replaced(&line_changes);
+        for change in &line_changes {
+            self.word_wrap.lines_replaced(&model.document.lines, change.new.start, change.new.start + change.old.len() - 1, change.new.len(), &self.injected_text);
+        }
+        let text_edits = batch.applied().map(|edit| {
+            let Replaced { start_byte, removed, .. } = &replaced[edit.index];
+            TextEdit { start_line: edit.start.line, start_byte: *start_byte, removed, inserted: edits[edit.index].2 }
+        });
+        model.document.tokens.accept_edits(batch, &line_changes, text_edits);
     }
+}
+
+/// What one edit of `replace_each` did.
+#[derive(Clone, Default)]
+struct Replaced {
+    change: ContentChange,
+    removed: String,
+    /// The byte column the edit starts at.
+    start_byte: usize,
+    /// The length in chars of the line it starts on, before it.
+    start_line_len: usize,
+}
+
+/// The new text of the lines `batch` touches, each built once. Fills `replaced`, its range offsets still counted from
+/// the start of their lines.
+fn replaced_lines(lines: &[String], eol: &str, batch: &EditBatch, edits: &[(Position, Position, &str)], replaced: &mut [Replaced]) -> Vec<String> {
+    let utf16_len = |text: &str| text.encode_utf16().count();
+    let mut new_lines: Vec<String> = Vec::new();
+    let mut text = String::new();
+    // The bytes and UTF-16 units on the last line of `text`.
+    let (mut byte, mut utf16) = (0, 0);
+    let mut read = TextCursor::new(lines, batch.edits()[0].start_before.line);
+    for edit in batch.edits() {
+        if read.line < edit.start_before.line {
+            text.push_str(read.rest_of_line());
+            new_lines.extend(text.split('\n').map(String::from));
+            text.clear();
+            (byte, utf16) = (0, 0);
+            read = TextCursor::new(lines, edit.start_before.line);
+        }
+        let kept_from = read;
+        read.read_to(edit.start_before, &mut text);
+        (byte, utf16) = (byte + read.byte - kept_from.byte, utf16 + read.utf16 - kept_from.utf16);
+        // An edit applied last to first starts in the old text, one applied first to last in the new.
+        let (start_byte, start_utf16) = if batch.last_first() { (read.byte, read.utf16) } else { (byte, utf16) };
+        let mut removed = String::new();
+        read.read_to(edit.end_before, &mut removed);
+        let inserted = edits[edit.index].2;
+        text.push_str(inserted);
+        (byte, utf16) = match inserted.rsplit_once('\n') {
+            Some((_, last)) => (last.len(), utf16_len(last)),
+            None => (byte + inserted.len(), utf16 + utf16_len(inserted)),
+        };
+        let end_utf16 = match removed.rsplit_once('\n') {
+            Some((_, last)) => utf16_len(last),
+            None => start_utf16 + utf16_len(&removed),
+        };
+        let change = ContentChange {
+            start_line: edit.start.line + 1,
+            start_column: start_utf16 + 1,
+            end_line: edit.end.line + 1,
+            end_column: end_utf16 + 1,
+            range_offset: start_utf16,
+            range_length: utf16_len(&removed.replace('\n', eol)),
+            text: inserted.replace('\n', eol),
+        };
+        replaced[edit.index] = Replaced { change, removed, start_byte, start_line_len: 0 };
+    }
+    text.push_str(read.rest_of_line());
+    new_lines.extend(text.split('\n').map(String::from));
+
+    // From the last edit back: the chars after each edit's end on its line, in the text it applies to.
+    let chars_to_line_end = |text: &str, after: usize| match text.split_once('\n') {
+        Some((first, _)) => first.chars().count(),
+        None => text.chars().count() + after,
+    };
+    let mut after = 0;
+    for (at, edit) in batch.edits().iter().enumerate().rev() {
+        after = match batch.edits().get(at + 1).filter(|next| next.start_before.line == edit.end_before.line) {
+            Some(next) => {
+                let there: &str = if batch.last_first() { edits[next.index].2 } else { &replaced[next.index].removed };
+                next.start_before.column - edit.end_before.column + chars_to_line_end(there, after)
+            }
+            None => cursor::line_len(lines, edit.end_before.line).saturating_sub(edit.end_before.column),
+        };
+        replaced[edit.index].start_line_len = edit.start.column + chars_to_line_end(&replaced[edit.index].removed, after);
+    }
+    new_lines
 }
 
 /// What copy puts on the clipboard (`ClipboardStoredMetadata`).
@@ -1393,32 +1542,44 @@ fn losers<'a>(edits: impl Iterator<Item = &'a [Replace]>) -> Vec<usize> {
 /// Each cursor's selection after all edits: its own edits are in `after`, and every edit of an other
 /// cursor that starts before its own moves it.
 pub fn selections_after(edits: &[CursorEdit], before: &[Selection]) -> Vec<Selection> {
-    let mut all: Vec<(usize, &Replace)> = edits.iter().enumerate().flat_map(|(index, edit)| edit.replaces.iter().map(move |replace| (index, replace))).collect();
-    all.sort_by_key(|edit| Reverse(edit.1.start));
+    let mut all: Vec<&Replace> = edits.iter().flat_map(|edit| &edit.replaces).collect();
+    // The order `apply` takes them in, reversed: text order.
+    all.sort_by_key(|replace| Reverse((replace.start, replace.end)));
+    all.reverse();
+    // Each replace's end, and where it goes once that replace and the ones before it are applied.
+    let mut ends: Vec<(Position, Position)> = Vec::with_capacity(all.len());
+    for replace in &all {
+        let new_end = end_of(replace.start, &replace.text);
+        ends.push((replace.end, ends.last().map_or(new_end, |&(end, moved)| shifted(new_end.max(end), end, moved))));
+    }
     edits
         .iter()
         .enumerate()
         .map(|(index, edit)| {
             let own_start = edit.replaces.iter().map(|replace| replace.start).min().unwrap_or(before[index].start());
-            let mut after = edit.after;
-            for (_, replace) in all.iter().filter(|(other, replace)| *other != index && replace.start < own_start) {
-                after = Selection { anchor: shifted(after.anchor, replace), head: shifted(after.head, replace) };
-            }
-            after
+            let others = all.partition_point(|replace| replace.start < own_start);
+            let Some(&(end, moved)) = ends[..others].last() else { return edit.after };
+            let after = |position: Position| shifted(position.max(end), end, moved);
+            Selection { anchor: after(edit.after.anchor), head: after(edit.after.head) }
         })
         .collect()
 }
 
-/// Where a position at or after `replace` goes once it is applied.
-fn shifted(position: Position, replace: &Replace) -> Position {
-    let new_end = end_of(replace.start, &replace.text);
-    if position < replace.end {
-        return new_end;
-    }
-    if position.line == replace.end.line {
-        return Position::new(new_end.line, new_end.column + position.column - replace.end.column);
-    }
-    Position::new(position.line + new_end.line - replace.end.line, position.column)
+/// The batches of `changes` over model offsets, held as the columns of line 0.
+fn offset_batches(changes: &[ContentChange]) -> Vec<EditBatch> {
+    let at = |offset| Position::new(0, offset);
+    EditBatch::split(changes.iter().map(|change| (at(change.range_offset), at(change.range_offset + change.range_length), at(change.range_offset + change.text.encode_utf16().count()))))
+}
+
+/// A marker's model offset through every change; `force_moves` holds `forceMoveMarkers` per change, none for all false.
+fn track_offset(batches: &[EditBatch], marker: usize, stick_to_previous: bool, force_moves: &[bool]) -> usize {
+    batches.iter().fold(marker, |marker, batch| {
+        let moved = batch.track(Position::new(0, marker), |marker, edit| {
+            let force_move = force_moves.get(edit.index) == Some(&true);
+            Position::new(0, accept_edit(marker.column, stick_to_previous, edit.start.column, edit.end.column, edit.new_end.column - edit.start.column, force_move))
+        });
+        moved.column
+    })
 }
 
 /// A decoration's model offsets through a change, with the default `AlwaysGrowsWhenTypingAtEdges`.
@@ -1488,7 +1649,8 @@ pub(super) fn document_offset(lines: &[String], eol_len: usize, position: Positi
 pub(super) fn document_position(lines: &[String], eol_len: usize, mut offset: usize) -> Position {
     for (index, line) in lines.iter().enumerate() {
         let length = line.encode_utf16().count();
-        if offset <= length || index == lines.len() - 1 {
+        // A tracked offset between CR and LF belongs to the preceding line, as in Utf16Offsets::line_and_column.
+        if offset < length + eol_len || index == lines.len() - 1 {
             return Position::new(index, char_column(line, offset.min(length)));
         }
         offset -= length + eol_len;
@@ -1518,6 +1680,42 @@ pub fn valid_position(lines: &[String], position: Position) -> Position {
         return cursor::last_position(lines);
     }
     Position::new(position.line, position.column.min(cursor::line_len(lines, position.line)))
+}
+
+/// Reads lines forward: where it is on `line`, in chars, bytes and UTF-16 units.
+#[derive(Clone, Copy)]
+pub(super) struct TextCursor<'a> {
+    lines: &'a [String],
+    line: usize,
+    column: usize,
+    byte: usize,
+    utf16: usize,
+}
+
+impl<'a> TextCursor<'a> {
+    pub(super) fn new(lines: &'a [String], line: usize) -> Self {
+        TextCursor { lines, line, column: 0, byte: 0, utf16: 0 }
+    }
+
+    fn rest_of_line(&self) -> &'a str {
+        &self.lines[self.line][self.byte..]
+    }
+
+    /// Moves to `position` and appends the text on the way to `text`, lines joined by "\n".
+    pub(super) fn read_to(&mut self, position: Position, text: &mut String) {
+        while self.line < position.line {
+            text.push_str(self.rest_of_line());
+            text.push('\n');
+            *self = TextCursor::new(self.lines, self.line + 1);
+        }
+        let from = self.byte;
+        for c in self.lines[self.line][from..].chars().take(position.column - self.column) {
+            self.column += 1;
+            self.byte += c.len_utf8();
+            self.utf16 += c.len_utf16();
+        }
+        text.push_str(&self.lines[self.line][from..self.byte]);
+    }
 }
 
 /// The text from `start` to `end`, lines joined by "\n".
@@ -1555,6 +1753,9 @@ pub fn end_of(start: Position, text: &str) -> Position {
 fn normalize_line_breaks(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
+
+#[cfg(test)]
+mod batch_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -1639,7 +1840,10 @@ pub(super) mod tests {
         };
         let mut group = EditorGroup::default();
         group.open(document, true);
-        group.editors.remove(0)
+        let mut editor = group.editors.remove(0);
+        // The workbench applies `editor.occurrencesHighlight` (on here) before the first highlight refresh.
+        editor.occurrences_highlight_off = false;
+        editor
     }
 
     fn at(line: usize, column: usize) -> Position {
@@ -1664,6 +1868,21 @@ pub(super) mod tests {
         let change = editor.delete_left(&word_operations::NO_AUTO_CLOSING).unwrap();
         assert_eq!(text(&editor), "h\na\nbx");
         assert_eq!((change.changes[0].start_column, change.changes[0].end_column, change.changes[0].range_length), (2, 5, 3));
+    }
+
+    #[test]
+    fn tracked_offset_in_a_line_ending_stays_at_the_end_of_the_line() {
+        for (eol, text, offset) in [("\r\n", "x\ny", 2), ("\r\n", "😀\ny", 3), ("\n", "x\ny", 1)] {
+            let mut editor = editor("abcd", eol);
+            let change = editor.execute_edits(vec![(at(0, 0), at(0, 4), text.into(), false)], None, EditReason::Unknown("test")).unwrap();
+            let [_, end] = track_decoration([0, offset], &change);
+            assert_eq!(end, offset);
+            let model = editor.text_model();
+            let position = |offset| document_position(&model.document.lines, eol.len(), offset);
+            assert_eq!(position(end), at(0, 1));
+            assert_eq!(position(end), model.position_at(end));
+            assert_eq!(position(end + 1), at(1, 0));
+        }
     }
 
     #[test]

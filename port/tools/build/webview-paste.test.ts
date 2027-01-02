@@ -37,3 +37,35 @@ test.skipIf(!existsSync(vscodeSrc))('WebView2 keeps paste, while other clipboard
 	expect(press(88, true, true)).toEqual(forwarded); // Extensions
 	expect(press(86, true, false, true)).toEqual(forwarded); // Ctrl+Alt+V
 });
+
+test.skipIf(!existsSync(vscodeSrc))('the webview bridge forwards keydowns and extension messages but skips key release reports', async () => {
+	const html = await Bun.file(page).text();
+	const handlers = html.slice(html.indexOf('const handleInnerKeydown ='), html.indexOf('// #region Mouse activity forwarding'));
+	const source = await Bun.file(join(import.meta.dir, '../../../native/crates/app/src/webview.rs')).text();
+	const bridge = source.match(/const BRIDGE_SCRIPT: &str = concat!\(\s*r#"([\s\S]*?)"#/);
+	if (!bridge) throw new Error('Missing BRIDGE_SCRIPT');
+
+	const sent: unknown[] = [];
+	const native = { postMessage: (text: string) => sent.push(JSON.parse(text)) };
+	const { down, up, host } = runInNewContext(`${bridge[1]}
+		const port = {};
+		window.postMessage({ channel: 'webview-ready' }, '*', [port]);
+		const hostMessaging = { postMessage: (channel, data) => port.onmessage({ data: { channel, data } }) };
+		${handlers}
+		({ down: handleInnerKeydown, up: handleInnerKeyup, host: hostMessaging })`, {
+		window: { webkit: { messageHandlers: { vscodeWebviewHost: native } } }, onElectron: true, keyEventToken: 'test',
+	});
+
+	const keys = [{ key: 'a', keyCode: 65 }, { key: 'Enter', keyCode: 13 }, { key: 'Enter', keyCode: 13, ctrlKey: true }];
+	for (const key of keys) {
+		down(key);
+		up(key);
+	}
+	const message = { channel: 'did-keyup' };
+	host.postMessage('onmessage', { message });
+	expect(sent).toEqual([
+		{ channel: 'webview-ready' },
+		...keys.map(key => ({ channel: 'did-keydown', data: { ...key, keyEventToken: 'test' } })),
+		{ channel: 'onmessage', data: { message: JSON.stringify(message), buffers: [] } },
+	]);
+});

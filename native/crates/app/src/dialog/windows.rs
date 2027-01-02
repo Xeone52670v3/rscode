@@ -57,7 +57,9 @@ pub fn show(owner: HWND, level: PromptLevel, message: &str, detail: Option<&str>
     };
     let (mut id, mut checked) = (0, BOOL(0));
     // SAFETY: every string and the button array outlive the modal call. A failed dialog leaves `id` 0: cancel.
-    let _ = unsafe { TaskDialogIndirect(&config, Some(&raw mut id), None, Some(&raw mut checked)) };
+    if let Err(error) = unsafe { TaskDialogIndirect(&config, Some(&raw mut id), None, Some(&raw mut checked)) } {
+        eprintln!("[dialog] TaskDialogIndirect failed: {error}");
+    }
     let _ = sender.send((task_dialog_answer(id, buttons.len()), checked.as_bool()));
 }
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# AppRun of the AppImage (port/tools/linux/appimage fills in @@NAME@@, the executable). Even with bundled libraries,
+# AppRun of the AppImage (port/tools/linux/appimage fills in @@NAME@@, the executable, and @@ARCH@@, its `uname -m`). Even with bundled libraries,
 # when the system lacks a required library or version, the dynamic loader can fail before any of the app's code
 # runs, with stderr invisible on a double-click (rscode#248). Wait for the app as upstream's
 # resources/linux/bin/code.sh does, and check for a loader error before showing the diagnostic dialog.
@@ -25,6 +25,47 @@ if [ -d "$root/webkit" ]; then
   export WEBKIT_INJECTED_BUNDLE_PATH="$root/webkit/injected-bundle"
   export GIO_EXTRA_MODULES="$root/gio${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
   export GSETTINGS_SCHEMA_DIR="$root/schemas"
+  # libGLESv2 must match the host's libGLdispatch (rscode#1211): the editor's and WebKit's RPATH end in /proc/self/fd/8,
+  # which names the bundled copy only on a host without one the loader can use (rscode#1417). A descriptor, not
+  # LD_LIBRARY_PATH, keeps terminals and extensions on the host's libraries. The host's copy counts when the linker
+  # cache lists one for this architecture whose file can be read (another architecture's cannot load, a stale entry
+  # names nothing), or when a folder of LD_LIBRARY_PATH has one for this machine: the loader searches those after the
+  # RPATH, so the fallback would hide it. Without a cache, this architecture's library folders stand in for it.
+  if [ -d "$root/gles" ]; then
+    case @@ARCH@@ in
+      x86_64) abi=x86-64 triplet=x86_64-linux-gnu machine=3e00 ;;
+      aarch64) abi=AArch64 triplet=aarch64-linux-gnu machine=b700 ;;
+      *) abi= triplet= machine= ;;
+    esac
+    # A file this architecture's loader takes: a 64-bit ELF for this machine (e_ident's class, e_machine).
+    usable() (
+      IFS=' 
+'
+      set -- $(od -An -tx1 -N20 "$1" 2>/dev/null)
+      [ $# -eq 20 ] && [ "$1$2$3$4$5" = 7f454c4602 ] && [ "${19}${20}" = "$machine" ]
+    )
+    gles=fallback
+    if [ -n "$abi" ] && LC_ALL=C PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null |
+      awk -v entry="(libc6,$abi" '$1 == "libGLESv2.so.2" && ($2 == entry ")" || $2 == entry ",") && (getline byte < substr($0, index($0, " => ") + 4)) >= 0 { found = 1; exit } END { exit !found }'; then
+      gles=none
+    else
+      # The loader splits LD_LIBRARY_PATH at `:` and `;`, and an empty entry is the current folder (a trailing `:` too).
+      dirs=${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}
+      if [ -n "$triplet" ] && ! LC_ALL=C PATH="$PATH:/sbin:/usr/sbin" ldconfig -p >/dev/null 2>&1; then
+        dirs="$dirs/usr/lib/$triplet:/lib/$triplet:/usr/lib64:/lib64"
+      fi
+      set -f
+      ifs=$IFS
+      IFS=':;'
+      for dir in $dirs; do
+        lib=${dir:-.}/libGLESv2.so.2
+        if [ -r "$lib" ] && usable "$lib"; then gles=none; break; fi
+      done
+      IFS=$ifs
+      set +f
+    fi
+    exec 8<"$root/gles/$gles"
+  fi
 fi
 "$app" "$@"
 code=$?

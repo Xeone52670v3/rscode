@@ -447,22 +447,34 @@ fn virtual_machine_hint() -> f64 {
 /// loopback is internal.
 #[cfg(target_os = "windows")]
 fn network_interfaces() -> Vec<(String, bool)> {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows_sys::Win32::NetworkManagement::IpHelper::{GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH};
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size = 0u32;
-    // SAFETY: a null list asks for the size, written to `size`.
-    unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), std::ptr::null_mut(), &mut size) };
-    // u64 words keep the adapter structs aligned.
-    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-    let list = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    // SAFETY: `buffer` holds the `size` bytes the first call asked for.
-    if unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), list, &mut size) } != 0 {
+    let mut size = 15 * 1024u32;
+    let mut buffer = Vec::new();
+    let mut status = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..4 {
+        if size == 0 {
+            return Vec::new();
+        }
+        // u64 words keep the adapter structs aligned.
+        buffer.resize((size as usize).div_ceil(8), 0u64);
+        size = (buffer.len() * size_of::<u64>()) as u32;
+        let list = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: `buffer` holds at least `size` bytes of aligned memory for the call.
+        status = unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), list, &mut size) };
+        if status != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+    }
+    if status != 0 || size == 0 || buffer.is_empty() {
         return Vec::new();
     }
+    let list = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     let mut addresses = Vec::new();
-    let mut adapter = list.cast_const();
+    let mut adapter = list;
     // SAFETY: the list and every node it links lie in `buffer`, alive while they are read.
     while let Some(entry) = unsafe { adapter.as_ref() } {
         adapter = entry.Next;
@@ -479,6 +491,30 @@ fn network_interfaces() -> Vec<(String, bool)> {
         }
     }
     addresses
+}
+
+/// `LLADDR` of net/if_dl.h: the link-layer address in the bytes of a `sockaddr_dl`, after the interface's name in
+/// `sdl_data`. None when the lengths the record states run past its end.
+#[cfg(target_os = "macos")]
+fn link_address(record: &[u8]) -> Option<&[u8]> {
+    use std::mem::offset_of;
+    let name_length = *record.get(offset_of!(libc::sockaddr_dl, sdl_nlen))? as usize;
+    let address_length = *record.get(offset_of!(libc::sockaddr_dl, sdl_alen))? as usize;
+    let start = offset_of!(libc::sockaddr_dl, sdl_data) + name_length;
+    record.get(start..start + address_length)
+}
+
+/// The MAC address in an interface's `AF_LINK` record, None for one without six bytes of address.
+///
+/// # Safety
+/// `address` points to a record of `sa_len` readable bytes.
+#[cfg(target_os = "macos")]
+unsafe fn link_mac(address: *const libc::sockaddr) -> Option<String> {
+    // The whole record: longer than `sockaddr_dl` when the name and the address need it.
+    // SAFETY: the caller gives `sa_len` readable bytes.
+    let record = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), (*address).sa_len as usize) };
+    let mac = link_address(record).filter(|mac| mac.len() == 6)?;
+    Some(mac.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":"))
 }
 
 #[cfg(unix)]
@@ -509,13 +545,8 @@ fn network_interfaces() -> Vec<(String, bool)> {
                 }
                 #[cfg(target_os = "macos")]
                 libc::AF_LINK => {
-                    let link = &*(entry.ifa_addr as *const libc::sockaddr_dl);
-                    let start = link.sdl_nlen as usize;
-                    // `sdl_data` is declared 12 bytes but runs past them: the name, then the address.
-                    let data = link.sdl_data.as_ptr() as *const u8;
-                    let bytes: Vec<u8> = (0..link.sdl_alen as usize).map(|index| *data.add(start + index)).collect();
-                    if bytes.len() == 6 {
-                        macs.insert(name, bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":"));
+                    if let Some(mac) = link_mac(entry.ifa_addr) {
+                        macs.insert(name, mac);
                     }
                 }
                 libc::AF_INET | libc::AF_INET6 => addresses.push((name, entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0)),

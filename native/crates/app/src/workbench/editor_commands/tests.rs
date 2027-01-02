@@ -240,3 +240,113 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     }
     assert_eq!(cursor_and_scroll(&workbench, cx).2, clamped_end, "rejected calls do not scroll");
 }
+
+/// coreCommands.ts `SelectAll` (rscode#1687): selecting everything sets the selection to the whole
+/// document without revealing its head, so a viewport scrolled to the middle stays there.
+#[gpui::test]
+fn select_all_keeps_the_viewport_where_it_was(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, _page, line_height) = long_file("select-all-viewport", cx);
+    let middle = 100. * line_height;
+    let last_line = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.len() - 1);
+    workbench.update(cx, |workbench, _| workbench.editors.active_mut().unwrap().scroll.top = middle);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.selectAll", vec![], window, cx)));
+    cx.run_until_parked();
+    let (anchor, head, scroll_top) = cursor_and_scroll(&workbench, cx);
+    assert_eq!(anchor, (0, 0));
+    assert_eq!(head.0, last_line, "the selection covers the whole document");
+    assert_eq!(scroll_top, middle, "select all does not scroll to the head at the end of the file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// viewController.ts `dispatchMouse`: four clicks run `SelectAll` (rscode#1784), which does not reveal its head, and a
+/// drag after them does not either.
+#[gpui::test]
+fn four_clicks_select_everything_and_keep_the_viewport(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, _page, line_height) = long_file("four-clicks-viewport", cx);
+    let middle = 100. * line_height;
+    let last_line = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.len() - 1);
+    workbench.update(cx, |workbench, _| workbench.editors.active_mut().unwrap().scroll.top = middle);
+    for select in [false, true] {
+        workbench.update(cx, |workbench, cx| workbench.click_text(101, 0., gpui::Modifiers::none(), select, 4, cx));
+        cx.run_until_parked();
+        assert_eq!(cursor_and_scroll(&workbench, cx), ((0, 0), (last_line, 0), middle));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// toggleRenderWhitespace.ts: a Set Render Whitespace action whose settings write fails tells the user, instead of
+/// leaving the setting unchanged in silence.
+#[gpui::test]
+fn a_failed_render_whitespace_write_notifies_the_user(cx: &mut TestAppContext) {
+    let (workbench, cx, _host, dir) = open(cx, "render-whitespace-write-error", "");
+    let user = std::env::temp_dir().join(format!("code-gpui-goto-render-whitespace-write-error-{}-data", std::process::id())).join("User");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), "{ not json").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.renderWhitespace.all", vec![], window, cx)));
+    cx.run_until_parked();
+    let (setting, errors) = workbench.read_with(cx, |workbench, _| {
+        let errors: Vec<(String, Vec<String>)> = workbench
+            .notifications
+            .model
+            .items
+            .iter()
+            .filter(|item| item.severity == crate::notifications::Severity::Error)
+            .map(|item| (item.message.raw.clone(), item.primary.iter().map(|action| action.id.clone()).collect()))
+            .collect();
+        (workbench.setting("editor.renderWhitespace"), errors)
+    });
+    assert_ne!(setting, json!("all"), "the failed write leaves the setting unchanged");
+    assert!(
+        errors.iter().any(|(message, actions)| message.starts_with("Unable to write into user settings.") && actions == &["workbench.action.openSettingsJson"]),
+        "the write failure is notified with a way to open user settings: {errors:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(user.parent().unwrap());
+}
+
+/// configurationEditing.ts `onError`: a filesystem failure writing settings is a plain error notification, with no
+/// Open Settings action; that action belongs to invalid configuration only (`onInvalidConfigurationError`).
+#[gpui::test]
+fn a_filesystem_settings_write_error_has_no_open_settings_action(cx: &mut TestAppContext) {
+    let (workbench, cx, _host, dir) = open(cx, "render-whitespace-fs-error", "");
+    let user = std::env::temp_dir().join(format!("code-gpui-goto-render-whitespace-fs-error-{}-data", std::process::id())).join("User");
+    std::fs::create_dir_all(user.join("settings.json")).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.renderWhitespace.all", vec![], window, cx)));
+    cx.run_until_parked();
+    let errors = workbench.read_with(cx, |workbench, _| {
+        workbench
+            .notifications
+            .model
+            .items
+            .iter()
+            .filter(|item| item.severity == crate::notifications::Severity::Error)
+            .map(|item| (item.message.raw.clone(), item.primary.iter().map(|action| action.id.clone()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        errors.iter().any(|(message, actions)| message.starts_with("Error while writing to") && actions.is_empty()),
+        "the filesystem failure is a plain error with no Open Settings action: {errors:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(user.parent().unwrap());
+}
+
+/// A terminal suggest command whose settings write fails shows its error toast at once: the handler does not
+/// notify the workbench itself, so the command path wakes the render that turns the queued toast visible.
+#[gpui::test]
+fn a_failed_terminal_suggest_write_shows_its_toast(cx: &mut TestAppContext) {
+    let (workbench, cx, _host, dir) = open(cx, "terminal-suggest-write-error", "");
+    let user = std::env::temp_dir().join(format!("code-gpui-goto-terminal-suggest-write-error-{}-data", std::process::id())).join("User");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), "{ not json").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.terminal.changeSelectionModeAlways", vec![], window, cx)));
+    cx.run_until_parked();
+    let (shown, errors) = workbench.read_with(cx, |workbench, _| {
+        let errors = workbench.notifications.model.items.iter().filter(|item| item.severity == crate::notifications::Severity::Error).count();
+        (workbench.notifications.toasts_visible(), errors)
+    });
+    assert!(errors > 0, "the failed write is notified");
+    assert!(shown, "the error toast shows without waiting for a later render");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(user.parent().unwrap());
+}

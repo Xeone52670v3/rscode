@@ -36,7 +36,7 @@ The margins come from the spread of the samples in `port/results/project/benchma
 | Typing in a 50,000-line TypeScript file | Under 16 ms per edit at p95 | `app/src/syntax.rs::typing_latency_on_a_large_file` |
 | Comment and trim whitespace on that file | Under 16 ms | the same test |
 | The same with VS Code's tree-sitter grammar | Under 16 ms of main thread per edit at p95; the background's parse and chunks reported apart | `app/src/syntax.rs::typing_latency_on_a_large_file_with_tree_sitter` |
-| Scroll frame: Explorer (flat and with 80 expanded folders of 150 files each), editor (plain, with extension decorations on every line, and tokenized by tree-sitter), Extensions, Settings (whole tree and search results for `editor`), Source Control (750 changes), the focused Explorer beside Source Control, Problems (3000 markers), the editor with its file focused in an expanded Explorer, a notebook of 200 cells, the editor beside 8 notebook tabs | Under 8 ms at the median, p95, and p99 | `app/src/workbench/scroll_frame_time.rs` |
+| Scroll frame: Explorer (flat and with 80 expanded folders of 150 files each), editor (plain, with extension decorations on every line, and tokenized by tree-sitter), Extensions, Settings (whole tree and search results for `editor`), Source Control (750 changes), the focused Explorer beside Source Control, a word-wrapped editor and a tree of 4500 changes in 1500 folders beside each other with 54 linked worktrees, Problems (3000 markers), the editor with its file focused in an expanded Explorer, a notebook of 200 cells, the editor beside 8 notebook tabs | Under 8 ms at the median, p95, and p99 | `app/src/workbench/scroll_frame_time.rs` |
 | A change inside one part draws only that part | Render counts | `app/src/workbench/part_view/tests.rs` |
 
 16 ms is one frame at 60 Hz. 8 ms is one frame at 120 Hz. The gate values are constants in the tests, so the test is the one place to change them.
@@ -119,7 +119,7 @@ The tree-sitter work is off the main thread; TextMate's is on it, in slices. Tre
 
 ## How to measure
 
-Measure a release build. The debug profile builds the port's crates without optimization (`native/Cargo.toml`), so a debug build is much slower and points at the wrong places. The release profile links with fat LTO in one codegen unit: after an edit to `app`, a release build takes about 11 minutes on the Studio and the release test binary of the gates 16 to 21 (`port/notes.md`, "Build speed").
+Measure a release build, not `release-fast`. The debug profile builds the port's crates without optimization (`native/Cargo.toml`), so a debug build is much slower and points at the wrong places. The release profile links with fat LTO in one codegen unit: after an edit to `app`, a release build takes about 11 minutes on the Studio and the release test binary of the gates 16 to 21 (`port/notes.md`, "Build speed").
 
 - The whole app: `port/tools/perf/bench`. Its header has the method. `port/results/project/benchmark.md` has the full command and how to read the numbers.
 - The whole app on Linux, for a change to file watching or startup: [Run it on Linux](#run-it-on-linux).

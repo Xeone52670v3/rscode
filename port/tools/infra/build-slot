@@ -16,6 +16,21 @@ take() {
   [[ -n $owner ]] && ! kill -0 "$owner" 2>/dev/null && rm -rf "$1" && take "$1"
 }
 
+# The builds of all mirrors share the internal disk (port/tools/infra/studio). Under 60 GB free, those idle the longest go,
+# but not port-src, which seeds the builds of new mirrors, nor one whose run holds a slot.
+make_room() {
+  local build
+  mkdir -p "$CARGO_BUILD_BUILD_DIR"
+  touch "$CARGO_BUILD_BUILD_DIR"
+  echo "$CARGO_BUILD_BUILD_DIR" > "$slot/build"
+  for build in $(ls -dtr "${CARGO_BUILD_BUILD_DIR%/*}"/*); do
+    (($(df -Pk "$build" | awk 'NR==2 {print $4}') < 60 * 1024 * 1024)) || return 0
+    if [[ $build == */port-src ]] || grep -qxF "$build" /tmp/port-build-slot-*.lock/build; then continue; fi
+    # Deleting takes long enough for a run of that mirror to start: it gets a new folder under the old name.
+    mv "$build" "$build.gone" && rm -rf "$build.gone"
+  done
+}
+
 waiting=
 until [[ -n $slot ]]; do
   for i in $(seq "$slots"); do
@@ -30,4 +45,5 @@ until [[ -n $slot ]]; do
     sleep 2
   fi
 done
+[[ -z ${CARGO_BUILD_BUILD_DIR:-} ]] || make_room
 PORT_BUILD_SLOT_HELD=1 "$@"

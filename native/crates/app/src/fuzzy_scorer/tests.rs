@@ -1222,6 +1222,28 @@ fn comparefilesbyscore_prefer_shorter_match_bug_103052_color() {
         }
 }
 
+/// Not in upstream: labels that differ only in case go on to the folder, so the order is total (rscode#1712).
+#[test]
+fn compare_items_by_fuzzy_score_is_a_total_order_for_labels_that_differ_only_in_case() {
+    let (x, y, z) = (resource("/x/README.md"), resource("/y/readme.md"), resource("/z/README.md"));
+    for query in ["", "md"] {
+        for order in [[&x, &y, &z], [&x, &z, &y], [&y, &x, &z], [&y, &z, &x], [&z, &x, &y], [&z, &y, &x]] {
+            assert_eq!(sorted(&order, query), [x.clone(), y.clone(), z.clone()], "{query:?} {order:?}");
+        }
+    }
+}
+
+/// Not in upstream: an item without a path, as one whose path is not UTF-8, is not equal to each of two others that differ.
+#[test]
+fn compare_items_by_fuzzy_score_is_a_total_order_with_a_missing_path() {
+    let (none, x, y) = (None, Some("/x/README.md"), Some("/y/README.md"));
+    for mut paths in [[none, x, y], [none, y, x], [x, none, y], [x, y, none], [y, none, x], [y, x, none]] {
+        let item = |path| ScorerItem { label: "README.md", description: None, path };
+        paths.sort_by(|a, b| compare_items_by_fuzzy_score(&item(*a), &item(*b), &prepare_query("md"), true, &mut FuzzyScorerCache::default()));
+        assert_eq!(paths, [none, x, y]);
+    }
+}
+
 #[test]
 fn comparefilesbyscore_prefer_strict_case_prefix() {
         let resource_a = file("app/constants/color.js");

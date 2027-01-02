@@ -402,7 +402,7 @@ impl Workbench {
             (None, true) => self.color("focusBorder"),
             (None, false) => self.color("input.border"),
         };
-        let placeholder = if filter_mode { "Type to filter" } else { "Type to search" };
+        let placeholder = if filter_mode { crate::nls::localize_key(Some("vs/base/browser/ui/tree/abstractTree#type to filter"), "Type to filter") } else { crate::nls::localize_key(Some("vs/base/browser/ui/tree/abstractTree#type to search"), "Type to search") };
         // inputBox.ts: the message shows only while the input has the focus.
         let message = message.filter(|_| focused).map(|message| {
             // inputBox.css `.monaco-inputbox-message`, in a context view over the rows.

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::channel::oneshot;
 use gpui::{Context, Window};
 use serde_json::{Value, json};
 
@@ -96,6 +97,18 @@ pub(super) fn media_kind(editor_id: &str) -> Option<MediaKind> {
 
 impl Workbench {
     pub(super) fn register_media_preview_commands(&mut self) {
+        self.commands.register("imagePreview.copyImage", |workbench, args, _, _| {
+            // mediaPreviewActions.ts `getImageViewer`: a right click need not have focused that side of a diff.
+            let handle = if args.first().is_some_and(|arg| arg["webview"] == IMAGE_PREVIEW_EDITOR_ID) {
+                workbench.webview_panels.context_menu_panel.as_ref().map(|owner| owner.handle.clone())
+            } else {
+                workbench.active_media_panel().map(|panel| panel.handle.clone())
+            };
+            if let Some(handle) = handle {
+                workbench.request_image_copy(handle);
+            }
+            Outcome::done()
+        });
         self.commands.register("imagePreview.zoomIn", |workbench, _, _, _| workbench.post_to_active_image(json!({ "type": "zoom-in" })));
         self.commands.register("imagePreview.zoomOut", |workbench, _, _, _| workbench.post_to_active_image(json!({ "type": "zoom-out" })));
         self.commands.register(SELECT_IMAGE_ZOOM_LEVEL_COMMAND_ID, |workbench, _, window, cx| {
@@ -250,6 +263,94 @@ impl Workbench {
         .detach();
     }
 
+    /// mediaPreviewSaveAs.ts `saveMediaFileAs` copies the preview's resource, including a provider's query.
+    pub(super) fn save_media_preview_as(&mut self, path: &Path, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let preview = self.webview_panels.panels.iter().find(|panel| panel.scheme == WEBVIEW_PANEL_SCHEME && panel.path == path);
+        let Some(media) = preview.and_then(|panel| panel.media.as_ref()) else { return super::host_requests::saved_already(false) };
+        self.save_read_only_editor_as(path, media.resource.clone(), cx)
+    }
+
+    /// Media previews and read-only custom editors both return the copy as an untyped editor (`rename`).
+    pub(super) fn save_read_only_editor_as(&mut self, path: &Path, resource: files::Resource, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let tab = self.webview_editor_tab(path);
+        self.save_editor_copy_as(tab, resource, cx)
+    }
+
+    /// An editor without a resolved text model saves a copy of the resource's bytes.
+    pub(super) fn save_editor_copy_as(&mut self, tab: Option<u32>, resource: files::Resource, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let (sender, receiver) = oneshot::channel();
+        let source = PathBuf::from(crate::uri::fs_path(&resource.scheme, &resource.authority, &resource.path));
+        let picked = self.pick_file_to_save(source.clone(), cx);
+        cx.spawn(async move |workbench, cx| {
+            let Ok(Some(target)) = picked.await else {
+                let _ = sender.send(false);
+                return;
+            };
+            let Ok(ticket) = workbench.update(cx, |workbench, _| workbench.track_media_copy(&target)) else { return };
+            let Some((saving, claimed)) = ticket else {
+                let _ = workbench.update(cx, |w, cx| w.notify_copy_failed(&target, &std::io::Error::from(std::io::ErrorKind::WouldBlock).to_string(), cx));
+                let _ = sender.send(false);
+                return;
+            };
+            let copy_claim = claimed.clone();
+            let before_rename = move || {
+                if copy_claim.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            };
+            let copy = target.clone();
+            let copied = if resource.scheme == "file" {
+                cx.background_executor().spawn(async move { files::disk::copy_over_if(&source, &copy, before_rename).map_err(|error| error.to_string()) }).await
+            } else {
+                // Another provider's file, as git's: read through the host.
+                let read = workbench.update(cx, |workbench, _| workbench.host.read_file(resource));
+                match read {
+                    Ok(read) => match read.await {
+                        Ok(Ok(_)) if claimed.load(std::sync::atomic::Ordering::Relaxed) => Err(crate::nls::localize_args("rscode/workbench/textFiles#destinationChanged", "The destination changed on disk.", &[])),
+                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes, before_rename).map(|()| true).map_err(|error| error.to_string()) }).await,
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("Canceled".to_owned()),
+                    },
+                    Err(_) => return,
+                }
+            };
+            // Every window learns of the copy before its claim ends: another window's save would otherwise write over it.
+            let mut windows = Vec::new();
+            if matches!(copied, Ok(true)) {
+                let open: Vec<gpui::Entity<Workbench>> = cx.update(|cx| cx.windows().into_iter().filter_map(|window| window.downcast::<Workbench>()).filter_map(|window| window.entity(cx).ok()).collect());
+                for window in open {
+                    let aliases = window.update(cx, |w, cx| w.copied_file_aliases(&target, cx)).await;
+                    windows.push((window, aliases));
+                }
+            }
+            for (window, aliases) in windows {
+                window.update(cx, |w, cx| {
+                    w.file_copied_over(&target, cx);
+                    for alias in aliases {
+                        w.file_copied_over(&alias, cx);
+                    }
+                });
+            }
+            drop(saving);
+            let saved = copied.is_ok();
+            let _ = workbench.update(cx, |workbench, cx| match copied {
+                // The same file, possibly through a hard link. Nothing to reload or replace.
+                Ok(false) => {}
+                Ok(true) => workbench.in_window(cx, move |workbench, window, cx| {
+                    if let Some(tab) = tab {
+                        workbench.replace_tab_with_file(tab, &target, window, cx);
+                    }
+                }),
+                Err(error) => workbench.notify_copy_failed(&target, &error, cx),
+            });
+            let _ = sender.send(saved);
+        })
+        .detach();
+        receiver
+    }
+
     /// A message a preview's page posted: mediaPlayerEditorInput.ts `webview.onMessage`, and the image viewer's
     /// `onDidChangeScale` with the dimensions it decoded.
     pub(super) fn handle_media_preview_message(&mut self, handle: &str, message: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,6 +503,43 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn request_image_copy(&mut self, handle: String) -> bool {
+        let Some(panel) = self.webview_panel_mut(&handle) else { return false };
+        if !panel.media.as_ref().is_some_and(|media| media.kind == MediaKind::Image && media.dimensions.is_some()) {
+            return false;
+        }
+        post_media_message(panel, json!({ "type": "copy-image" }));
+        self.webview_panels.pending_image_copy = Some(handle);
+        true
+    }
+
+    /// imageViewer.ts `copyImage`: the page returns the displayed PNG as an ArrayBuffer. The file may have changed.
+    pub(super) fn finish_image_copy(&mut self, handle: &str, mut data: Value, cx: &mut Context<Self>) {
+        use base64::Engine;
+
+        if self.webview_panels.pending_image_copy.as_deref() != Some(handle) {
+            return;
+        }
+        self.webview_panels.pending_image_copy = None;
+        let encoded = data["buffers"].get_mut(0).map(Value::take);
+        let image = cx.background_executor().spawn(async move {
+            let Value::String(encoded) = encoded? else { return None };
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n").then(|| gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
+        });
+        cx.spawn(async move |workbench, cx| {
+            let image = image.await;
+            let _ = workbench.update(cx, |workbench, cx| match image {
+                Some(image) => cx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(image)] }),
+                None => {
+                    workbench.notify_error(crate::nls::localize_key(Some("rscode/mediaPreview#copyImageError"), "Could not copy the image to the clipboard.").into_owned());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn post_to_active_image(&mut self, message: Value) -> Outcome {
@@ -627,7 +765,7 @@ fn nanos() -> u128 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::mpsc::Receiver;
 
     use super::*;
@@ -718,7 +856,7 @@ mod tests {
     }
 
     /// The `git` file system of the git extension, with a Git LFS pointer and an image.
-    struct GitFiles;
+    pub(in crate::workbench) struct GitFiles;
 
     impl GitFiles {
         fn bytes(path: &str) -> Vec<u8> {
@@ -915,7 +1053,7 @@ mod tests {
             let zoomed = |workbench: &Workbench| workbench.active_media_panel().map(|panel| panel.handle.clone());
             assert_eq!((status(workbench), zoomed(workbench)), (vec!["200%".to_owned(), "20x20".to_owned(), "2.00KB".to_owned()], Some(modified.clone())), "the modified side at first");
             let mut send = |workbench: &mut Workbench, handle: &str, channel: &str| {
-                workbench.handle_webview_event(crate::webview::WebviewEvent { id: handle.to_owned(), instance_id: None, channel: channel.to_owned(), data: Value::Null, read: None }, window, cx);
+                workbench.handle_webview_event(crate::webview::WebviewEvent { page_source: None, id: handle.to_owned(), channel: channel.to_owned(), data: Value::Null, read: None }, window, cx);
             };
             send(workbench, &original, "did-focus");
             // The zoom entry and its quick pick take the focus from the page.
@@ -923,6 +1061,78 @@ mod tests {
             assert_eq!((status(workbench), zoomed(workbench)), (vec!["50%".to_owned(), "10x10".to_owned(), "2.00KB".to_owned()], Some(original.clone())));
             send(workbench, &modified, "did-focus");
             assert_eq!(zoomed(workbench), Some(modified.clone()));
+        });
+    }
+
+    /// mediaPreviewActions.ts `getImageViewer`: the context menu's viewer wins over the focused side.
+    #[gpui::test]
+    fn copy_image_uses_the_displayed_png_of_the_right_clicked_preview(cx: &mut gpui::TestAppContext) {
+        use crate::menus::MenuAction;
+        use crate::webview::WebviewEvent;
+        use base64::Engine;
+
+        let (workbench, cx, host, files) = open_image_diff(git_image(""), cx);
+        answer_files(files, &host, cx);
+        let [original, modified] = workbench.read_with(cx, |workbench, _| diff_side_handles(workbench));
+        let png = include_bytes!("../../../../../port/fixtures/webviews/image.png");
+        let reply = |handle: &str| WebviewEvent {
+            page_source: None,
+            id: handle.into(),
+            channel: "onmessage".into(),
+            data: json!({ "message": r#"{"type":"copy-image"}"#, "buffers": [base64::engine::general_purpose::STANDARD.encode(png)] }),
+            read: None,
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into()));
+        workbench.update_in(cx, |workbench, window, cx| {
+            for handle in [&original, &modified] {
+                workbench.handle_media_preview_message(handle, &json!({ "type": "image-info", "width": 2, "height": 1 }), window, cx);
+            }
+            assert_eq!(workbench.active_media_panel().unwrap().handle, modified);
+            let data = json!({ "context": { "preventDefaultContextMenuItems": true } });
+            workbench.handle_webview_event(WebviewEvent { page_source: None, id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+            assert!(workbench.context_menu.is_none(), "no Copy while loading or showing a load error");
+            let data = json!({ "context": { "preventDefaultContextMenuItems": true, "webviewSection": "image" } });
+            workbench.handle_webview_event(WebviewEvent { page_source: None, id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+            let menu = workbench.context_menu.as_ref().expect("the image preview has a context menu");
+            let [MenuAction::Command { id, title, enabled: true, .. }] = menu.levels[0].actions.as_slice() else { panic!("expected only Copy") };
+            assert_eq!((id.as_str(), title.as_str()), ("imagePreview.copyImage", "Copy"));
+            workbench.run_context_menu_item(0, 0, false, window, cx);
+            assert!(workbench.context_menu.is_none() && workbench.webview_panels.context_menu_panel.is_none());
+            assert_eq!(workbench.webview_panels.pending_image_copy.as_deref(), Some(original.as_str()));
+            workbench.handle_webview_event(reply(&modified), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("keep"));
+        workbench.update_in(cx, |workbench, window, cx| workbench.handle_webview_event(reply(&original), window, cx));
+        cx.run_until_parked();
+        let clipboard = cx.read_from_clipboard().unwrap();
+        let [gpui::ClipboardEntry::Image(image)] = clipboard.entries() else { panic!("expected a clipboard image") };
+        assert_eq!(image.format, gpui::ImageFormat::Png);
+        assert_eq!(image.bytes, png.as_slice());
+    }
+
+    /// image.html sends a copy-image reply without a buffer when imageViewer.ts `copyImage` fails.
+    #[gpui::test]
+    fn copy_image_failure_shows_an_error_toast_and_keeps_the_clipboard(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, host, files) = open_image_diff(git_image(""), cx);
+        answer_files(files, &host, cx);
+        let [_, modified] = workbench.read_with(cx, |workbench, _| diff_side_handles(workbench));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into()));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.handle_media_preview_message(&modified, &json!({ "type": "image-info", "width": 2, "height": 1 }), window, cx);
+            drop(workbench.execute_command("imagePreview.copyImage", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let data = json!({ "message": r#"{"type":"copy-image"}"#, "buffers": [] });
+            workbench.handle_webview_event(crate::webview::WebviewEvent { page_source: None, id: modified, channel: "onmessage".into(), data, read: None }, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("keep"));
+        workbench.read_with(cx, |workbench, _| {
+            let item = &workbench.notifications.model.items[0];
+            assert_eq!(item.severity, crate::notifications::Severity::Error);
+            assert!(workbench.notifications.toast_shown(item.key));
         });
     }
 
@@ -1013,7 +1223,11 @@ mod tests {
         });
         cx.run_until_parked();
         let tabs = workbench.read_with(cx, |workbench, _| workbench.editors.editors.iter().map(|editor| (editor.document().scheme.clone(), editor.document().path.clone())).collect::<Vec<_>>());
-        assert_eq!(tabs, [("file".to_owned(), image), ("file".to_owned(), text)]);
+        // The text editor opens the canonical URI, even when the preview was given a path
+        // containing "..". Assert its exact resource and position independently of normalization.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let normalized = root.join("port/fixtures/webviews/image.png");
+        assert_eq!(tabs, [("file".to_owned(), normalized), ("file".to_owned(), text)]);
     }
 
     /// editorGroupView.ts `replaceEditors` closes the text editor an image preview replaces, as Reopen as Preview does.
@@ -1033,6 +1247,596 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("imagePreview.reopenAsPreview", Vec::new(), window, cx)));
         cx.run_until_parked();
         assert_eq!(schemes(cx), [WEBVIEW_PANEL_SCHEME]);
+    }
+
+    /// mediaPreviewSaveAs.ts `saveMediaFileAs`: the file is copied and its copy opens in place of the preview, in the
+    /// editor the new name resolves to. The file itself as the target changes nothing.
+    #[gpui::test]
+    fn save_as_copies_the_file_and_opens_the_copy(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("code-gpui-media-save-as-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/webviews/image.png")).unwrap();
+        let (image, text) = (dir.join("a.png"), dir.join("a.txt"));
+        std::fs::write(&image, &bytes).unwrap();
+        std::fs::write(&text, "text").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(image.clone(), true, window, cx);
+            workbench.open_file(text.clone(), true, window, cx);
+        });
+        cx.run_until_parked();
+        // The resource each tab shows, whether as a page that does not display it, and the active one.
+        let tabs = |cx: &mut gpui::VisualTestContext| {
+            workbench.read_with(cx, |workbench, _| {
+                let resource = |editor: &crate::editor::OpenEditor| match workbench.webview_panels.panels.iter().find(|panel| panel.shows(editor)) {
+                    Some(panel) => (panel.view_type.clone(), files::disk::fs_path(&panel.media.as_ref().unwrap().resource), false),
+                    None => (String::new(), editor.document().path.clone(), editor.document().open_error.is_some()),
+                };
+                (workbench.editors.editors.iter().map(resource).collect::<Vec<_>>(), workbench.editors.active_index())
+            })
+        };
+        let preview = |path: &Path| (IMAGE_PREVIEW_EDITOR_ID.to_owned(), path.to_path_buf(), false);
+        let text_tab = |path: &Path, is_page| (String::new(), path.to_path_buf(), is_page);
+        for (target, first) in [(None, preview(&image)), (Some(&image), preview(&image)), (Some(&dir.join("b.png")), preview(&dir.join("b.png"))), (Some(&dir.join("c.bin")), text_tab(&dir.join("c.bin"), true))] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.editors.activate(0);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| target.cloned());
+            cx.run_until_parked();
+            assert_eq!(tabs(cx), (vec![first, text_tab(&text, false)], Some(0)), "{target:?}");
+            for path in target.into_iter().chain([&image]) {
+                assert_eq!(std::fs::read(path).unwrap(), bytes, "{}", path.display());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    pub(in crate::workbench) fn save_as_workbench(cx: &mut gpui::Context<Workbench>) -> Workbench {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx)
+    }
+
+    /// A folder with the files, each with its text and the same modification time.
+    fn save_as_folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("code-gpui-media-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+            std::fs::File::options().write(true).open(dir.join(file)).unwrap().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        }
+        dir
+    }
+
+    /// The name each tab of the group shows, the group's active tab, and whether the group is the active one.
+    fn group_names(workbench: &Workbench, group: u32) -> (Vec<String>, Option<usize>, bool) {
+        let (tabs, active) = workbench.editors.group_tabs(group);
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let shown = |editor: &crate::editor::OpenEditor| match workbench.webview_panels.panels.iter().find(|panel| panel.shows(editor)) {
+            Some(panel) => name(Path::new(&panel.media.as_ref().unwrap().resource.path)),
+            None => name(&editor.document().path),
+        };
+        (tabs.iter().map(shown).collect(), active, workbench.editors.id == group)
+    }
+
+    /// editorGroupView.ts `replaceEditors`: a preview that is no longer its group's active editor is replaced without
+    /// being shown, and the group in use stays active. A group that has closed has nothing to replace.
+    #[gpui::test]
+    fn save_as_keeps_the_editor_selected_meanwhile(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-selected", &[("a.png", "image"), ("a.txt", "text"), ("b.txt", "text")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            workbench.open_file(dir.join("a.txt"), true, window, cx);
+            workbench.editors.activate(0);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            workbench.editors.activate(1);
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        let first = workbench.read_with(cx, |workbench, _| workbench.editors.id);
+        let names = |group: u32, cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| group_names(workbench, group));
+        let tabs = |first: &str| vec![first.to_owned(), "a.txt".to_owned()];
+        assert_eq!(names(first, cx), (tabs("b.png"), Some(1), true));
+
+        for (target, active_tab, first_stays_active) in [("c.png", 1, false), ("d.png", 0, true)] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.activate_group(first);
+                workbench.editors.activate(0);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+                workbench.editors.activate(active_tab);
+                match workbench.groups_in_grid_order()[..] {
+                    [_, second] => workbench.activate_group(second),
+                    _ => drop(workbench.execute_command("workbench.action.splitEditorRight", Vec::new(), window, cx)),
+                }
+            });
+            cx.simulate_new_path_selection(|_| Some(dir.join(target)));
+            cx.run_until_parked();
+            assert_eq!(names(first, cx), (tabs(target), Some(active_tab), first_stays_active), "{target}");
+        }
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.replace_tab_with_file(u32::MAX - 7, &dir.join("b.txt"), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(names(first, cx), (tabs("d.png"), Some(0), true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// editorGroupView.ts `replaceEditors` opens the copy in the preview's own group, also when that one is locked.
+    #[gpui::test]
+    fn save_as_stays_in_a_locked_group(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-locked", &[("a.png", "image"), ("a.txt", "text")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let first = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.txt"), true, window, cx);
+            let first = workbench.editors.id;
+            drop(workbench.execute_command("workbench.action.splitEditorRight", Vec::new(), window, cx));
+            workbench.activate_group(first);
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            workbench.editors.locked.insert(first);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            first
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(group_names(workbench, first), (vec!["a.txt".to_owned(), "b.png".to_owned()], Some(1), true));
+            assert_eq!(workbench.groups_in_grid_order().len(), 2);
+            assert!(workbench.editors.locked.contains(&first));
+        });
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("imagePreview.reopenAsText", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("imagePreview.reopenAsPreview", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(group_names(workbench, first), (vec!["a.txt".to_owned(), "b.png".to_owned()], Some(1), true));
+            assert_eq!(workbench.editors.active_tab().unwrap().document().scheme, WEBVIEW_PANEL_SCHEME);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `replaceEditors` moves a target that is open already to the preview's index before the preview closes.
+    #[gpui::test]
+    fn save_as_over_a_file_open_in_front_of_the_preview_takes_its_place(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-order", &[("a.png", "image"), ("b.png", "older"), ("b.txt", "older"), ("x.txt", "x"), ("y.txt", "y")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        for target in ["b.png", "b.txt"] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                drop(workbench.execute_command("workbench.action.closeAllEditors", Vec::new(), window, cx));
+                for file in [target, "x.txt", "a.png", "y.txt"] {
+                    workbench.open_file(dir.join(file), true, window, cx);
+                }
+                workbench.editors.activate(2);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(dir.join(target)));
+            cx.run_until_parked();
+            let names = workbench.read_with(cx, |workbench, _| group_names(workbench, workbench.editors.id));
+            assert_eq!(names, (["x.txt", target, "y.txt"].map(str::to_owned).to_vec(), Some(1), true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `replaceEditors` preserves the sticky range even when the last sticky tab has no sticky successor.
+    #[gpui::test]
+    fn save_as_preserves_the_last_sticky_preview_with_new_and_existing_targets(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-sticky", &[("a.png", "image"), ("b.txt", "older"), ("x.txt", "x"), ("y.txt", "y")]);
+        for target in ["b.txt", "copy.png"] {
+            let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+            workbench.update_in(cx, |workbench, window, cx| {
+                for file in ["x.txt", "a.png", "b.txt", "y.txt"] {
+                    workbench.open_file(dir.join(file), true, window, cx);
+                }
+                workbench.editors.stick(0);
+                workbench.editors.stick(1);
+                workbench.editors.activate(1);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(dir.join(target)));
+            cx.run_until_parked();
+            workbench.read_with(cx, |w, _| {
+                let (names, active, _) = group_names(w, w.editors.id);
+                let mut expected = vec!["x.txt", target];
+                if target != "b.txt" {
+                    expected.push("b.txt");
+                }
+                expected.push("y.txt");
+                assert_eq!(names, expected);
+                assert_eq!(active, Some(1));
+                assert_eq!(w.editors.sticky_count(), 2);
+                assert!(!w.editors.editors[1].preview);
+                assert!(w.editors.editors[2..].iter().all(|tab| !tab.sticky));
+            });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Unsaved text of the target in another group stays, and its save finds the file changed, though the preview's group
+    /// shows that text too now.
+    #[gpui::test]
+    fn save_as_over_unsaved_text_of_another_group_is_a_conflict(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-conflict", &[("a.png", "a longer image"), ("a.txt", "older")]);
+        let target = dir.join("a.txt");
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(target.clone(), true, window, cx);
+            let first = workbench.editors.id;
+            let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+            workbench.focus_group(second, window, cx);
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            assert_ne!(workbench.editors.id, first);
+            workbench.update_model("file", &target, "unsaved", false, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        // A copy can preserve the source timestamp. The sentinel must also reject the epoch itself.
+        std::fs::File::options().write(true).open(&target).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let editor = workbench.editors.active().unwrap();
+            assert_eq!((editor.document().lines.concat(), editor.is_dirty()), ("unsaved".to_owned(), true));
+            drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a longer image");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A replaced directory entry changes its symlinks and user-data views, but leaves old hard links alone.
+    #[gpui::test]
+    fn a_completed_media_copy_protects_unsaved_aliases_but_not_detached_hard_links(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("media-aliases", &[("a.png", "image"), ("b.txt", "older")]);
+        let target = dir.join("b.txt");
+        let hard = dir.join("hard.txt");
+        std::fs::hard_link(&target, &hard).unwrap();
+        #[cfg(unix)]
+        let link = dir.join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("b.txt", &link).unwrap();
+        let aliases = [(files::user_data::SCHEME, &target), #[cfg(unix)] ("file", &link)];
+        let (w, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        w.update_in(cx, |w, window, cx| {
+            for (scheme, path) in aliases.into_iter().chain([("file", &hard)]) {
+                w.open_text_file(scheme, path.clone(), true, window, cx);
+                w.update_model(scheme, path, "edited", false, cx);
+            }
+            w.open_file(dir.join("a.png"), true, window, cx);
+            drop(w.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        w.update(cx, |w, cx| {
+            for (scheme, path) in aliases.into_iter().chain([("file", &hard)]) {
+                let model = w.editors.model(scheme, path).unwrap();
+                assert!(model.is_dirty());
+                assert_eq!(model.document().lines, ["edited"]);
+                let saved = w.save_model_with(scheme.into(), path.clone(), crate::workbench::auto_save::SaveReason::Explicit, Default::default(), cx);
+                assert_eq!(super::super::text_files::saved_now(saved), Some(path == &hard), "{path:?}");
+            }
+        });
+        assert_eq!(std::fs::read(&target).unwrap(), b"image");
+        assert_eq!(std::fs::read(&hard).unwrap(), b"edited");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With several windows open the copy replaces the preview in the window that shows it.
+    #[gpui::test]
+    fn save_as_replaces_the_preview_in_its_own_window(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-window", &[("a.png", "image")]);
+        let other = cx.add_window(|_, cx| save_as_workbench(cx));
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert_eq!(group_names(workbench, workbench.editors.id).0, ["b.png"]));
+        other.read_with(cx, |other, _| assert!(other.editors.editors.is_empty())).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The target's clean text follows the copy, though the copy has the size and time of the file it replaced. Unsaved
+    /// text stays, and its save finds the file changed.
+    #[gpui::test]
+    fn save_as_over_an_open_text_file_reads_it_again(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-open", &[("a.png", "image"), ("clean.txt", "older"), ("dirty.txt", "older")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        for (target, edited, text) in [("clean.txt", false, "image"), ("dirty.txt", true, "unsaved older")] {
+            let target = dir.join(target);
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_file(target.clone(), true, window, cx);
+                if edited {
+                    workbench.update_model("file", &target, text, false, cx);
+                }
+                workbench.open_file(dir.join("a.png"), true, window, cx);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| {
+                let model = workbench.editors.model("file", &target).unwrap();
+                assert_eq!((model.document().lines.concat(), model.is_dirty()), (text.to_owned(), edited), "{}", target.display());
+            });
+        }
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "image");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Another window's clean text follows the copy. Its unsaved text, under any name of the file, is a save conflict,
+    /// though the copy has the size of the file it replaced.
+    #[gpui::test]
+    fn save_as_over_a_file_open_in_another_window(cx: &mut gpui::TestAppContext) {
+        for (case, text) in [("clean", "image"), ("edited", "mine!"), #[cfg(unix)] ("link", "mine!")] {
+            let dir = save_as_folder(&format!("save-as-other-window-{case}"), &[("a.png", "image"), ("b.txt", "older")]);
+            let target = dir.join("b.txt");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("b.txt", dir.join("link.txt")).unwrap();
+            let path = if case == "link" { dir.join("link.txt") } else { target.clone() };
+            let edited = case != "clean";
+            let other = cx.add_window(|_, cx| save_as_workbench(cx));
+            other.update(cx, |other, window, cx| {
+                other.open_file(path.clone(), true, window, cx);
+                if edited {
+                    other.update_model("file", &path, text, false, cx);
+                }
+            }).unwrap();
+            let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_file(dir.join("a.png"), true, window, cx);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            cx.run_until_parked();
+            other.update(cx, |other, window, cx| {
+                let model = other.editors.model("file", &path).unwrap();
+                assert_eq!((model.document().lines.concat(), model.is_dirty()), (text.to_owned(), edited), "{case}");
+                drop(other.execute_command("workbench.action.files.save", Vec::new(), window, cx));
+            }).unwrap();
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "image", "{case}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The copied text replaces the target's binary placeholder, in the preview's group and in another one.
+    #[gpui::test]
+    fn save_as_over_a_binary_file_shows_the_copied_text(cx: &mut gpui::TestAppContext) {
+        for split in [false, true] {
+            let dir = save_as_folder(&format!("save-as-binary-{split}"), &[("a.png", "image"), ("b.txt", "a\0\0\0b")]);
+            let target = dir.join("b.txt");
+            let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_file(target.clone(), true, window, cx);
+                assert!(workbench.editors.active().unwrap().document().open_error.is_some());
+                if split {
+                    let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+                    workbench.focus_group(second, window, cx);
+                }
+                workbench.open_file(dir.join("a.png"), true, window, cx);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| {
+                let texts: Vec<_> = workbench.editors.all_tabs().map(|tab| (tab.document().open_error.clone(), tab.document().lines.concat())).collect();
+                assert_eq!(texts, vec![(None, "image".to_owned()); if split { 2 } else { 1 }]);
+            });
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A preview copied onto a text file in another group opens the same binary placeholder in both groups.
+    #[gpui::test]
+    fn save_as_of_a_png_over_open_text_keeps_both_groups(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-png", &[("a.txt", "older")]);
+        let (image, target) = (dir.join("a.png"), dir.join("a.txt"));
+        let png = Path::new(env!("VSCODE_SRC")).join("src/vs/workbench/services/textfile/test/node/encoding/fixtures/some.png.txt");
+        let size = std::fs::copy(png, &image).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (first, original) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(target.clone(), true, window, cx);
+            let first = workbench.editors.id;
+            let original = workbench.editors.active_tab_id().unwrap();
+            let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+            workbench.focus_group(second, window, cx);
+            workbench.open_file(image.clone(), true, window, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            (first, original)
+        });
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        let bytes = std::fs::read(&image).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        workbench.read_with(cx, |workbench, _| {
+            assert_ne!(workbench.editors.id, first);
+            let other = &workbench.editors.group_tabs(first).0[0];
+            assert_eq!(other.model_id, original);
+            let opened = workbench.editors.active_tab().unwrap();
+            assert!(std::rc::Rc::ptr_eq(&other.model, &opened.model));
+            assert!(opened.document().is("file", &target));
+            assert_eq!(opened.document().open_error, Some(crate::editor::OpenError::Binary(size)));
+            assert_eq!(opened.document().lines, [""]);
+            assert!(!opened.is_dirty());
+        });
+        for command in ["workbench.action.files.save", "workbench.action.files.saveWithoutFormatting"] {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+            cx.run_until_parked();
+            assert_eq!(std::fs::read(&target).unwrap(), bytes, "{command}");
+        }
+        // Save As of the placeholder copies the file itself, leaving the other group's tab alone.
+        let copy = dir.join("b.txt");
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx)));
+        cx.simulate_new_path_selection(|_| Some(copy.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.editors.group_of_tab(original), Some(first));
+            assert!(workbench.editors.active_tab().unwrap().document().is("file", &copy));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The file itself as the target writes nothing, so a text editor's unsaved text of it still saves.
+    #[gpui::test]
+    fn save_as_onto_the_file_itself_leaves_its_text_editor(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-itself", &[("a.png", "image")]);
+        let image = dir.join("a.png");
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(image.clone(), true, window, cx);
+            let document = workbench.resolve_document("file", &image, &Value::Null).unwrap();
+            workbench.editors.open_model(document);
+            workbench.update_model("file", &image, "edited", false, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(image.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&image).unwrap(), "image");
+        for command in ["imagePreview.reopenAsText", "workbench.action.files.save"] {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+            cx.run_until_parked();
+        }
+        assert_eq!(std::fs::read_to_string(&image).unwrap(), "edited", "the save finds the file it last saw");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A second name for the same file is a successful Save As without a copy or a new editor.
+    #[gpui::test]
+    fn save_as_to_a_hard_link_keeps_the_preview(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-hard-link", &[("a.png", "image")]);
+        let alias = dir.join("alias.txt");
+        std::fs::hard_link(dir.join("a.png"), &alias).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (tab, saved) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            let tab = workbench.editors.active_tab().unwrap().model_id;
+            let path = workbench.webview_panels.panels[0].path.clone();
+            (tab, workbench.save_custom_document_as(&path, cx))
+        });
+        cx.simulate_new_path_selection(|_| Some(alias.clone()));
+        cx.run_until_parked();
+        assert_eq!(crate::workbench::text_files::saved_now(saved), Some(true));
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.editors.active_tab().unwrap().model_id, tab);
+            assert_eq!(group_names(workbench, workbench.editors.id).0, ["a.png"]);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two groups sharing a panel, as when a window copies an editor. The copy has its own tab id.
+    pub(in crate::workbench) fn copy_webview_to_right_group(workbench: &mut Workbench, cx: &mut Context<Workbench>) -> (u32, u32) {
+        let first = workbench.editors.id;
+        let copy = workbench.editors.copy_active().unwrap();
+        let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+        workbench.activate_group(second);
+        workbench.insert_moved_editor(copy);
+        workbench.editors_changed(cx);
+        (first, second)
+    }
+
+    /// The tab menu can save an inactive tab. Moving that tab keeps the command on it.
+    #[gpui::test]
+    fn save_as_follows_the_inactive_tab_that_moved(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-moved", &[("a.png", "image"), ("a.txt", "text")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (first, second, third) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            let (first, second) = copy_webview_to_right_group(workbench, cx);
+            workbench.open_file(dir.join("a.txt"), true, window, cx);
+            assert_eq!(workbench.editors.active_index(), Some(1));
+            let menu = vec![json!({ "editorIndex": 0 })];
+            drop(workbench.execute_command("workbench.action.files.saveAs", menu.clone(), window, cx));
+            drop(workbench.execute_command("workbench.action.moveEditorToRightGroup", menu, window, cx));
+            (first, second, workbench.editors.id)
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(group_names(workbench, first).0, ["a.png"]);
+            assert_eq!(group_names(workbench, second).0, ["a.txt"]);
+            assert_eq!(group_names(workbench, third).0, ["b.png"]);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// editorGroupView.ts `replaceEditors` skips an editor closed before Save As returns, even if its panel lives on.
+    #[gpui::test]
+    fn save_as_after_closing_the_preview_leaves_the_other_split(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-closed-split", &[("a.png", "image")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (first, tab) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            let (first, _) = copy_webview_to_right_group(workbench, cx);
+            let tab = workbench.editors.active_tab_id().unwrap();
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            drop(workbench.execute_command("workbench.action.closeActiveEditor", Vec::new(), window, cx));
+            (first, tab)
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.group_of_tab(tab), None));
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(dir.join("b.png")).unwrap(), b"image");
+        workbench.read_with(cx, |workbench, _| assert_eq!(group_names(workbench, first).0, ["a.png"]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn save_as_after_closing_the_modal_video_leaves_the_grid_preview(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-closed-modal", &[("a.mp4", "video")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let grid = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.mp4"), true, window, cx);
+            let grid = workbench.editors.id;
+            let handle = workbench.webview_panels.panels[0].handle.clone();
+            workbench.toggle_media_fullscreen(&handle, window, cx);
+            assert_eq!(workbench.editors.id, crate::editor::MODAL_GROUP);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            workbench.toggle_media_fullscreen(&handle, window, cx);
+            grid
+        });
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.mp4")));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(dir.join("b.mp4")).unwrap(), b"video");
+        workbench.read_with(cx, |workbench, _| {
+            assert!(!workbench.modal_group_open());
+            assert_eq!(group_names(workbench, grid).0, ["a.mp4"]);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `replaceEditors` in the group the command ran in: the copy of an expanded video takes its place in the modal part.
+    #[gpui::test]
+    fn save_as_of_an_expanded_video_keeps_the_tab_in_the_grid(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-expanded", &[("a.mp4", "video")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.mp4"), true, window, cx));
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let handle = workbench.webview_panels.panels[0].handle.clone();
+            workbench.toggle_media_fullscreen(&handle, window, cx);
+            assert_eq!(workbench.editors.id, crate::editor::MODAL_GROUP);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.mp4")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(group_names(workbench, workbench.groups_in_grid_order()[0]).0, ["a.mp4"]);
+            assert_eq!(group_names(workbench, crate::editor::MODAL_GROUP), (vec!["b.mp4".to_owned()], Some(0), true));
+        });
+        assert_eq!(std::fs::read(dir.join("b.mp4")).unwrap(), b"video");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// mediaPreview.contribution.ts registers without `singlePerResource`: opening an image previewed in another

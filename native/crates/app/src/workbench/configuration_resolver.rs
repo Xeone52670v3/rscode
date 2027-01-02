@@ -38,7 +38,7 @@ impl Workbench {
     pub(super) fn last_active_workspace_root(&self) -> Option<String> {
         let workspace = self.workspace()?;
         let file = self.editors.active().filter(|editor| editor.document().scheme == "file").map(|editor| editor.document().path.clone());
-        let folder = file.and_then(|file| workspace.folders.iter().filter(|folder| folder.holds_file(&file)).max_by_key(|folder| folder.fs_path().as_os_str().len()));
+        let folder = file.and_then(|file| workspace.folders.iter().filter(|folder| folder.holds_file(&file)).max_by_key(|folder| folder.depth()));
         Some(folder.or(workspace.folders.first())?.fs_path().to_string_lossy().into_owned())
     }
 
@@ -56,7 +56,7 @@ impl Workbench {
         let file = editor.filter(|editor| matches!(editor.document().scheme.as_str(), "file" | "vscode-userdata")).map(|editor| editor.document().path.clone());
         let workspace_folder_for_file = file.as_ref().and_then(|file| {
             let workspace = self.workspace()?;
-            let folder = workspace.folders.iter().filter(|folder| folder.holds_file(file)).max_by_key(|folder| folder.fs_path().as_os_str().len())?;
+            let folder = workspace.folders.iter().filter(|folder| folder.holds_file(file)).max_by_key(|folder| folder.depth())?;
             Some(folder.fs_path().to_string_lossy().into_owned())
         });
         let selection = editor.map(|editor| (editor, editor.selection()));
