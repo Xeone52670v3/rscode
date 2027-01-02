@@ -227,3 +227,41 @@ fn pasted_files_reach_the_providers_as_file_items(cx: &mut TestAppContext) {
     assert_eq!(calls.len(), 1, "mergeInDataFromCopy adds the resources Explorer copied as a uri list");
     assert_eq!(calls[0].args[4]["items"][1][1]["asString"], json!(crate::editor_history::file_uri_string(&image)));
 }
+
+/// rscode#2054: cancelling or replacing a pending drop signals cancellation to the host and still releases any late
+/// cached drop edits via `$releaseDocumentOnDropEdits` without applying them or disturbing the newer drop.
+#[gpui::test]
+fn cancelled_and_replaced_drops_release_late_provider_edits(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "drop-cancel-release", "ab");
+    let metadata = json!({ "supportsResolve": false, "dropMimeTypes": ["text/uri-list"] });
+    workbench.update(cx, |workbench, _| workbench.language_features.register("$registerDocumentOnDropEditProvider", vec![json!(6), json!("*"), metadata]));
+
+    // 1. Explicitly cancelled drop: cancel flag flips and late reply is released without modifying text.
+    workbench.update_in(cx, |workbench, window, cx| workbench.drop_into_editor(Position::new(0, 1), vec!["/elsewhere/a.md".into()], window, cx));
+    let call = receiver.try_iter().find(|message| message.method == "$provideDocumentOnDropEdits").expect("drop asks provider");
+    let cancel_flag = call.cancel.as_ref().expect("drop passes explicit cancel signal").clone();
+    assert!(!cancel_flag.load(std::sync::atomic::Ordering::Acquire));
+    workbench.update(cx, |workbench, cx| workbench.cancel_paste(cx));
+    assert!(cancel_flag.load(std::sync::atomic::Ordering::Acquire));
+    let _ = call.reply.expect("reply stays open").send(Ok(json!([{ "title": "Late A", "kind": "markdown.link", "insertText": "[a](a.md)", "yieldTo": [], "_cacheId": [7, 0] }])));
+    cx.run_until_parked();
+    assert_eq!(text(&workbench, cx), "ab");
+    let released: Vec<_> = receiver.try_iter().filter(|message| message.method == "$releaseDocumentOnDropEdits").map(|message| message.args).collect();
+    assert_eq!(released, [vec![json!(6), json!(7)]]);
+
+    // 2. Replaced drop: first drop's late reply releases its own cache id while second drop applies cleanly.
+    workbench.update_in(cx, |workbench, window, cx| workbench.drop_into_editor(Position::new(0, 1), vec!["/elsewhere/b.md".into()], window, cx));
+    let first = receiver.try_iter().find(|message| message.method == "$provideDocumentOnDropEdits").expect("first drop");
+    let first_cancel = first.cancel.as_ref().expect("first drop cancel signal").clone();
+    workbench.update_in(cx, |workbench, window, cx| workbench.drop_into_editor(Position::new(0, 1), vec!["/elsewhere/c.md".into()], window, cx));
+    assert!(first_cancel.load(std::sync::atomic::Ordering::Acquire));
+    let second = receiver.try_iter().find(|message| message.method == "$provideDocumentOnDropEdits").expect("second drop");
+    let _ = first.reply.expect("first reply stays open").send(Ok(json!([{ "title": "Late B", "kind": "markdown.link", "insertText": "[b](b.md)", "yieldTo": [], "_cacheId": [8, 0] }])));
+    cx.run_until_parked();
+    assert_eq!(text(&workbench, cx), "ab");
+    let released: Vec<_> = receiver.try_iter().filter(|message| message.method == "$releaseDocumentOnDropEdits").map(|message| message.args).collect();
+    assert_eq!(released, [vec![json!(6), json!(8)]]);
+    let _ = second.reply.expect("second reply").send(Ok(json!([{ "title": "Drop C", "kind": "markdown.link", "insertText": "[c](c.md)", "yieldTo": [], "_cacheId": [9, 0] }])));
+    cx.run_until_parked();
+    assert_eq!(text(&workbench, cx), "a[c](c.md)b");
+}

@@ -3,12 +3,14 @@
 //! at the drop position and, with more than one, the post-drop widget switches to another (Cmd+. or its button).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::join_all;
 use gpui::{Context, Window};
 use serde_json::{Value, json};
 
-use super::{CachedLists, PasteEdit, Workbench, cached_lists, file_transfer_items, kind_contains, matches_mime, paste_edit, sort_by_yield_to, strings};
+use super::{CachedLists, DropCancel, Operation, PasteEdit, Workbench, cached_lists, file_transfer_items, kind_contains, matches_mime, paste_edit, sort_by_yield_to, strings};
 use crate::editor::{Position, Selection, utf16_column};
 use crate::language_features::Candidate;
 
@@ -46,16 +48,29 @@ impl Workbench {
         let column = utf16_column(&editor.document().lines[position.line], position.column);
         let position_dto = json!({ "lineNumber": position.line + 1, "column": column + 1 });
         let (model_id, version_id) = (editor.model_id, editor.text_model().version_id);
+        let cancel = Arc::new(AtomicBool::new(false));
         let calls: Vec<_> = providers
             .iter()
             .enumerate()
-            .map(|(request_id, handle)| self.host.call_cancellable("ExtHostLanguageFeatures", "$provideDocumentOnDropEdits", vec![json!(handle), json!(request_id), uri.clone(), position_dto.clone(), transfer.clone()]))
+            .map(|(request_id, handle)| {
+                self.host.call_cancellable_with_signal(
+                    "ExtHostLanguageFeatures",
+                    "$provideDocumentOnDropEdits",
+                    vec![json!(handle), json!(request_id), uri.clone(), position_dto.clone(), transfer.clone()],
+                    cancel.clone(),
+                )
+            })
             .collect();
         self.paste_edits.transfer_files = Some((providers.len(), transfer_files));
         let defaults = default_drop_edits(&paths, &self.workspace_folders());
-        let operation = cx.spawn_in(window, async move |workbench, cx| {
+        let task_cancel = cancel.clone();
+        cx.spawn_in(window, async move |workbench, cx| {
             let answers: Vec<Value> = join_all(calls).await.into_iter().map(|answer| answer.ok().and_then(Result::ok).unwrap_or(Value::Null)).collect();
             let _ = workbench.update_in(cx, |workbench, _, cx| {
+                let lists = cached_lists(providers.iter().copied().zip(&answers));
+                if task_cancel.load(Ordering::Acquire) {
+                    return workbench.release_edits(lists, true);
+                }
                 workbench.clear_inline_progress(cx);
                 workbench.paste_edits.operation = None;
                 workbench.paste_edits.transfer_files = None;
@@ -65,15 +80,15 @@ impl Workbench {
                 }
                 edits.extend(defaults);
                 let edits = sort_by_yield_to(edits);
-                let lists = cached_lists(providers.iter().copied().zip(&answers));
                 let still = workbench.editors.active().is_some_and(|editor| editor.model_id == model_id && editor.text_model().version_id == version_id);
                 if edits.is_empty() || !still {
                     return workbench.release_edits(lists, true);
                 }
                 workbench.finish_drop(edits, position, lists, cx);
             });
-        });
-        self.paste_edits.operation = Some(operation);
+        })
+        .detach();
+        self.paste_edits.operation = Some(Operation::Drop(DropCancel(cancel)));
         self.show_inline_progress(model_id, position, crate::nls::localize_key(Some("vs/editor/contrib/dropOrPasteInto/browser/dropIntoEditorController#dropIntoEditorProgress"), "Running drop handlers. Click to cancel").into_owned(), cx);
     }
 

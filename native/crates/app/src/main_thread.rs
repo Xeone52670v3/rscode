@@ -2,6 +2,7 @@
 //! thread while the session thread waits, and what the workbench queued for the host goes out before the reply.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,6 +73,7 @@ enum ReplyOrder {
 pub struct PendingCall {
     req: u32,
     cancellable: bool,
+    cancel: Option<Arc<AtomicBool>>,
     order: ReplyOrder,
     reply: ReplySender,
 }
@@ -297,7 +299,8 @@ impl WorkbenchOutbox {
                     }
                 },
                 None => {
-                    if call.cancellable && call.reply.is_canceled() {
+                    let canceled = call.reply.is_canceled() || call.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
+                    if call.cancellable && canceled {
                         session.cancel(call.req);
                         call.cancellable = false;
                     }
@@ -348,7 +351,7 @@ impl WorkbenchOutbox {
             }
         };
         match message.reply {
-            Some(reply) => self.waiting.push(PendingCall { req, cancellable: message.cancellable, order, reply }),
+            Some(reply) => self.waiting.push(PendingCall { req, cancellable: message.cancellable, cancel: message.cancel, order, reply }),
             None => session.forget_result(req),
         }
     }

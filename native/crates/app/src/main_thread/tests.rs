@@ -432,7 +432,7 @@ fn saves_are_answered_while_the_queue_waits_for_a_provider() {
     session.main_thread = Some(Box::new(main_thread));
     let send = |proxy, method, args| {
         let (reply, answer) = futures::channel::oneshot::channel();
-        to_session.send(crate::host_sync::HostMessage { proxy, method, args, reply: Some(reply), cancellable: false, files: None, extensions: None }).unwrap();
+        to_session.send(crate::host_sync::HostMessage { proxy, method, args, reply: Some(reply), cancellable: false, cancel: None, files: None, extensions: None }).unwrap();
         answer
     };
     let _saved = send("ExtHostDocuments", "$acceptModelSaved", Vec::new());

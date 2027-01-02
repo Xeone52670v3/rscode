@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -36,6 +38,8 @@ pub struct HostMessage {
     pub reply: Option<oneshot::Sender<Result<Value, Value>>>,
     /// The host method takes a `CancellationToken`; dropping the reply's receiver cancels it.
     pub cancellable: bool,
+    /// Optional explicit cancellation flag for `cancellable` calls whose reply receiver stays alive to observe late answers.
+    pub cancel: Option<Arc<AtomicBool>>,
     /// Working copy file operations, run on the host thread so they reach its file operation participants.
     pub files: Option<FileWork>,
     /// An install or uninstall, run on the host thread, which owns the extensions and tells the host.
@@ -696,7 +700,7 @@ impl HostSync {
     pub fn notifier(&self) -> impl Fn(&'static str, &'static str, Vec<Value>) + 'static {
         let sender = self.sender.clone();
         move |proxy, method, args| {
-            let _ = sender.send(HostMessage { proxy, method, args, reply: None, cancellable: false, files: None, extensions: None });
+            let _ = sender.send(HostMessage { proxy, method, args, reply: None, cancellable: false, cancel: None, files: None, extensions: None });
         }
     }
 
@@ -706,14 +710,14 @@ impl HostSync {
         let sender = self.sender.clone();
         move |proxy, method, args| {
             let (reply, receiver) = oneshot::channel();
-            let _ = sender.send(HostMessage { proxy, method, args, reply: Some(reply), cancellable: true, files: None, extensions: None });
+            let _ = sender.send(HostMessage { proxy, method, args, reply: Some(reply), cancellable: true, cancel: None, files: None, extensions: None });
             receiver
         }
     }
 
     pub(crate) fn send(&self, proxy: &'static str, method: &'static str, args: Vec<Value>) {
         // The session thread is gone once the host exits; the workbench keeps working without it.
-        let _ = self.sender.send(HostMessage { proxy, method, args, reply: None, cancellable: false, files: None, extensions: None });
+        let _ = self.sender.send(HostMessage { proxy, method, args, reply: None, cancellable: false, cancel: None, files: None, extensions: None });
     }
 
     /// mainThreadWorkspace.ts `_onDidChangeWorkspace`: the session's search folders, then `$acceptWorkspaceData`.
@@ -755,7 +759,7 @@ impl HostSync {
     /// Runs file edits on the host thread; with no host they run here on the disk, without participants.
     pub fn run_files(&self, job: FileJob) -> oneshot::Receiver<files::Result<FileUndo>> {
         let (reply, receiver) = oneshot::channel();
-        let message = HostMessage { proxy: "", method: "", args: Vec::new(), reply: None, cancellable: false, files: Some(FileWork { job, reply }), extensions: None };
+        let message = HostMessage { proxy: "", method: "", args: Vec::new(), reply: None, cancellable: false, cancel: None, files: Some(FileWork { job, reply }), extensions: None };
         if let Err(unsent) = self.sender.send(message) {
             unsent.0.files.expect("the message carries file work").run(&mut files::disk::Disk);
         }
@@ -809,21 +813,29 @@ impl HostSync {
     /// Sends a request whose answer arrives on the receiver; a host that is gone drops the sender.
     pub fn call(&self, proxy: &'static str, method: &'static str, args: Vec<Value>) -> oneshot::Receiver<Result<Value, Value>> {
         let (reply, receiver) = oneshot::channel();
-        let _ = self.sender.send(HostMessage { proxy, method, args, reply: Some(reply), cancellable: false, files: None, extensions: None });
+        let _ = self.sender.send(HostMessage { proxy, method, args, reply: Some(reply), cancellable: false, cancel: None, files: None, extensions: None });
         receiver
     }
 
     /// Installs or uninstalls on the host thread; a host that is gone drops the sender.
     pub fn run_extensions(&self, job: Job) -> oneshot::Receiver<Result<Vec<ScannedExtension>, String>> {
         let (reply, receiver) = oneshot::channel();
-        let _ = self.sender.send(HostMessage { proxy: "", method: "", args: Vec::new(), reply: None, cancellable: false, files: None, extensions: Some((job, reply)) });
+        let _ = self.sender.send(HostMessage { proxy: "", method: "", args: Vec::new(), reply: None, cancellable: false, cancel: None, files: None, extensions: Some((job, reply)) });
         receiver
     }
 
     /// `call` of a host method that takes a `CancellationToken`: dropping the receiver cancels the request.
     pub fn call_cancellable(&self, proxy: &'static str, method: &'static str, args: Vec<Value>) -> oneshot::Receiver<Result<Value, Value>> {
         let (reply, receiver) = oneshot::channel();
-        let _ = self.sender.send(HostMessage { proxy, method, args, reply: Some(reply), cancellable: true, files: None, extensions: None });
+        let _ = self.sender.send(HostMessage { proxy, method, args, reply: Some(reply), cancellable: true, cancel: None, files: None, extensions: None });
+        receiver
+    }
+
+    /// `call_cancellable` with an explicit cancel signal that keeps the reply receiver alive so late answers
+    /// can still be observed (for example, to release cached drop edits in the extension host).
+    pub fn call_cancellable_with_signal(&self, proxy: &'static str, method: &'static str, args: Vec<Value>, cancel: Arc<AtomicBool>) -> oneshot::Receiver<Result<Value, Value>> {
+        let (reply, receiver) = oneshot::channel();
+        let _ = self.sender.send(HostMessage { proxy, method, args, reply: Some(reply), cancellable: true, cancel: Some(cancel), files: None, extensions: None });
         receiver
     }
 }

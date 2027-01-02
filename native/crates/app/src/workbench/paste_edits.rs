@@ -3,6 +3,8 @@
 //! more than one, the post-paste widget switches to another (Cmd+. or its button). Paste As picks one.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use exthost::main_thread::serialized_error;
 use futures::FutureExt;
@@ -50,13 +52,27 @@ type CopyData = Shared<Task<Option<Value>>>;
 /// (`edits[0]._cacheId[0]`), what the result's `dispose` releases.
 type CachedLists = Vec<(u64, Value)>;
 
+/// Cancels an in-flight drop when dropped while leaving its detached task alive to release late cached edits.
+struct DropCancel(Arc<AtomicBool>);
+
+impl Drop for DropCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+enum Operation {
+    Paste(#[allow(dead_code, reason = "dropping the task cancels the in-flight paste")] Task<()>),
+    Drop(#[allow(dead_code, reason = "dropping the handle signals cancellation while the detached task releases late edits")] DropCancel),
+}
+
 #[derive(Default)]
 pub(super) struct PasteEdits {
     /// `_currentCopyOperation`: the handle written into the clipboard metadata and each provider's prepared data
     /// with its copy mime types.
     copy: Option<(String, Vec<(Vec<String>, CopyData)>)>,
     /// `_currentPasteOperation`.
-    operation: Option<Task<()>>,
+    operation: Option<Operation>,
     pub(super) progress: Option<InlineProgress>,
     widget: Option<PostEditWidget>,
     /// The edits the Paste As pick shows, with the ranges they replace and the lists they came from.
@@ -288,7 +304,7 @@ impl Workbench {
                 workbench.finish_paste(edits, ranges, preference, lists, window, cx);
             });
         });
-        self.paste_edits.operation = Some(operation);
+        self.paste_edits.operation = Some(Operation::Paste(operation));
         // Paste As reports its progress in the window (`ProgressLocation.Window`), not inline.
         if !paste_as {
             self.show_inline_progress(model_id, end, crate::nls::localize_key(Some("vs/editor/contrib/dropOrPasteInto/browser/copyPasteController#pasteIntoEditorProgress"), "Running paste handlers. Click to cancel and do basic paste").into_owned(), cx);
