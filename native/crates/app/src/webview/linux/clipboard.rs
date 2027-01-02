@@ -207,11 +207,18 @@ struct PendingPaste {
     view: Weak<Offscreen>,
     generation: u64,
     uri: Option<String>,
+    copied: Option<String>,
 }
 
 /// Pure predicate deciding whether a queued paste still targets the same committed document.
 fn should_deliver_paste(committed: bool, current_generation: u64, current_uri: Option<&str>, queued_generation: u64, queued_uri: Option<&str>) -> bool {
     committed && current_generation == queued_generation && current_uri == queued_uri
+}
+
+/// Resolves what a queued Wayland paste delivers: text copied in the same `sync` cycle (before the compositor echoes
+/// `wl_data_device.selection` back to GPUI), else GPUI's current clipboard offer.
+fn paste_offer(same_run_copy: Option<&str>, read_gpui: impl FnOnce() -> Option<Offer>) -> Option<Offer> {
+    same_run_copy.map(|text| Offer::Text(text.to_owned())).or_else(read_gpui)
 }
 
 /// Whether GTK's clipboard is apart from GPUI's: GDK on Wayland (`gdk::Display`'s type), whatever GPUI runs on.
@@ -242,12 +249,16 @@ pub(super) fn paste(view: &Rc<Offscreen>) {
     if !view.committed.get() {
         return;
     }
-    let pending_paste = PendingPaste {
-        view: Rc::downgrade(view),
-        generation: view.document_generation.get(),
-        uri: view.web.uri().map(|uri| uri.to_string()),
-    };
-    PENDING.with(|pending| pending.borrow_mut().pastes.push(pending_paste));
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let copied = pending.copied.clone();
+        pending.pastes.push(PendingPaste {
+            view: Rc::downgrade(view),
+            generation: view.document_generation.get(),
+            uri: view.web.uri().map(|uri| uri.to_string()),
+            copied,
+        });
+    });
     pump::nudge_pump();
 }
 
@@ -265,15 +276,15 @@ pub(super) fn sync(cx: &mut App) {
         let mut pending = pending.borrow_mut();
         (std::mem::take(&mut pending.pastes), pending.copied.take())
     });
-    if let Some(text) = copied {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    if let Some(text) = &copied {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     }
     for queued in pastes {
         let Some(view) = queued.view.upgrade() else { continue };
         if !should_deliver_paste(view.committed.get(), view.document_generation.get(), view.web.uri().as_deref(), queued.generation, queued.uri.as_deref()) {
             continue;
         }
-        let script = match cx.read_from_clipboard().as_ref().and_then(Offer::of) {
+        let script = match paste_offer(queued.copied.as_deref().or(copied.as_deref()), || cx.read_from_clipboard().as_ref().and_then(Offer::of)) {
             None => continue,
             Some(Offer::Text(text)) => paste_script(None, Some(&text), queued.uri.as_deref()),
             Some(Offer::Image { mime, bytes }) => paste_script(Some((mime, &bytes)), None, queued.uri.as_deref()),
@@ -314,9 +325,11 @@ pub(super) fn paste_script(image: Option<(&str, &[u8])>, text: Option<&str>, exp
     let text = text.map_or("null".to_owned(), |text| serde_json::to_string(text).expect("a string serializes"));
     format!(
         r#"(() => {{
-{uri_guard}  const frame = document.getElementById('active-frame');
-  let w = frame ? frame.contentWindow : window;
-  let target = w.document.activeElement || w.document.body;
+{uri_guard}  const hostFocused = document.activeElement;
+  const frame = document.getElementById('active-frame');
+  const useFrame = (!hostFocused || hostFocused === document.body || hostFocused.tagName === 'IFRAME') && frame && frame.contentWindow;
+  let w = useFrame ? frame.contentWindow : window;
+  let target = useFrame ? (w.document.activeElement || w.document.body) : (hostFocused || document.body);
   while (target) {{
     if (target.shadowRoot && target.shadowRoot.activeElement) {{
       target = target.shadowRoot.activeElement;
@@ -368,7 +381,7 @@ impl Offer {
 mod tests {
     use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 
-    use super::{CLIPBOARD_ISOLATED_SCRIPT, CLIPBOARD_PAGE_SCRIPT, Offer, is_wayland, paste_script, should_deliver_paste};
+    use super::{CLIPBOARD_ISOLATED_SCRIPT, CLIPBOARD_PAGE_SCRIPT, Offer, is_wayland, paste_offer, paste_script, should_deliver_paste};
 
     #[test]
     fn only_gdks_wayland_display_has_a_clipboard_apart_from_gpuis() {
@@ -427,5 +440,12 @@ mod tests {
         assert!(!should_deliver_paste(false, 3, uri, 3, uri), "uncommitted document cancels paste");
         assert!(!should_deliver_paste(true, 4, uri, 3, uri), "load start/commit or content replacement cancels paste");
         assert!(!should_deliver_paste(true, 3, Some("https://other.invalid/"), 3, uri), "URI change cancels paste");
+    }
+
+    #[test]
+    fn same_run_copy_wins_over_stale_gpui_clipboard_on_paste() {
+        let stale = || Some(Offer::Text("stale".into()));
+        assert_eq!(paste_offer(Some("fresh"), stale), Some(Offer::Text("fresh".into())));
+        assert_eq!(paste_offer(None, stale), Some(Offer::Text("stale".into())));
     }
 }

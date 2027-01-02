@@ -363,3 +363,70 @@ test('paste_script skips insertText fallback when uncanceled paste handler moves
 	runInNewContext(script, { document: steadyHostDoc, window: steadyWin });
 	expect(steadyInserted).toEqual(['SECRET']);
 });
+
+test('paste_script targets focused host input instead of active-frame', () => {
+	const match = clipboardRs.match(/pub\(super\) fn paste_script[\s\S]*?r#"([\s\S]*?)"#/);
+	if (!match) throw new Error('Missing paste_script template in clipboard.rs');
+	const script = match[1]
+		.replaceAll('{{', '{')
+		.replaceAll('}}', '}')
+		.replace('{uri_guard}', '')
+		.replace('{image_line}', '')
+		.replace('{text}', JSON.stringify('FIND_QUERY'));
+
+	const received: Array<{ target: string; text: string }> = [];
+	const hostInserted: string[] = [];
+	const frameInserted: string[] = [];
+	class FakeDataTransfer {
+		data = new Map<string, string>();
+		setData(type: string, value: string) {
+			this.data.set(type, value);
+		}
+	}
+	class FakeClipboardEvent {
+		clipboardData: FakeDataTransfer;
+		constructor(_type: string, init: { clipboardData: FakeDataTransfer }) {
+			this.clipboardData = init.clipboardData;
+		}
+	}
+	const frameInput = {
+		tagName: 'INPUT',
+		dispatchEvent(ev: FakeClipboardEvent) {
+			received.push({ target: 'frame-input', text: ev.clipboardData.data.get('text/plain') ?? '' });
+			return true;
+		},
+	};
+	const frameWin = {
+		DataTransfer: FakeDataTransfer,
+		ClipboardEvent: FakeClipboardEvent,
+		document: {
+			activeElement: frameInput,
+			body: frameInput,
+			execCommand: (_cmd: string, _ui: boolean, text: string) => frameInserted.push(text),
+		},
+	};
+	const hostInput = {
+		tagName: 'INPUT',
+		dispatchEvent(ev: FakeClipboardEvent) {
+			received.push({ target: 'host-input', text: ev.clipboardData.data.get('text/plain') ?? '' });
+			return true;
+		},
+	};
+	const hostBody = { tagName: 'BODY' };
+	const hostDoc = {
+		activeElement: hostInput,
+		body: hostBody,
+		getElementById: (id: string) => (id === 'active-frame' ? { tagName: 'IFRAME', contentWindow: frameWin } : null),
+		execCommand: (_cmd: string, _ui: boolean, text: string) => hostInserted.push(text),
+	};
+	const hostWin = {
+		DataTransfer: FakeDataTransfer,
+		ClipboardEvent: FakeClipboardEvent,
+		document: hostDoc,
+	};
+
+	runInNewContext(script, { document: hostDoc, window: hostWin });
+	expect(received).toEqual([{ target: 'host-input', text: 'FIND_QUERY' }]);
+	expect(hostInserted).toEqual(['FIND_QUERY']);
+	expect(frameInserted).toEqual([]);
+});
